@@ -1,0 +1,53 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 环境变量（含密钥，禁止提交）----
+.env
+.env.local
+.env.*
+*.env
+!.env.example
+
+# ---- 数据库 ----
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ---- 运行时上传与缓存（录音、TTS 缓存等）----
+backend/storage/
+
+# ---- 导出产物 ----
+exports/
+*.docx
+*.xlsx
+
+# ---- 运行时 ----
+.run/
+
+# ---- 日志 ----
+logs/*.log
+logs/*.log.*
+*.log
+!logs/README.md
+
+# ---- Node / 前端 ----
+node_modules/
+frontend/dist/
+frontend/.vite/
+.pnpm-store/
+
+# ---- IDE / 系统 ----
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
