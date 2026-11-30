@@ -45,6 +45,9 @@ frontend/dist/
 frontend/.vite/
 .pnpm-store/
 
+# ---- 本地课程讲义与课件参考（仅作开发参考，不上传 GitHub）----
+docs/讲义/
+
 # ---- IDE / 系统 ----
 .idea/
 .vscode/
