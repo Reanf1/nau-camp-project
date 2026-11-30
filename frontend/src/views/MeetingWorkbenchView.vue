@@ -9,6 +9,7 @@ import {
 } from '../api/stage1'
 import type { Document, ExportFormat, Meeting, Minutes, Ref as Source } from '../types/stage1'
 import AppDialog from '../components/AppDialog.vue'
+import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
 import MeetingDialog from '../components/MeetingDialog.vue'
 import { localMinute, meetingTime } from '../utils/meetingForm'
@@ -345,7 +346,7 @@ async function exportFile(format: ExportFormat) {
   </AppDialog>
   <AppDialog v-if="audit === 'draft'" drawer title="本次修改记录" @cancel="audit = null">
     <div class="draft-review">
-      <ul v-if="currentChanges.length" class="audit-changes"><li v-for="(change, index) in currentChanges" :key="index">{{ change }}</li></ul>
+      <AuditChangeList v-if="currentChanges.length" :groups="currentChanges" />
       <p v-else class="meta">当前还没有未保存的修改</p>
     </div>
     <p v-if="dirty && error" class="notice error" role="alert">{{ error }}</p>

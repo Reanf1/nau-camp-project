@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { containsPointer } from '../utils/dialogPointer'
 import { calendarDate, calendarDays, currentMeetingTime, hours, meetingTime, parseMeetingDate, parseMeetingHour } from '../utils/meetingForm'
 
@@ -13,15 +13,13 @@ const dateText = ref(''), hourText = ref(''), month = ref(new Date()), hint = re
 const days = computed(() => calendarDays(month.value))
 const display = computed(() => meetingTime({ meeting_date: date.value, meeting_hour: hour.value }))
 
-// 使用原生浮层，让较短的编辑弹窗也能完整展示月历；靠近窗口底部时向上展开。
+// 两个面板都从输入框下方展开，可用高度不足时在浮层内滚动。
 function position() {
   if (!open.value || !field.value || !panel.value) return
   const box = field.value.getBoundingClientRect(), popup = panel.value
-  const below = window.innerHeight - box.bottom - 8, above = box.top - 8
-  const down = below >= popup.scrollHeight + 6 || below >= above
-  popup.style.maxHeight = Math.max(0, down ? below - 4 : above - 4) + 'px'
+  popup.style.maxHeight = Math.max(180, window.innerHeight - box.bottom - 12) + 'px'
   popup.style.left = Math.max(8, Math.min(box.left, window.innerWidth - popup.offsetWidth - 8)) + 'px'
-  popup.style.top = (down ? box.bottom + 4 : box.top - popup.offsetHeight - 4) + 'px'
+  popup.style.top = (box.bottom + 4) + 'px'
 }
 function toggle() {
   if (open.value) { close(); return }
@@ -98,7 +96,6 @@ watch(open, visible => {
   window.addEventListener('resize', position)
   window.addEventListener('scroll', position, true)
 })
-watch([tab, hint], () => nextTick(position))
 onBeforeUnmount(stopTracking)
 </script>
 
@@ -148,7 +145,7 @@ onBeforeUnmount(stopTracking)
 .hour-field { display: flex; align-items: center; position: relative; }
 .hour-trigger { width: 100%; min-height: 2.55rem; justify-content: flex-start; gap: .6rem; padding-right: 2.5rem; background: #fffefa; }
 .hour-clear { position: absolute; right: .35rem; min-height: 1.9rem; width: 1.9rem; padding: 0; background: transparent; border: 0; }
-.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow: auto;
+.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow-y: auto; overscroll-behavior-y: contain;
   padding: .7rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--ink); background: var(--paper); box-shadow: 0 6px 22px #173d3329; }
 .picker-inputs { display: grid; grid-template-columns: 1.2fr 1fr; gap: .55rem; }
 .picker-inputs input { min-height: 2rem; padding: .35rem .55rem; font-size: .85rem; }

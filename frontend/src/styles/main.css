@@ -268,12 +268,11 @@ button.source-chip[aria-pressed="true"], button.source-chip[aria-pressed="true"]
 .picking .segment:hover, .picking .segment:focus { background: #e6eddf; }
 mark { background: var(--source-highlight); color: #382b0e; }
 .audit-entry { padding: 1rem 0; }
-.audit-changes { margin: .6rem 0; padding-left: 1.2rem; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
-.audit-changes li + li { margin-top: .35rem; }
-.audit-entry details { margin-top: .5rem; }
-.audit-entry summary { cursor: pointer; }
-.audit-entry h4 { margin-top: .7rem; }
-.audit-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; color: #40584b; }
+.audit-groups { display: grid; gap: .8rem; margin: .65rem 0; overflow-wrap: anywhere; }
+.audit-groups dt { font-weight: 650; }
+.audit-groups dd { margin: .2rem 0 0; }
+.audit-groups ul { margin: 0; padding-left: 1.35rem; line-height: 1.5; white-space: pre-wrap; }
+.audit-groups li + li { margin-top: .16rem; }
 @media (max-width: 880px) {
   .mast-inner { gap: 1rem; flex-wrap: wrap; padding-top: .75rem; }
   .mast-inner nav { order: 1; width: 100%; height: 2.75rem; }

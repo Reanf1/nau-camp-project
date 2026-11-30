@@ -6,11 +6,12 @@ from datetime import date
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Candidate, Claim, Extraction, Quote
 from .transcript import HEADER, PREFIX, is_header, sentence_spans
-from .verifier import CLOCK, DECISION, DUE_PHRASE, NAME, OFFER, VAGUE, accepts_offer, clock_value, deferred, offered_task, pending_question
+from .verifier import (CLOCK, DECISION, DUE_PHRASE, NAME, OFFER, VAGUE, accepts_offer, assignment_clauses,
+                       clock_value, deferred, joint_assignments, joint_task, offered_task, pending_question)
 
 ACTION = re.compile(r"负责|跟进|行动项|待办|需要|请|提交|整理|完成|准备|协调|对接|更新|制作|撰写|发布|安排|交付|收集|发给|交给|确认一下|先出|联系|\b(?:will|must|needs? to|assigned to|action item|please|to do|prepare|submit|deliver)\b", re.I)
 NO_ACTION = re.compile(r"(?:没有|暂无|无)(?:新增|安排|布置|任何|新的)*(?:待办|行动项|任务)|(?:不需要|不用|无需)|已(?:经)?(?:完成|提交|发布|整理)|(?:完成|提交|发布|整理|交付)了|\b(?:no action|no tasks?|already|completed|do not need)\b", re.I)
-DISCUSSION = re.compile(r"同步|讨论|回顾|交流|谈到|分享|介绍|discuss(?:ed|ion)|reviewed|shared", re.I)
+DISCUSSION = re.compile(r"同步|讨论|回顾|复盘|过一下|交流|谈到|分享|介绍|discuss(?:ed|ion)|reviewed|shared", re.I)
 ASSIGNED = re.compile(r"由.{1,12}负责|请|需要|必须|后续要|我来|\b(?:will|must|assigned|please)\b", re.I)
 PENDING = re.compile(r"待确认|需讨论|待讨论|尚未|还没|是否|有分歧|卡点|open question|unresolved|undecided|[？?]", re.I)
 NATURAL_DECISION = re.compile(r"只收|先按.+(?:准备|执行|安排)|优先(?:申请|采用)")
@@ -22,6 +23,17 @@ OWNER_TBD = re.compile(r"(?:负责人|责任人|人选|由谁|谁来)(?:还没�
 
 
 def extract_owner(body, speaker):
+    task, partners = joint_task(body)
+    lead, state = single_owner(task, speaker)
+    if state == "tbd":
+        return None, state
+    if speaker and partners and re.match(r"我(?:会|将)?(?:和|与|跟|同)", body):
+        lead = speaker
+    names = list(dict.fromkeys(([lead] if lead else []) + partners))
+    return ("、".join(names), "explicit") if names else (None, state)
+
+
+def single_owner(body, speaker):
     if OWNER_TBD.search(body):
         return None, "tbd"
     if (OFFER.search(body) or re.search(r"我(?:会|将|明天|下周)|\bI(?: will|'ll| own)\b", body, re.I)) and speaker:
@@ -37,7 +49,7 @@ def extract_owner(body, speaker):
         match = re.search(pattern, body)
         if match:
             name = match[1]
-            if not name.startswith(("你", "我")) and not DUE_PHRASE.search(name) and name not in ("需要", "本周", "下周", "任务", "计划", "必须", "请大家", "大家"):
+            if not name.startswith(("你", "我")) and not DUE_PHRASE.search(name) and not re.fullmatch(VERB, name) and name not in ("需要", "本周", "下周", "任务", "计划", "必须", "请大家", "大家"):
                 return name, "explicit"
     return None, "unmentioned"
 
@@ -114,12 +126,12 @@ def mock_extract(segments):
         if key not in overview or (DISCUSSION.search(body) and not DISCUSSION.search(overview[key].evidence[0].quote)):
             overview[key] = Claim(content=key + "：" + excerpt,
                                   evidence=[Quote(quote=excerpt, segment_index=s.segment_index)])
-        for clause in CLAUSE_BREAK.split(body):
+        for clause in assignment_clauses(body, CLAUSE_BREAK):
             clause = clause.strip()
             if not clause:
                 continue
             owner, owner_state, raw, due_state = None, "unmentioned", None, "unmentioned"
-            task = ACTION.search(clause) and not NO_ACTION.search(clause)
+            task = (ACTION.search(clause) or any(joint_assignments(clause))) and not NO_ACTION.search(clause)
             if DISCUSSION.search(clause) and not ASSIGNED.search(clause):
                 task = False
             evidence = [Quote(quote=clause, segment_index=s.segment_index)]

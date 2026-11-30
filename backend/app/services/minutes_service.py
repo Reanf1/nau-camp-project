@@ -228,7 +228,7 @@ def _refresh_summary(before, after, grounder, participants):
         for clause in match[2].rstrip("。").split("；"):
             sections[key][clause] = [r for r in after["summary_source_refs"] if clause in (r["anchor_texts"] or [])]
     summary, refs = render_summary(sections, after["conclusions"], after["action_items"],
-                                   len(after["pending_items"]), lines[:2], grounder, participants)
+                                   after["pending_items"], lines[:2], grounder, participants)
     # 旧版本的合法出处没有锚点，仍可用于原文侧定位。
     return summary, refs + [r for r in after["summary_source_refs"] if not r["anchor_texts"]]
 

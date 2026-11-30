@@ -245,35 +245,62 @@ const audit = (action, before_json, after_json) => auditChanges({ action, before
 test('主题修改按主题、整点和参会人逐字段对比，忽略未改的字段及保存时间', () => {
   const before = { title: '例会', meeting_date: '2026-11-30', meeting_hour: '15:00', participants: [] }
   const after = { ...before, title: '筹备例会', meeting_hour: '14:00', participants: ['李航'] }
-  assert.deepEqual(audit('update_meeting', before, after), [
+  assert.deepEqual(audit('update_meeting', before, after), [{ title: '会议信息', items: [
     '会议主题：例会 → 筹备例会', '会议时间：2026-11-30 15:00 → 2026-11-30 14:00', '参会人：未提及 → 李航',
-  ])
-  assert.deepEqual(audit('update_meeting', before, { ...before, updated_at: '另一天' }), ['会议信息与之前相同'])
+  ] }])
+  assert.deepEqual(audit('update_meeting', before, { ...before, updated_at: '另一天' }), [{ title: '会议信息', items: ['会议信息与之前相同'] }])
 })
 
-test('纪要修改按 ID 对比卡片新增、移除、移动、负责人、截止时间和确认状态', () => {
-  const before = fixture(), after = structuredClone(before)
-  before.conclusions[0].confirmation_source = 'ai_confirmed'
+test('同一卡片的确认、字段与出处合在一组，两种人工确认都省略自动满分及清空提醒', () => {
+  const before = fixture()
+  Object.assign(before.conclusions[0], { confirmation_source: 'ai_confirmed', confidence: 95, review_hint: '建议优先检查' })
+  const after = structuredClone(before)
+  Object.assign(after.conclusions[0], { confirmation_source: 'manual_confirmed', confidence: 100, review_hint: null })
   after.summary = '新摘要'
   after.summary_source_refs = [source]
   const moved = after.pending_items.splice(1, 1)[0]
-  Object.assign(moved, { owner: '李航', due_time_display: '2026-12-04 12:00', confirmation_source: 'manual_confirmed' })
+  Object.assign(moved, { owner: '李航', due_time_display: '2026-12-04 12:00', confirmation_source: 'manual_confirmed',
+    confidence: 100, review_hint: null, source_refs: [source] })
   after.action_items.push(moved)
   after.conclusions.push({ ...newItem('conclusion', 90), content: '定在周一' })
   after.pending_items.shift()
-  const changes = audit('edit', before, after)
-  for (const expected of [
-    '会议摘要：筹备会 → 新摘要', '摘要出处：无 → 第 1 句「甲与乙」', '已确定结论 1 · AI确认 → 人工确认',
-    '新增已确定结论 2：定在周一', '删除待确认议题 1：讨论预算', '行动项 2 · 待确认行动项 → 行动项清单（人工确认）',
-    '行动项 2 · 负责人：未提及 → 李航', '行动项 2 · 截止时间：未提及 → 2026-12-04 12:00',
-  ]) assert.ok(changes.includes(expected), expected)
-  assert.equal(changes.length, 8)
+  assert.deepEqual(audit('edit', before, after), [
+    { title: '会议摘要', items: ['正文：筹备会 → 新摘要', '新增出处：第 1 句'] },
+    { title: '已确定结论 1', items: ['转为人工确认'] },
+    { title: '已确定结论 2', items: ['新增卡片：定在周一'] },
+    { title: '行动项 2', items: ['从待确认行动项移入行动项清单，并转为人工确认', '负责人：未提及 → 李航',
+      '截止时间：未提及 → 2026-12-04 12:00', '新增出处：第 1 句'] },
+    { title: '待确认议题 1', items: ['删除卡片：讨论预算'] },
+  ])
+})
+
+test('没有发生人工确认时，单独变更的置信度及核对提醒继续展示', () => {
+  const before = fixture(), after = structuredClone(before)
+  Object.assign(after.pending_items[1], { confidence: 91, review_hint: null })
+  assert.deepEqual(audit('edit', before, after), [
+    { title: '待确认行动项 2', items: ['置信度：83% → 91%', '核对提醒：建议优先检查 → 无'] },
+  ])
+})
+
+test('出处按文档和句号增量对比，新增、移除、换句和调整定位只列相关句号', () => {
+  const ref = n => ({ ...source, segment_index: n - 1, quote: '这段完整引文不应出现在修改记录里。'.repeat(30) })
+  const refs = (before, after) => audit('edit', { summary_source_refs: before }, { summary_source_refs: after })
+  const summary = (...items) => [{ title: '会议摘要', items }]
+  const [a, b, c, d] = [5, 6, 8, 10].map(ref)
+  assert.deepEqual(refs([d], [c, d, a, c]), summary('新增出处：第 5、8 句'))
+  assert.deepEqual(refs([d, b], [d]), summary('移除出处：第 6 句'))
+  assert.deepEqual(refs([d, b], [d, a]), summary('出处变更：新增第 5 句，移除第 6 句'))
+  assert.deepEqual(refs([b, d], [d, { ...b, char_end: 12 }]), summary('调整出处定位：第 6 句'))
+  assert.deepEqual(refs([b], [{ ...b, document_id: 9 }]), summary('出处变更：新增第 6 句，移除第 6 句（来自不同原文）'))
+  assert.deepEqual(refs([a, b], [b, b, a]), [])
+  assert.deepEqual(refs([a], [{ ...a, anchor_texts: ['新子句'] }]), summary('调整对应的摘要子句：第 5 句'))
+  assert.deepEqual(refs([{ ...a, anchor_texts: ['甲', '乙'] }], [{ ...a, anchor_texts: ['乙', '甲'] }]), [])
 })
 
 test('替换原文、重新生成和删除记录直接说明发生的操作', () => {
-  assert.match(audit('replace_document', { version: 1 }, { version: 2 })[0], /替换会议原文/)
-  assert.deepEqual(audit('regenerate_overwrite', null, fixture()), ['已根据最新原文重新生成并保存纪要', '已确定结论 1 项，行动项 1 项，待确认事项 3 项'])
-  assert.deepEqual(audit('delete', { deleted: false }, { deleted: true }), ['会议已从会议列表中移除'])
+  assert.deepEqual(audit('replace_document', { version: 1 }, { version: 2 }), [{ title: '会议原文', items: ['已替换会议原文，之前导入的原文已保留'] }])
+  assert.deepEqual(audit('regenerate_overwrite', null, fixture()), [{ title: '会议纪要', items: ['已根据最新原文重新生成并保存纪要', '已确定结论 1 项，行动项 1 项，待确认事项 3 项'] }])
+  assert.deepEqual(audit('delete', { deleted: false }, { deleted: true }), [{ title: '会议信息', items: ['会议已从会议列表中移除'] }])
 })
 
 test('新卡确认留在草稿，新议题继续待确认，最终提交省略临时 ID', () => {
@@ -300,13 +327,12 @@ test('本次修改按摘要行和卡片列出草稿中的增删、确认和字�
   confirmDraftEntry(draft, 12)
   draft.rows = draft.rows.filter(row => row.id !== 41)
   draft.rows.push({ ...newItem('conclusion', -1), content: '现场报名' })
-  const changes = draftChanges(base, draft)
-  for (const expected of ['会议摘要 · 会议主题：筹备会 → 动员会', '摘要出处：无 → 第 1 句「甲与乙」',
-    '新增已确定结论 1：现场报名', '删除已确定结论 1：采用草案',
-    '行动项 2 · 待确认行动项 → 行动项清单（人工确认）', '行动项 2 · 负责人：未提及 → 赵宁']) {
-    assert.ok(changes.includes(expected), expected)
-  }
-  assert.doesNotMatch(changes.join('\n'), /两万元/)
+  assert.deepEqual(draftChanges(base, draft), [
+    { title: '会议摘要', items: ['会议主题：筹备会 → 动员会', '新增出处：第 1 句'] },
+    { title: '已确定结论 1', items: ['新增卡片：现场报名'] },
+    { title: '行动项 2', items: ['从待确认行动项移入行动项清单，并转为人工确认', '负责人：未提及 → 赵宁'] },
+    { title: '已确定结论 1', items: ['删除卡片：采用草案'] },
+  ])
   assert.equal(base.revision_no, 4)
 })
 
@@ -322,27 +348,27 @@ test('负责人和期限各自显示待确认或未提及，确认其他字段�
   assert.deepEqual(buildSubmission(base, draft).patch.items, [{ id: 42, confirm: true }])
   const changed = structuredClone(base)
   Object.assign(changed.action_items[0], { owner_status: 'unmentioned', due_date_status: 'tbd' })
-  assert.deepEqual(audit('edit', base, changed), ['行动项 1 · 负责人：待确认 → 未提及', '行动项 1 · 截止时间：未提及 → 待确认'])
+  assert.deepEqual(audit('edit', base, changed), [{ title: '行动项 1', items: ['负责人：待确认 → 未提及', '截止时间：未提及 → 待确认'] }])
 })
 
 test('六行摘要只对比变动栏目，插入、删除及统计变化不会带出其他原句', () => {
   const before = ['会议主题：原主题', '会议时间：周三', '本次会议主要讨论：保持原样', '核心结论（共 1 项）：草案', '行动待办：发邮件', '其他重要信息：旧备注']
   const after = ['会议主题：新主题', before[1], '地点：一号厅', before[2], '核心结论（共 2 项）：定稿', before[4]]
   const changes = audit('edit', { summary: before.join('\n') }, { summary: after.join('\n') })
-  assert.deepEqual(changes, [
-    '会议摘要 · 会议主题：原主题 → 新主题', '会议摘要 · 新增：地点：一号厅',
-    '会议摘要 · 核心结论：（共 1 项）草案 → （共 2 项）定稿', '会议摘要 · 删除：其他重要信息：旧备注',
-  ])
+  assert.deepEqual(changes, [{ title: '会议摘要', items: [
+    '会议主题：原主题 → 新主题', '新增：地点：一号厅',
+    '核心结论：（共 1 项）草案 → （共 2 项）定稿', '删除：其他重要信息：旧备注',
+  ] }])
 })
 
 test('自定义摘要在相邻未改行间比对，重复行按出现次数处理', () => {
   const changes = (a, b) => audit('edit', { summary: a }, { summary: b })
-  assert.deepEqual(changes('旧开头\n共同句\n共同句\n旧结尾', '新开头\n共同句\n共同句\n新结尾'), [
-    '会议摘要 · 第 1 行：旧开头 → 新开头', '会议摘要 · 第 4 行：旧结尾 → 新结尾',
-  ])
-  assert.deepEqual(changes('甲\n甲\n乙', '甲\n乙'), ['会议摘要 · 删除：甲'])
-  assert.deepEqual(changes('甲\n乙', '新增\n甲\n乙'), ['会议摘要 · 新增：新增'])
-  assert.deepEqual(changes('甲\n乙', '乙\n甲'), ['会议摘要 · 调整了行序或排版'])
+  const summary = (...items) => [{ title: '会议摘要', items }]
+  assert.deepEqual(changes('旧开头\n共同句\n共同句\n旧结尾', '新开头\n共同句\n共同句\n新结尾'), summary(
+    '第 1 行：旧开头 → 新开头', '第 4 行：旧结尾 → 新结尾'))
+  assert.deepEqual(changes('甲\n甲\n乙', '甲\n乙'), summary('删除：甲'))
+  assert.deepEqual(changes('甲\n乙', '新增\n甲\n乙'), summary('新增：新增'))
+  assert.deepEqual(changes('甲\n乙', '乙\n甲'), summary('调整了行序或排版'))
 })
 
 test('摘要悬停优先预览对应锚点，移开回到锁定项，再次点击解除锁定', () => {

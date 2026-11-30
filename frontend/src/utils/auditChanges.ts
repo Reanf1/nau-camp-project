@@ -3,6 +3,7 @@ import { actionFieldText, confirmationNames, groupedRows, sourceKey, uniqueSente
 
 type Snapshot = NonNullable<Audit['before_json']>
 type Group = 'conclusions' | 'action_items' | 'pending_items'
+export interface AuditChangeGroup { title: string; items: string[] }
 const groups: Record<Group, string> = { conclusions: '已确定结论', action_items: '行动项清单', pending_items: '待确认事项' }
 const kinds: Record<Kind, string> = { conclusion: '结论', question: '议题', action_item: '行动项' }
 function value(text: unknown) { return text === null || text === undefined || text === '' ? '未提及' : String(text) }
@@ -47,13 +48,13 @@ function summaryChanges(before: string, after: string): string[] {
   const byField = indexBy([...remaining], line => line.label || line.block)
   const changes = changed.map(line => {
     const prior = byField.get(line.label || line.block)?.pop()
-    if (!prior) return '会议摘要 · 新增：' + line.raw
+    if (!prior) return '新增：' + line.raw
     remaining.delete(prior)
-    const heading = line.label || (old.length > 1 || next.length > 1 ? '第 ' + (line.index + 1) + ' 行' : '')
-    return '会议摘要' + (heading ? ' · ' + heading : '') + '：' + prior.body + ' → ' + line.body
+    const heading = line.label || (old.length > 1 || next.length > 1 ? '第 ' + (line.index + 1) + ' 行' : '正文')
+    return heading + '：' + prior.body + ' → ' + line.body
   })
-  for (const line of remaining) changes.push('会议摘要 · 删除：' + line.raw)
-  return changes.length ? changes : ['会议摘要 · 调整了行序或排版']
+  for (const line of remaining) changes.push('删除：' + line.raw)
+  return changes.length ? changes : ['调整了行序或排版']
 }
 
 function cards(data: Snapshot) {
@@ -71,67 +72,90 @@ function cards(data: Snapshot) {
   return result
 }
 
-// 同一句里的不同片段可能有相同的文字，仍按原文位置辨别出处变化。
-function compareRefs(changes: string[], label: string, before: unknown, after: unknown) {
-  const refs = (raw: unknown): Ref[] => Array.isArray(raw) ? uniqueSentenceRefs(raw) : []
-  const old = refs(before), next = refs(after)
-  const keys = (list: Ref[]) => list.map(ref => [sourceKey(ref), ref.char_start, ref.char_end, ref.anchor_texts ?? []])
-  if (JSON.stringify(keys(old)) === JSON.stringify(keys(next))) return
-  const describe = (list: Ref[]) => list.map(ref => '第 ' + (ref.segment_index + 1) + ' 句「' + ref.quote + '」').join('、') || '无'
-  const from = describe(old), to = describe(next)
-  changes.push(from === to ? label + '：已调整引用位置或对应子句' : label + '：' + from + ' → ' + to)
+// 句号从一开始展示，同一位置在不同版本的原文中仍是不同的出处。
+function refChanges(before: unknown, after: unknown): string[] {
+  const bySentence = (raw: unknown) => new Map(uniqueSentenceRefs(Array.isArray(raw) ? raw : []).map(ref => [sourceKey(ref), ref]))
+  const old = bySentence(before), next = bySentence(after)
+  const added: Ref[] = [], removed = [...old.values()].filter(ref => !next.has(sourceKey(ref)))
+  const moved: Ref[] = [], reanchored: Ref[] = []
+  const anchors = (ref: Ref) => JSON.stringify([...(ref.anchor_texts ?? [])].sort())
+  for (const [key, ref] of next) {
+    const previous = old.get(key)
+    if (!previous) { added.push(ref); continue }
+    if (ref.char_start !== previous.char_start || ref.char_end !== previous.char_end) moved.push(ref)
+    if (anchors(ref) !== anchors(previous)) reanchored.push(ref)
+  }
+  const sentences = (refs: Ref[]) => '第 ' + [...new Set(refs.map(ref => ref.segment_index + 1))].sort((a, b) => a - b).join('、') + ' 句'
+  const changes: string[] = []
+  if (added.length && removed.length) {
+    const from = sentences(removed), to = sentences(added)
+    changes.push('出处变更：新增' + to + '，移除' + from + (from === to ? '（来自不同原文）' : ''))
+  } else if (added.length) changes.push('新增出处：' + sentences(added))
+  else if (removed.length) changes.push('移除出处：' + sentences(removed))
+  if (moved.length) changes.push('调整出处定位：' + sentences(moved))
+  if (reanchored.length) changes.push('调整对应的摘要子句：' + sentences(reanchored))
+  return changes
 }
 
-export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_json'>): string[] {
+function compare(items: string[], label: string, old: string, next: string) {
+  if (old !== next) items.push(label + '：' + old + ' → ' + next)
+}
+
+export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_json'>): AuditChangeGroup[] {
   const before = log.before_json ?? {}, after = log.after_json ?? {}
-  const changes: string[] = []
-  const compare = (label: string, old: string, next: string) => {
-    if (old !== next) changes.push(label + '：' + old + ' → ' + next)
-  }
-  if (log.action === 'delete') return ['会议已从会议列表中移除']
-  if (log.action === 'replace_document') return ['已替换会议原文，之前导入的原文已保留']
+  if (log.action === 'delete') return [{ title: '会议信息', items: ['会议已从会议列表中移除'] }]
+  if (log.action === 'replace_document') return [{ title: '会议原文', items: ['已替换会议原文，之前导入的原文已保留'] }]
   if (log.action === 'regenerate_overwrite') {
     const count = (group: Group) => Array.isArray(after[group]) ? after[group].length : 0
-    return ['已根据最新原文重新生成并保存纪要', '已确定结论 ' + count('conclusions') + ' 项，行动项 ' +
-      count('action_items') + ' 项，待确认事项 ' + count('pending_items') + ' 项']
+    return [{ title: '会议纪要', items: ['已根据最新原文重新生成并保存纪要', '已确定结论 ' + count('conclusions') + ' 项，行动项 ' +
+      count('action_items') + ' 项，待确认事项 ' + count('pending_items') + ' 项'] }]
   }
   if (log.action === 'update_meeting') {
-    compare('会议主题', value(before.title), value(after.title))
-    compare('会议时间', time(before), time(after))
-    compare('参会人', people(before.participants), people(after.participants))
-    return changes.length ? changes : ['会议信息与之前相同']
+    const items: string[] = []
+    compare(items, '会议主题', value(before.title), value(after.title))
+    compare(items, '会议时间', time(before), time(after))
+    compare(items, '参会人', people(before.participants), people(after.participants))
+    return [{ title: '会议信息', items: items.length ? items : ['会议信息与之前相同'] }]
   }
-  changes.push(...summaryChanges(String(before.summary ?? ''), String(after.summary ?? '')))
-  compareRefs(changes, '摘要出处', before.summary_source_refs, after.summary_source_refs)
+  const changes: AuditChangeGroup[] = []
+  const summary = summaryChanges(String(before.summary ?? ''), String(after.summary ?? ''))
+  summary.push(...refChanges(before.summary_source_refs, after.summary_source_refs))
+  if (summary.length) changes.push({ title: '会议摘要', items: summary })
   // 卡片移动或删除会改变显示序号，配对必须使用稳定的条目 ID。
   const previous = cards(before)
   for (const [id, card] of cards(after)) {
     const { row, label } = card, old = previous.get(id)
-    if (!old) { changes.push('新增' + label + '：' + value(row.content)); continue }
+    if (!old) { changes.push({ title: label, items: ['新增卡片：' + value(row.content)] }); continue }
     previous.delete(id)
+    const items: string[] = []
+    const confirmed = old.row.confirmation_source !== 'manual_confirmed' && row.confirmation_source === 'manual_confirmed'
     const confirmation = (r: Snapshot) => confirmationNames[r.confirmation_source as Confirmation] ?? '未记录'
     if (old.group !== card.group) {
-      changes.push(label + ' · ' + old.name + ' → ' + groups[card.group] + '（' + confirmation(row) + '）')
+      items.push('从' + old.name + '移入' + groups[card.group] + (confirmed ? '，并转为人工确认' : '（' + confirmation(row) + '）'))
+    } else if (confirmed) {
+      items.push('转为人工确认')
     } else if (confirmation(old.row) !== confirmation(row)) {
-      changes.push(label + ' · ' + confirmation(old.row) + ' → ' + confirmation(row))
+      items.push(confirmation(old.row) + ' → ' + confirmation(row))
     } else if (old.name !== card.name) {
-      changes.push(label + ' · ' + old.name + ' → ' + card.name)
+      items.push(old.name + ' → ' + card.name)
     }
-    compare(label + ' · 内容', value(old.row.content), value(row.content))
+    compare(items, '内容', value(old.row.content), value(row.content))
     for (const [key, state, title] of [['owner', 'owner_status', '负责人'], ['due_time_display', 'due_date_status', '截止时间']]) {
       const display = (r: Snapshot) => actionFieldText(String(r[key] ?? ''), r[state] === 'tbd' ? 'tbd' : 'unmentioned')
-      compare(label + ' · ' + title, display(old.row), display(row))
+      compare(items, title, display(old.row), display(row))
     }
     const status = (r: Snapshot) => r.status === 'done' ? '已完成' : '未完成'
-    compare(label + ' · 任务状态', status(old.row), status(row))
-    if (old.row.confidence !== row.confidence) {
+    compare(items, '任务状态', status(old.row), status(row))
+    // 人工确认会自动设为满分并清空提醒，确认的那一句已经说明这次操作。
+    if (!confirmed) {
       const score = (r: Snapshot) => typeof r.confidence === 'number' ? r.confidence + '%' : '未记录'
-      compare(label + ' · 置信度', score(old.row), score(row))
+      compare(items, '置信度', score(old.row), score(row))
+      compare(items, '核对提醒', String(old.row.review_hint || '无'), String(row.review_hint || '无'))
     }
-    compare(label + ' · 核对提醒', String(old.row.review_hint || '无'), String(row.review_hint || '无'))
-    compareRefs(changes, label + ' · 出处', old.row.source_refs, row.source_refs)
+    items.push(...refChanges(old.row.source_refs, row.source_refs))
+    if (items.length) changes.push({ title: label, items })
   }
-  for (const { label, row } of previous.values()) changes.push('删除' + label + '：' + value(row.content))
+  for (const { label, row } of previous.values()) changes.push({ title: label, items: ['删除卡片：' + value(row.content)] })
   return changes
 }
 

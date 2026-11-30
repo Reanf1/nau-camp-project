@@ -25,7 +25,9 @@ def deferred(text, accepted=False):
     # 分工或时间未定不等于整个事项尚未决定。
     text = re.sub(r"(?:负责人|责任人|人选|时间|期限|日期|截止时间)\s*[：:为是]?\s*(?:目前|现在|暂|暂时|还|仍)?\s*(?:待定|未定|待确认|尚未确定|不确定|还没定)", "", text)
     agreement = re.search(r"(?<!不)(?<!未)同意|达成一致|就按|敲定|已(?:经)?(?:确定|决定|通过)|(?:可以|好)[，,。 ]*你(?:来|负责)|\b(?:agreed|approved)\b", text, re.I)
-    return bool(DEFER.search(text) or (PROPOSAL.search(text) and not (accepted or agreement)))
+    # “确认嘉宾是否到场”布置了核实任务，疑问针对核实对象。
+    proposal_text = re.sub(r"((?:确认|核实|核对|了解|查明|询问)[^，,。；;？?]{0,16}?)是否", r"\1", text)
+    return bool(DEFER.search(text) or (PROPOSAL.search(proposal_text) and not (accepted or agreement)))
 
 
 def pending_question(text):
@@ -340,12 +342,15 @@ def summary_flips_negation(claim, context):
     return False
 
 
+TASK_SEPARATOR = re.compile(r"[，,；;]|\band\b", re.I)
+
+
 def task_clauses(content, quotes):
     """同一引文包含多项分工时，只用支持当前任务的子句核对人名和日期。"""
     selected = []
     for quote in quotes:
         quote = PREFIX.sub("", quote, count=1)
-        clauses = re.split(r"[，,；;]|\band\b", quote, flags=re.I)
+        clauses = list(assignment_clauses(quote, TASK_SEPARATOR))
         # 时间开头的并列分工，以及“接下来，周五，核对名单”等话题切换，日期归后项。
         starts_with_date = DUE_PHRASE.fullmatch(clauses[0].strip())
         fronted = {i for i, part in enumerate(clauses) if DUE_PHRASE.fullmatch(part.strip()) and
@@ -373,14 +378,24 @@ def owner_supported(name, quotes, speaker=None):
     if not name:
         return False
     n = re.escape(name)
+    if name.isascii():
+        n = rf"(?<![A-Za-z'-]){n}(?![A-Za-z'-])"
     for quote in quotes:
         prefix = PREFIX.match(quote)
         body = quote[prefix.end():] if prefix else quote
+        body = DENIED_ROLE.sub("", body)
+        # 收件人或被询问者即使紧邻动词，也不能因此变成执行人。
+        body = re.sub(rf"({RECIPIENT}\s*(?:{JOINT_PERSON}\s*{OWNER_SEPARATOR}\s*)*){n}",
+                      r"\1（联系对象）", body)
+        if any(name in names for _, names in joint_assignments(body)):
+            return True
         if re.search(fr"{n}\s*[,，]?\s*你(?!觉得|认为|能否|是否)|{n}(?:这边|先)(?:来|出|做|负责|联系|准备|整理|跟进|确认|提交)", body):
             return True
         if re.search(fr"(?:由|交给|指派给|负责人[为是：:\s]*){n}|{n}\s*(?:来|将|会|在|于|须|需|负责|跟进|提交|整理|完成|准备|协调|对接|更新|撰写|制作|确认|联系|核对|发布|(?:will|owns?|to|must|is assigned)\b)|(?:assigned to|owner\s*[:=])\s*{n}\b", body, re.I):
             return True
         if re.search(fr"{n}\s*{DUE_PHRASE.pattern}\s*(?:负责|完成|提交|交付|整理|确认|联系|核对|发布)", body, re.I):
+            return True
+        if name == (prefix["speaker"] if prefix else speaker) and re.match(r"我(?:会|将)?(?:和|与|跟|同)", body) and any(joint_assignments(body)):
             return True
         if name == (prefix["speaker"] if prefix else speaker) and re.search(
             fr"我\s*(?:(?:{DUE_PHRASE.pattern})\s*)?(?:来|负责|会|将|去|跟进|提交|整理|完成|准备|协调|对接|更新|撰写|制作|核对|明天|下周|本周)|\bI(?: will|'ll| own)\b",
@@ -544,6 +559,104 @@ NAMED_ASSIGNMENT = re.compile(
     rf"|(?:^|(?<=[，,：:；;。\s]))(?P<name>{NAME})\s*(?:来负责|负责)")
 
 
+OWNER_SEPARATOR = r"(?:[、,，/]|和|与|及|跟|\band\b)"
+JOINT_PERSON = r"(?:(?:(?![和与及跟])[\u3400-\u9fff]){2,4}?|[A-Z][A-Za-z'-]*(?: [A-Z][a-z'-]+)?)"
+JOINT_VERB = r"负责|跟进|测试?|核对|完成|准备|整理|处理|对接|确认|提交|制作|维护|检查|校验|编写|更新"
+JOINT_MODE = r"(?:一起|共同|一块|协同|配合|合作|分别)"
+RECIPIENT = r"(?:通知|告知|询问|征询|发给|抄送|转告|联系)"
+ASSIGN_TO = r"(?:由|请|交给|指派给|让)"
+JOINT_LIST = re.compile(
+    rf"(?:^|(?<=[，,。；;：:\s])|(?={ASSIGN_TO}))(?:(?:先|再|改)?{ASSIGN_TO})?\s*"
+    rf"(?P<names>{JOINT_PERSON}(?:\s*{OWNER_SEPARATOR}\s*{JOINT_PERSON})+)\s*"
+    rf"(?:(?:{JOINT_MODE}|来)?(?={JOINT_VERB})|(?i:will|to|own|must)\b)")
+JOINT_PARTNER = re.compile(
+    rf"(?:并)?(?:和|与|跟|同|拉上|叫上|联合)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*"
+    rf"(?:{JOINT_MODE}|(?={JOINT_VERB}))")
+DENIED_ROLE = re.compile(
+    rf"(?:不要|不必|不用|无需|不能|不得|不再|别|不(?=由))(?:再)?(?:叫上|拉上|安排|请|让|与|和|跟|由)\s*"
+    rf"(?P<names>{JOINT_PERSON}(?:\s*{OWNER_SEPARATOR}\s*{JOINT_PERSON})*)"
+    rf"(?=(?:来|{JOINT_MODE})?(?:{JOINT_VERB}|[，,。；;！]|$))[^，,。；;！但]*")
+EN_NAME = r"[A-Z][A-Za-z'-]*(?: [A-Z][a-z'-]+)?"
+EN_PARTNER = re.compile(rf"\b(?i:with)\s+(?P<names>{EN_NAME}(?:\s+(?i:and)\s+{EN_NAME})*)\b")
+
+
+def split_owners(text):
+    """公开字段仍为字符串，核对时按首次出现的顺序逐人处理。"""
+    return list(dict.fromkeys(n.strip() for n in re.split(OWNER_SEPARATOR, text or "", flags=re.I) if n.strip()))
+
+
+def joint_assignments(text):
+    """只取协作句式中的执行人，普通并列宾语、收件人和否定指派不参与认领。"""
+    matches = sorted((m for pattern in (JOINT_LIST, JOINT_PARTNER, EN_PARTNER) for m in pattern.finditer(text)),
+                     key=lambda m: (m.start(), -m.end()))
+    end = 0
+    for m in matches:
+        if m.start() < end:
+            continue
+        lead = re.split(r"[，,。；;.!?]", text[:m.start()])[-1]
+        if re.search(r"不要|不用|不再|不必|无需|不能|不得|\b(?:not|never)\b", lead, re.I):
+            continue
+        if m.re is JOINT_PARTNER and re.search(RECIPIENT + JOINT_PERSON + r"$", lead):
+            continue
+        if m.re is EN_PARTNER and re.search(r"\b(?:shar(?:e|ing)|send|provide|inform|notify)\b", lead, re.I):
+            continue
+        names = split_owners(m["names"])
+        if any(n.startswith(("你", "我", "由", "请")) or re.match(rf"(?:{JOINT_VERB}|{RECIPIENT})", n)
+               or n in ("大家", "嘉宾", "客户", "团队", "现场", "设备", "负责人") for n in names):
+            continue
+        end = m.end()
+        yield m, names
+
+
+def assignment_clauses(text, separator):
+    """分隔独立任务时保留联名主语中的顿号、逗号和 and。"""
+    spans = [m.span("names") for m, _ in joint_assignments(text)]
+    start = 0
+    for match in separator.finditer(text):
+        if not any(a <= match.start() < b for a, b in spans):
+            yield text[start:match.start()]
+            start = match.end()
+    yield text[start:]
+
+
+def joint_task(text):
+    """提取共同执行人，去除协作称谓后用剩余的动作和对象核对内容。"""
+    parts, people, end = [], [], 0
+    for match, names in joint_assignments(text):
+        parts.append(text[end:match.start()])
+        people.extend(names)
+        end = match.end()
+    return "".join(parts) + text[end:], list(dict.fromkeys(people))
+
+
+def assignment_evidence(task, main_task, quotes, meeting_date):
+    """在现有任务范围内保留协作原句，并排除同一引文中另一组人的独立分工。"""
+    scoped = list(task_clauses(task, quotes))
+    if main_task != task:
+        scoped.extend(q for q in task_clauses(main_task, quotes) if supported(main_task, [q], meeting_date))
+    coworkers, unrelated = [], set()
+    for quote in quotes:
+        for clause in assignment_clauses(PREFIX.sub("", quote, count=1), TASK_SEPARATOR):
+            work, names = joint_task(clause)
+            if not names:
+                continue
+            if supported(work, [task], meeting_date) or supported(task, [work], meeting_date):
+                scoped.append(clause)
+                coworkers.extend(names)
+            else:
+                unrelated.add(clause)
+    if unrelated:
+        filtered = []
+        for quote in scoped:
+            if any(part in quote for part in unrelated):
+                filtered.extend(part for part in assignment_clauses(quote, TASK_SEPARATOR)
+                                if PREFIX.sub("", part, count=1) not in unrelated)
+            else:
+                filtered.append(quote)
+        scoped = filtered
+    return list(dict.fromkeys(scoped)), list(dict.fromkeys(coworkers))
+
+
 def assigned_by_evidence(name, content, task_quotes, refs, grounder):
     """返回负责人是否有据及对应的拍板子句，并补入真实自荐原句的坐标。"""
     if not name:
@@ -685,35 +798,51 @@ def same_summary(left, right, owners):
             or SequenceMatcher(None, a, b).ratio() >= .87)
 
 
+ACTION_START = re.compile(r"^(?:负责|联系|确认|修改|准备|制作|整理|测试?|提交|跟进|安排|核对|对接|发送|发|落实|出|做|"
+                          r"编写|汇总|检查|记录|收集|更新|完成|交付|设计|审核|统计|\b(?:will|must|prepare|test|submit)\b)", re.I)
+
+
 def action_subject(text, item, people=()):
-    name = item["owner"]
-    if item["owner_status"] == "explicit" and name and name not in text and not any(p in text for p in people):
-        return name + re.sub(r"^(?:由我|我(?:这边)?(?:可以)?|(?:那)?你)", "", text)
-    return text
+    names = split_owners(item["owner"])
+    if not names or item["owner_status"] != "explicit" or all(n in text for n in names):
+        return text
+    other_people = set(people) - set(names)
+    if any(text.startswith(p) for p in other_people):
+        return text
+    for wording in (text, item["content"]):
+        if all(n in wording for n in names):
+            return wording
+        body = re.sub(r"^(?:由我|我(?:这边)?(?:可以)?|(?:那)?你)", "", wording).strip()
+        if not any(n in body for n in people) and (ACTION_START.match(body) or DATE_EXPR.match(body)):
+            return item["owner"] + (" " if body.isascii() else "") + body
+    # 名词性概括保留其语序；已核实正文也无动词开头时单列负责人。
+    return item["content"].rstrip("。；;") + f"（负责人：{item['owner']}）"
 
 
-def summary_clauses(line):
-    """独立分工、决定或限制分别定位，将条件前件与后件保留在同一子句。"""
+def summary_clauses(line, section, people, verified_statements):
+    """逗号默认连接同一陈述，仅在另一独立分工、未决议题或条件限制开始时另行归栏。"""
     for a, b in sentence_spans(line):
-        current = ""
-        for part in re.split(r"[，,]|(?:并且|且)(?=[^，,。；]*(?:不得|禁止|不要|不能|未定|待定))", line[a:b]):
-            part = part.strip(" 。；;")
-            if not part:
+        sentence = line[a:b].strip(" 。；;")
+        if section == "discussion" or sentence in verified_statements:
+            if sentence:
+                yield sentence
+            continue
+        start = 0
+        joint_names = [m.span("names") for m, _ in joint_assignments(sentence)]
+        for boundary in re.finditer(r"[，,]|并且|且", sentence):
+            if any(a <= boundary.start() < b for a, b in joint_names):
                 continue
-            condition = re.match(r"^(?:如果|若|除非|只要|一旦)", current) and not re.search(r"就|则|不得|不要|必须", current)
-            # “明天下午五点前给结果”等时限说明与前面的任务共用主体。
-            deadline = DUE_PHRASE.match(part) and re.search(r"给结果|发群里|交付|提交|完成", part)
-            if current and (condition or deadline or re.match(r"^(?:至于|记住$|注意$)", current)
-                            or re.search(r"(?:之?前|之后|时|的情况下)$", current)):
-                current += "，" + part
-                yield current
-                current = ""
-            else:
-                if current:
-                    yield current
-                current = part
-        if current:
-            yield current
+            tail = sentence[boundary.end():].lstrip()
+            head = re.split(r"[，,且]", tail, maxsplit=1)[0]
+            new_task = NAMED_ASSIGNMENT.match(head) or any(head.startswith(n) and owner_supported(n, [head]) for n in people)
+            new_question = re.match(r"^(?:至于|关于)?[^，,。；;]{2,20}?(?:暂不定|待定|下次再讨论)$", head)
+            condition = re.search(r".+(?:未定|没确定|未确定|确认)(?:之?前).*(?:不得|禁止|不要|不能)", head)
+            if (new_task and not re.search(r"负责(?:过)?的", head)) or new_question or condition:
+                if sentence[start:boundary.start()].strip():
+                    yield sentence[start:boundary.start()].strip()
+                start = boundary.end()
+        if sentence[start:].strip():
+            yield sentence[start:].strip()
 
 
 def summary_action(clause, actions, people, meeting_date):
@@ -721,13 +850,13 @@ def summary_action(clause, actions, people, meeting_date):
     mentioned = {p for p in people if p in clause}
     strong, related = [], []
     for index, item in enumerate(actions):
-        owner = item["owner"]
-        if mentioned and (owner not in mentioned or any(p != owner and clause.startswith(p) for p in mentioned)):
+        names = split_owners(item["owner"])
+        if mentioned and (mentioned.isdisjoint(names) or any(clause.startswith(p) for p in mentioned.difference(names))):
             continue
         # 同名负责人本身不是两项任务相同的依据。
         left, right = clause, item["content"]
-        if owner:
-            left, right = left.replace(owner, ""), right.replace(owner, "")
+        for name in names:
+            left, right = left.replace(name, ""), right.replace(name, "")
         if supported(left, [right], meeting_date):
             strong.append(index)
         elif same_task(left, right):
@@ -736,10 +865,63 @@ def summary_action(clause, actions, people, meeting_date):
     return matches[0] if len(matches) == 1 else None
 
 
+OPENING = re.compile(r"过一下|同步|汇报|进展|安排|核对|讨论|商量|议程|回顾|围绕|主要|今天|复盘|盘点|review|agenda", re.I)
+VAGUE_OVERVIEW = re.compile(r"^(?:本次会议|会议|大家|今天|我们|先|主要|一起|讨论|同步|过一下|核对|了|一下|相关|有关|事项|工作|的|情况|进展|安排|内容|议题|[，,。 ])+$")
+
+
+def discussion_fallback(grounder, items, used, owners):
+    """优先采用有主题的开场；无议程句时从已核实条目的对象归纳议题。"""
+    first = None
+    examined = 0
+    for segment in grounder.segments.values():
+        if is_header(segment.text):
+            continue
+        for a, b in sentence_spans(segment.text):
+            sentence = segment.text[a:b]
+            if prefix := PREFIX.match(sentence):
+                a += prefix.end()
+            b = min(b, a + 180)
+            text = grounder.text[segment.char_start+a:segment.char_start+b].strip(" 。；;")
+            if not text or re.fullmatch(r"各位好|大家好|好的?|收到|明白|谢谢(?:大家)?", text):
+                continue
+            refs = [grounder.reference(segment, a, b, "exact")]
+            first = first or (text, refs)
+            if (OPENING.search(text) and not VAGUE_OVERVIEW.fullmatch(text)
+                    and not any(same_summary(text, other, owners) for other in used)):
+                return text, refs
+            examined += 1
+            if examined >= 8:
+                break
+        if examined >= 8:
+            break
+    topics = {}
+    for item in items:
+        if not item["source_refs"]:
+            continue
+        text = item["content"]
+        if item.get("evidence_status") == "needs_review" and (
+            item["item_type"] != "question" or not supported(text, [r["quote"] for r in item["source_refs"]])
+        ):
+            continue
+        for name in split_owners(item["owner"]):
+            text = text.removeprefix(name)
+        text = re.sub(r"^(?:本次|会议|大家|已经|决定|由我|我|负责|不做|不再|优先|是否)+", "", text)
+        text = DUE_PHRASE.sub("", text).strip(" ，,。；;")
+        text = ACTION_START.sub("", text).strip()
+        topic = re.split(r"[，,。；;]|改为|调整为|定为|采用|不得|仅供|仅限|暂不|尚未|是否|待定|封顶|上限", text, maxsplit=1)[0].strip()
+        if 2 <= len(topic) <= 24:
+            topics.setdefault(topic, []).extend(item["source_refs"])
+        if len(topics) == 3:
+            break
+    if topics:
+        return "会议围绕" + "、".join(topics) + "展开", [r for refs in topics.values() for r in refs]
+    return first
+
+
 def render_summary(sections, conclusions, actions, pending, intro, grounder, people=()):
     """优先保留具体的分工和结论，再去除其他栏目中重复出现的子句。"""
     used = []
-    owners = {i["owner"] for i in actions if i["owner"]}
+    owners = {n for i in actions for n in split_owners(i["owner"])}
     people = set(people) | owners | {s.speaker for s in grounder.segments.values() if s.speaker}
     for key, group in (("action", actions), ("conclusion", conclusions), ("other", []), ("discussion", [])):
         entries = {}
@@ -751,33 +933,41 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
                 entries.setdefault(duplicate, []).extend(sources)
 
         for text, sources in sections[key].items():
+            if group and len(entries) == 4 and text not in entries:
+                break
             collect(text, sources)
-        if not entries:
-            for item in group[:2]:
-                collect(action_subject(item["content"], item, people) if key == "action" else item["content"], item["source_refs"])
-        if key == "discussion" and not entries:
-            for segment in grounder.segments.values():
-                if is_header(segment.text):
+        # 补齐尚未涵盖的条目。仅当同一出处唯一对应某条时，才以出处识别自由改写。
+        covered = set()
+        for text, sources in entries.items():
+            if key == "action":
+                index = summary_action(text, group, people, None)
+                if index is not None:
+                    covered.add(index)
                     continue
-                for a, b in sentence_spans(segment.text):
-                    prefix = PREFIX.match(segment.text[a:b])
-                    a += prefix.end() if prefix else 0
-                    b = min(b, a + 180)
-                    text = segment.text[a:b]
-                    if text and (not used or re.search(r"讨论|商量|议程|回顾|围绕", text)):
-                        collect(text, [grounder.reference(segment, a, b, "exact")])
-                    if entries:
-                        break
-                if entries:
-                    break
+            cited = [i for i, item in enumerate(group) if any(
+                r["document_id"] == q["document_id"] and r["segment_index"] == q["segment_index"]
+                and r["char_start"] < q["char_end"] and q["char_start"] < r["char_end"]
+                for r in sources for q in item["source_refs"])]
+            matches = [i for i in cited if supported(group[i]["content"], [text]) or same_summary(text, group[i]["content"], owners)]
+            covered.update(matches or (cited if len(cited) == 1 else []))
+        for i, item in enumerate(group):
+            if len(entries) >= 4:
+                break
+            if i not in covered:
+                text = action_subject(item["content"], item, people) if key == "action" else item["content"]
+                collect(text, item["source_refs"])
+        if key == "discussion" and not entries:
+            fallback = discussion_fallback(grounder, [*conclusions, *actions, *pending], used, owners)
+            if fallback:
+                collect(*fallback)
         sections[key] = entries
         used.extend(entries)
 
     lines, refs = list(intro), []
     for key, heading, empty in (
-        ("discussion", "本次会议主要讨论", "讨论了相关事项的安排。" if used else "原文仅提供会议基本信息。"),
+        ("discussion", "本次会议主要讨论", "原文仅提供会议基本信息。"),
         ("conclusion", f"核心结论（共 {len(conclusions)} 项）", "详见结论列表。" if conclusions else "暂无已确认结论。"),
-        ("action", f"行动待办（共 {len(actions)} 项，另有 {pending} 项待确认）", "暂无已确认行动项。"),
+        ("action", f"行动待办（共 {len(actions)} 项，另有 {len(pending)} 项待确认）", "暂无已确认行动项。"),
         ("other", "其他重要信息", ""),
     ):
         entries = sections[key]
@@ -792,17 +982,18 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
 def build_summary(claims, items, grounder, meeting_date, metadata, people=()):
     conclusions = [i for i in items if i["confirmation_source"] != "unconfirmed" and i["item_type"] == "conclusion"]
     actions = [i for i in items if i["confirmation_source"] != "unconfirmed" and i["item_type"] == "action_item"]
-    pending = len(items) - len(conclusions) - len(actions)
-    counts = {"discussion": {len(conclusions), len(actions), pending}, "conclusion": {len(conclusions)},
-              "action": {len(actions)}, "other": {pending}}
+    pending = [i for i in items if i["confirmation_source"] == "unconfirmed"]
+    counts = {"discussion": {len(conclusions), len(actions), len(pending)}, "conclusion": {len(conclusions)},
+              "action": {len(actions)}, "other": {len(pending)}}
     sections = {key: {} for key in counts}
     action_entries = {}
-    people = set(people) | {i["owner"] for i in actions if i["owner"]}
+    verified_statements = {i["content"].strip(" 。；;") for i in (*conclusions, *actions)}
+    people = set(people) | {n for i in actions for n in split_owners(i["owner"])}
     people.update(s.speaker for s in grounder.segments.values() if s.speaker)
     people.update((metadata or {}).get("participants", []))
     for claim in claims:
-        refs = [grounder.match(q) for q in claim.evidence]
-        if not refs or not all(refs):
+        refs = [r for q in claim.evidence if (r := grounder.match(q))]
+        if not refs:
             continue
         for line in claim.content.splitlines():
             # 模型偶尔把主题、时间和真正概括连写在同一行，保留元数据之后的概括。
@@ -819,29 +1010,39 @@ def build_summary(claims, items, grounder, meeting_date, metadata, people=()):
                 line = line[label.end():].strip()
             if not line or META_LINE.match(line):
                 continue
-            for clause in summary_clauses(line):
+            for clause in summary_clauses(line, section, people, verified_statements):
+                if section == "discussion" and VAGUE_OVERVIEW.fullmatch(clause) and (conclusions or actions or pending):
+                    continue
+                # 引文缺失时，剩余证据须支撑全部分句，不能借残存的一段带过无据的内容。
+                if len(refs) < len(claim.evidence) and not all(supported(part, [r["quote"] for r in refs], meeting_date)
+                                                               for part in re.split(r"[，,]", clause) if part):
+                    continue
                 target = section
-                sources = [r for r in refs if supported(clause, [r["quote"]], meeting_date)]
+                parts = re.split(r"[，,]", clause) if section == "discussion" else [clause]
+                sources = [r for r in refs if any(supported(part, [r["quote"]], meeting_date) for part in parts if part)]
                 index = None
                 if section in ("conclusion", "action"):
                     decision = next((i for i in conclusions if supported(clause, [i["content"]], meeting_date)), None)
                     named_task = NAMED_ASSIGNMENT.search(clause) or any(
                         owner_supported(n, [clause]) for n in people if n in clause)
-                    if decision and not named_task:
-                        target, sources = "conclusion", decision["source_refs"]
+                    index = summary_action(clause, actions, people, meeting_date)
+                    fragment = re.match(r"^(?:暂(?:时)?不|不再|不得|禁止|只能|仅限|改为|调整为|封顶)", clause)
+                    if decision and (section == "conclusion" or index is None):
+                        if fragment:
+                            clause = decision["content"].strip(" 。；;")
+                        target, sources, index = "conclusion", decision["source_refs"], None
+                    elif index is not None:
+                        target, sources = "action", actions[index]["source_refs"]
                     elif deferred(clause, accepted=True) or (not named_task and IMPORTANT.search(clause)):
                         target = "other"
-                    else:
-                        index = summary_action(clause, actions, people, meeting_date)
-                        if index is not None:
-                            target = "action"
-                            # 取已核实行动项的出处，避免把错引的另一个人的发言挂到此句。
-                            sources = actions[index]["source_refs"]
-                        elif section == "action" or named_task:
-                            continue
+                    elif section == "action" or named_task or fragment:
+                        continue
                 if target == "conclusion" and not conclusions:
                     continue
                 if target == "other":
+                    # 已拍板的限制由结论栏统一呈现，保留另有依据的未决条件。
+                    if any(clause.strip("。；") in i["content"] for i in conclusions):
+                        continue
                     if not (deferred(clause) or IMPORTANT.search(clause)):
                         continue
                     # 未决或限制的概括必须能回到包含相应限定的原话。
@@ -890,7 +1091,7 @@ def build_summary(claims, items, grounder, meeting_date, metadata, people=()):
 def verify(result: Extraction, grounder, meeting_date, metadata=None):
     items = []
     people = {s.speaker for s in grounder.segments.values() if s.speaker}
-    people.update(c.owner for c in result.items if c.owner)
+    people.update(n for c in result.items for n in split_owners(c.owner))
     people.update((metadata or {}).get("participants", []))
     people.update(n for n in result.participants if n in grounder.text)
     for c in result.items:
@@ -899,34 +1100,49 @@ def verify(result: Extraction, grounder, meeting_date, metadata=None):
         quotes = [r["quote"] for r in refs]
         kind, content = c.item_type, c.content
         owner, owner_state = c.owner, c.owner_status
-        owner_ok, directive = False, None
+        directive = None
         task = content
-        inferred_owner = False
+        verified_owners = []
         if kind == "action_item":
-            assignment = NAMED_ASSIGNMENT.search(content)
+            task, partners = joint_task(content)
+            assignment = NAMED_ASSIGNMENT.search(task)
+            written = []
             if assignment:
-                candidate = (assignment["name"] or assignment["assignee"]).strip()
-                if candidate not in ("负责人", "大家", "人员", "谁来") and not candidate.startswith(("你", "我")):
-                    if not owner or owner_state != "explicit":
-                        owner, owner_state = candidate, "explicit"
-                        inferred_owner = True
-                    if candidate == owner:
-                        task = (content[:assignment.start()] + content[assignment.end():]).strip(" ，,。；;") or content
-            if owner and owner_state == "explicit":
-                task = task.removeprefix(owner).lstrip() or task
-            # 任务正文可附交付细节及发布限制，认领与否决针对具体主任务。
+                name = (assignment["name"] or assignment["assignee"]).strip().removesuffix("这边")
+                if name not in ("负责人", "大家", "人员", "谁来") and not name.startswith(("你", "我")):
+                    written.append(name)
+                    task = (task[:assignment.start()] + task[assignment.end():]).strip(" ，,。；;") or content
+            stated = split_owners(owner)
+            written.extend(partners)
+            candidates = list(dict.fromkeys((stated if owner_state == "explicit" else []) + written))
+            # 分工正文开头可直接写姓名；其余提及对象的人名仍是任务内容的一部分。
+            for name in candidates:
+                task = task.removeprefix(name).lstrip(" ，,") or task
             main_task = re.split(r"[，,；;。]", task, maxsplit=1)[0] or task
             quotes = action_sentences(task, quotes, None)
-            if owner and owner_state == "explicit":
-                owner_ok, directive = assigned_by_evidence(owner, main_task, task_clauses(task, quotes), refs, grounder)
-                if directive:
-                    cite_adjacent_delivery(refs, grounder, main_task, owner, directive, c.due_date_raw)
-                quotes = action_sentences(task, [r["quote"] for r in refs], directive, people - {owner})
+            scoped, coworkers = assignment_evidence(task, main_task, quotes, meeting_date)
+            candidates.extend(n for n in coworkers if n not in candidates)
+            # 狭窄引文可能从“别叫上某人”的人名处开始，须在原句中检查否定。
+            excluded = {n for r in refs for m in DENIED_ROLE.finditer(grounder.context(r))
+                        for n in split_owners(m["names"])}
+            for name in candidates:
+                if name in excluded:
+                    continue
+                ok, approval = assigned_by_evidence(name, main_task, scoped, refs, grounder)
+                if ok:
+                    verified_owners.append(name)
+                    if approval:
+                        directive = directive or approval
+                        cite_adjacent_delivery(refs, grounder, main_task, name, approval, c.due_date_raw)
+            if candidates:
+                quotes = action_sentences(task, [r["quote"] for r in refs], directive, people - set(verified_owners))
         contexts = [grounder.context(r, task if kind == "action_item" else None) for r in refs]
         veto = False
         if kind == "action_item":
-            contexts = action_sentences(task, contexts, directive, people - {owner})
-            veto = any(blocks_action(main_task if directive else task, s) for s in contexts)
+            contexts = action_sentences(task, contexts, directive, people - set(verified_owners))
+            # 只排除协作者时不撤销其他人的分工；正文的否定词仍与完整原句核对。
+            veto = any(blocks_action(main_task if directive else task,
+                                     DENIED_ROLE.sub("", s) if verified_owners else s) for s in contexts)
         context = " ".join(dict.fromkeys(contexts))
         grounded = bool(refs) and all(found) and supported(task, quotes, meeting_date) and not loses_negation(task, context)
         tentative = veto or (not directive and deferred(context))
@@ -942,14 +1158,21 @@ def verify(result: Extraction, grounder, meeting_date, metadata=None):
             if directive:
                 deliveries = [q for q in quotes if task_delivery(main_task, q)]
                 task_quotes = task_quotes + [directive] + deliveries
-            if owner_state == "explicit" and (tentative or not owner_ok or (inferred_owner and not grounded)):
-                if owner:
-                    grounded = False
-                owner_state = "tbd"
-            elif owner and owner_state != "explicit":
+            if tentative:
+                verified_owners = []
+            elif not grounded:
+                # 仅从正文推断的人名还需要整项任务的内容支持。
+                verified_owners = [n for n in verified_owners if owner_state == "explicit" and n in stated]
+            if (set(candidates) | set(stated)) - set(verified_owners):
                 grounded = False
-            if owner_state != "explicit":
-                owner = None
+            owner = "、".join(verified_owners) or None
+            # 模型字段和数据库都限 255 个字符。补全后超限时交由人工核对，避免截断姓名。
+            if owner and len(owner) > 255:
+                owner, grounded = None, False
+            if owner:
+                owner_state = "explicit"
+            elif candidates or owner_state == "explicit":
+                owner_state = "tbd"
             if due_state == "unmentioned":
                 raw = None
             elif raw and not any(has_deadline(raw, q, meeting_date) for q in task_quotes):
