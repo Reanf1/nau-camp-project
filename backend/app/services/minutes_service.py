@@ -1,0 +1,223 @@
+"""以会议行串行化短写事务；模型在两次事务之间运行，不持有连接。"""
+from collections import Counter
+from datetime import timedelta
+from uuid import uuid4
+
+from sqlalchemy import select, update
+
+from app.core.errors import AppError
+from app.db.base import utcnow
+from app.models import MeetingDocument, Minutes, MinutesItem
+from app.schemas.api import ItemOut, MinutesOut
+from . import llm_client
+from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, meeting_row, minutes_row, require_unlocked, snapshot
+from .verifier import Grounder, verify
+
+GROUP = {"conclusion": "conclusions", "question": "questions", "action_item": "action_items"}
+
+
+def _view(session, row):
+    groups = {name: [] for name in (*GROUP.values(), "review_items")}
+    query = select(MinutesItem).where(MinutesItem.minutes_id == row.id, MinutesItem.deleted_at.is_(None))
+    for item in session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id)):
+        group = "review_items" if item.evidence_status == "needs_review" else GROUP[item.item_type]
+        groups[group].append(ItemOut.model_validate(item))
+    fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
+    if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
+        fields["status"] = "saved" if row.document_id else "failed"
+    return MinutesOut(**fields, **groups)
+
+
+def get(db, mid):
+    with db.read() as session:
+        meeting_row(session, mid)
+        row = minutes_row(session, mid)
+        if not row:
+            raise AppError(404, 40401, "会议尚未生成纪要")
+        return _view(session, row)
+
+
+def saved_for_export(db, minutes_id):
+    with db.read() as session:
+        row = session.get(Minutes, minutes_id)
+        if not row or row.document_id is None:
+            raise AppError(404, 40401, "没有可导出的已保存纪要")
+        meeting = meeting_row(session, row.meeting_id)
+        return meeting, _view(session, row)
+
+
+def _token(row):
+    return tuple(getattr(row, key) for key in LOCK_FIELDS)
+
+
+def generate(db, config, mid, body):
+    with db.write() as session:
+        meeting = meeting_row(session, mid, lock=True)
+        row = minutes_row(session, mid)
+        require_unlocked(row)
+        regenerate = body.mode == "regenerate"
+        if regenerate and not body.confirm_overwrite:
+            raise AppError(409, 40908, "重新生成将覆盖旧稿，请先确认")
+        if row and row.status == "saved" and not regenerate:
+            return _view(session, row)
+        # 已获确认的重生成若中断，ensure 可在租约到期后接手同一版原文。
+        overwrites = regenerate or bool(row and row.document_id)
+        doc = active_doc(session, mid)
+        if row is None:
+            row = Minutes(meeting_id=mid)
+            session.add(row)
+            session.flush()
+        row.status = "generating"
+        row.generation_attempt_id = str(uuid4())
+        row.target_document_id, row.source_content_hash, row.base_revision_no = doc.id, doc.content_hash, row.revision_no
+        row.lease_expires_at = utcnow() + timedelta(seconds=180)
+        token, rid, meeting_date = _token(row), row.id, meeting.meeting_date
+
+    try:
+        # 建立一致的只读快照后立即释放连接，调用模型时不占事务。
+        with db.read() as session:
+            source = session.get(MeetingDocument, token[1])
+            spans = snapshot(session, source)
+            grounder = Grounder(source.id, source.normalized_text, spans)
+        result = llm_client.extract(db, config, rid, spans)
+        summary, refs, items = verify(result, grounder, meeting_date)
+        with db.write() as session:
+            meeting = meeting_row(session, mid, lock=True)
+            row, current = minutes_row(session, mid), active_doc(session, mid)
+            if (row.status != "generating" or _token(row) != token or row.revision_no != token[3]
+                    or (current.id, current.content_hash) != token[1:3]
+                    or not row.lease_expires_at or row.lease_expires_at <= utcnow()):
+                raise AppError(409, 40901, "本次生成已过期，已保留当前版本")
+            before = _view(session, row).model_dump(mode="json") if row.document_id else None
+            if before:
+                before["status"] = "saved"
+            if overwrites:
+                session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
+                                .values(deleted_at=utcnow()))
+                meeting.allocation_revision += 1
+            ordinals = Counter()
+            for item in items:
+                kind = item["item_type"]
+                ordinals[kind] += 1
+                session.add(MinutesItem(minutes_id=rid, ordinal=ordinals[kind], **item))
+            row.document_id, row.summary, row.summary_source_refs = current.id, summary, refs
+            row.status, row.needs_regenerate, row.last_generation_error = "saved", False, None
+            row.revision_no += 1
+            row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
+            row.prompt_version = llm_client.PROMPT_VERSION
+            clear_lock(row)
+            session.flush()
+            after = _view(session, row)
+            if overwrites:
+                audit(session, "minutes", rid, "regenerate_overwrite", before, after.model_dump(mode="json"))
+            return after
+    except Exception as exc:
+        with db.write() as session:
+            meeting_row(session, mid, lock=True, include_deleted=True)
+            row = minutes_row(session, mid)
+            if _token(row) == token:
+                row.status = "saved" if row.document_id else "failed"
+                row.last_generation_error = exc.message if isinstance(exc, AppError) else "生成失败"
+                clear_lock(row)
+        raise
+
+
+def _update_item(item, edit, grounder):
+    fields = edit.model_fields_set
+    if "content" in fields:
+        if not (edit.content or "").strip():
+            raise AppError(422, 42210, "条目内容不能为空")
+        item.content = edit.content.strip()
+    for key in ("item_type", "status", "owner_status", "due_date_status"):
+        if key in fields and getattr(edit, key) is None:
+            raise AppError(422, 42200, f"{key} 不能为空")
+    for key in fields & {"item_type", "status", "owner", "due_date", "due_date_raw"}:
+        setattr(item, key, getattr(edit, key))
+    for key, state in (("owner", "owner_status"), ("due_date", "due_date_status")):
+        value = getattr(item, key)
+        if state in fields:
+            setattr(item, state, getattr(edit, state))
+        elif key in fields:
+            missing = "tbd" if key == "due_date" and item.due_date_raw else "unmentioned"
+            setattr(item, state, "explicit" if value else missing)
+        elif key == "due_date" and "due_date_raw" in fields and not value:
+            item.due_date_status = "tbd" if item.due_date_raw else "unmentioned"
+        if getattr(item, state) != "explicit":
+            setattr(item, key, None)
+        elif not value:
+            setattr(item, state, "tbd")
+    if item.due_date_status == "unmentioned" and ("due_date" in fields or "due_date_status" in fields):
+        item.due_date_raw = None
+    if "source_refs" in fields:
+        if edit.source_refs is None:
+            raise AppError(422, 42212, "出处须为数组")
+        item.source_refs = grounder.validate_manual(edit.source_refs)
+        if item.source_refs:
+            item.evidence_status = "verified"
+            item.review_hint = None
+        elif item.evidence_status != "needs_review":
+            item.evidence_status = "manual"
+    elif "content" in fields and item.evidence_status != "needs_review":
+        item.evidence_status = "manual"
+    item.is_manually_edited = True
+
+
+def edit(db, rid, body):
+    # 先查稳定的父键，再以与生成流程相同的顺序加锁；防止 MySQL 交叉锁等待。
+    with db.read() as session:
+        mid = session.scalar(select(Minutes.meeting_id).where(Minutes.id == rid))
+    if mid is None:
+        raise AppError(404, 40401, "纪要不存在")
+    with db.write() as session:
+        meeting = meeting_row(session, mid, lock=True)
+        row = minutes_row(session, mid)
+        require_unlocked(row)
+        if row.document_id is None:
+            raise AppError(404, 40401, "尚无已保存的纪要")
+        if row.revision_no != body.revision_no:
+            raise AppError(409, 40901, "纪要版本已更新", {"revision_no": row.revision_no})
+        before = _view(session, row).model_dump(mode="json")
+        doc = session.get(MeetingDocument, row.document_id)
+        grounder = Grounder(doc.id, doc.normalized_text, snapshot(session, doc))
+        if "summary" in body.model_fields_set:
+            if not (body.summary or "").strip():
+                raise AppError(422, 42210, "摘要不能为空")
+            row.summary = body.summary.strip()
+        if "summary_source_refs" in body.model_fields_set:
+            if body.summary_source_refs is None:
+                raise AppError(422, 42212, "摘要出处须为数组")
+            row.summary_source_refs = grounder.validate_manual(body.summary_source_refs)
+        existing = {i.id:i for i in session.scalars(select(MinutesItem).where(
+            MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None)))}
+        ids = [e.id for e in body.items if e.id is not None] + body.delete_item_ids
+        if len(ids) != len(set(ids)) or any(i not in existing for i in ids):
+            raise AppError(422, 42200, "条目编号重复、已删除或不属于本纪要")
+        ordinals = Counter()
+        for item in existing.values():
+            ordinals[item.item_type] = max(ordinals[item.item_type], item.ordinal)
+        for e in body.items:
+            if e.id is None:
+                if not (e.content or "").strip():
+                    raise AppError(422, 42210, "新增条目内容不能为空")
+                if not e.item_type:
+                    raise AppError(422, 42200, "新增条目须指定类型")
+                item = MinutesItem(minutes_id=rid, item_type=e.item_type, evidence_status="manual",
+                                   owner_status="unmentioned", due_date_status="unmentioned")
+                session.add(item)
+            else:
+                item = existing[e.id]
+            if e.id is None or (e.item_type and e.item_type != item.item_type):
+                ordinals[e.item_type] += 1
+                item.ordinal = ordinals[e.item_type]
+            _update_item(item, e, grounder)
+        for item_id in body.delete_item_ids:
+            existing[item_id].deleted_at = utcnow()
+        if body.delete_item_ids:
+            meeting.allocation_revision += 1
+        row.status = "saved"
+        clear_lock(row)
+        row.revision_no += 1
+        session.flush()
+        after = _view(session, row)
+        audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))
+        return after

@@ -1,34 +1,57 @@
-import axios from 'axios'
+import axios, { type AxiosRequestConfig } from 'axios'
+import type { ApiResponse } from '../types'
 
-/** 后端统一响应包体 */
-interface Envelope<T> {
-  code: number
-  message: string
-  data: T
-  trace_id: string | null
+const http = axios.create({ baseURL: '/api', timeout: 15_000 })
+
+export class ApiError extends Error {
+  constructor(
+    public readonly httpStatus: number,
+    public readonly code: number,
+    message: string,
+    public readonly data: unknown = null,
+    public readonly traceId: string | null = null,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
 }
 
-const http = axios.create({
-  baseURL: '/api',
-  timeout: 10_000,
+function envelopeError(status: number, body: Partial<ApiResponse<unknown>>, message: string, trace?: string) {
+  return new ApiError(status, body.code ?? 0, body.message || message, body.data ?? null, body.trace_id ?? trace ?? null)
+}
+
+http.interceptors.response.use(response => response, async (cause: unknown) => {
+  if (!axios.isAxiosError(cause)) throw cause
+  const response = cause.response
+  let body = response?.data
+  // 导出接口的错误包也会被 Axios 包装为 Blob，先还原才能显示业务码和排查编号。
+  if (body instanceof Blob) {
+    try { body = JSON.parse(await body.text()) } catch { body = null }
+  }
+  const message = response ? cause.message : cause.code === 'ECONNABORTED'
+    ? '请求超时，请重新载入检查处理结果' : '无法连接服务，请检查网络后重试'
+  throw envelopeError(response?.status ?? 0, body ?? {}, message, response?.headers['x-trace-id'])
 })
 
-// 统一拆包：业务代码直接拿到 data，非 0 的 code 直接抛出
-http.interceptors.response.use(
-  (response) => {
-    const body = response.data as Envelope<unknown>
-    if (body && typeof body.code === 'number' && body.code !== 0) {
-      return Promise.reject(new Error(body.message || `接口返回错误码 ${body.code}`))
-    }
-    return (body?.data ?? body) as never
-  },
-  (error) => {
-    const message: string =
-      error?.response?.data?.message || error?.message || '网络请求失败，请确认后端已启动'
-    return Promise.reject(new Error(message))
-  },
-)
+export async function request<T>(config: AxiosRequestConfig): Promise<T> {
+  const response = await http.request<ApiResponse<T>>(config)
+  const body = response.data
+  if (body.code !== 0) throw envelopeError(response.status, body, '接口响应异常')
+  return body.data
+}
 
 export function get<T>(url: string): Promise<T> {
-  return http.get(url) as unknown as Promise<T>
+  return request<T>({ url })
+}
+
+export async function download(url: string, format: string): Promise<Blob> {
+  const response = await http.get<Blob>(url, { params: { format }, responseType: 'blob' })
+  return response.data
+}
+
+export function errorText(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    return [cause.message, cause.code && String(cause.code), cause.traceId && '排查编号 ' + cause.traceId].filter(Boolean).join(' · ')
+  }
+  return cause instanceof Error ? cause.message : '请求失败，请重试'
 }

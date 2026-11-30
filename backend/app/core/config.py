@@ -1,0 +1,80 @@
+"""应用配置。测试通过应用工厂显式传入 Settings(_env_file=None)。"""
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_host: str = "127.0.0.1"
+    app_port: int = 8000
+    log_level: str = "info"
+    database_url: str = "sqlite:///./peixun.db"
+    dashscope_api_key: SecretStr = SecretStr("")
+    dashscope_region: str = "cn-beijing"
+    dashscope_workspace_id: str = ""
+    llm_mode: Literal["mock", "openai"] = "mock"
+    llm_provider: str = "dashscope"
+    llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    llm_api_key: SecretStr = SecretStr("")
+    llm_model: str = "deepseek-v4.1-flash"
+    llm_decision_model: str = ""
+    llm_enable_thinking: bool = False
+    llm_decision_enable_thinking: bool = True
+    llm_temperature: float = 0.2
+    llm_max_tokens: int = Field(8192, gt=0)
+    llm_stream_upstream: bool = True
+    llm_timeout_seconds: float = Field(90, gt=0)
+    asr_mode: Literal["mock", "cloud"] = "mock"
+    asr_provider: str = "dashscope"
+    asr_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
+    asr_api_key: SecretStr = SecretStr("")
+    asr_model: str = "qwen-audio-3.1-asr-flash"
+    asr_timeout_seconds: float = 90
+    tts_mode: Literal["mock", "cloud"] = "mock"
+    tts_provider: str = "dashscope"
+    tts_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
+    tts_api_key: SecretStr = SecretStr("")
+    tts_model: str = "qwen-audio-3.1-tts-plus"
+    tts_voice: str = "longanhuan_v3.1"
+    tts_format: str = "mp3"
+    tts_timeout_seconds: float = 60
+    realtime_voice_mode: str = "disabled"
+    realtime_voice_provider: str = "dashscope"
+    realtime_voice_ws_url: str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+    realtime_voice_api_key: SecretStr = SecretStr("")
+    realtime_voice_model: str = "qwen3.8-omni-flash-realtime"
+    realtime_voice_voice: str = "Tina"
+    embedding_mode: str = "disabled"
+    embedding_provider: str = "dashscope"
+    embedding_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
+    embedding_api_key: SecretStr = SecretStr("")
+    embedding_model: str = "tongyi-embedding-vision-plus-2026-03-06"
+    embedding_dimension: int = 1024
+    rerank_mode: str = "disabled"
+    rerank_provider: str = "dashscope"
+    rerank_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
+    rerank_api_key: SecretStr = SecretStr("")
+    rerank_model: str = "qwen3.7-text-rerank"
+    t1_max_chars: int = Field(100000, gt=0)
+    t3_max_context_chars: int = 120000
+    max_audio_upload_mb: int = 25
+    max_doc_upload_mb: int = Field(10, gt=0)
+    storage_dir: Path = Path("./storage")
+
+    @model_validator(mode="after")
+    def resolve_keys(self):
+        shared = self.dashscope_api_key.get_secret_value().strip()
+        if shared == "your-dashscope-api-key-here":
+            shared = ""
+        for service in ("llm", "asr", "tts"):
+            key = getattr(self, f"{service}_api_key").get_secret_value().strip()
+            if not key and getattr(self, f"{service}_provider") == "dashscope":
+                key = shared
+            setattr(self, f"{service}_api_key", SecretStr(key))
+        return self

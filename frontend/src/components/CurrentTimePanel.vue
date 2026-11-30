@@ -1,98 +1,35 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-
 import { fetchCurrentTime } from '../api/time'
-import type { TimeInfo } from '../types'
 
-/** 自动重新校准的间隔（毫秒） */
-const SYNC_INTERVAL = 30_000
-
-const info = ref<TimeInfo | null>(null)
-const loading = ref(false)
+const synced = ref<{ clock: number; local: number; timezone: string }>()
+const now = ref(Date.now())
 const error = ref('')
-const syncedAt = ref<Date | null>(null)
-
-// 以上一次后端返回的时间戳为基准，本地每秒推进，避免每秒打一次接口
-const elapsedMs = ref(0)
-
-let tickTimer: number | undefined
-let syncTimer: number | undefined
-
-const pad = (value: number) => String(value).padStart(2, '0')
-
+let tick: number, calibration: number
 const display = computed(() => {
-  if (!info.value) return null
-  const date = new Date(info.value.timestamp * 1000 + elapsedMs.value)
-  return {
-    time: `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
-    date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
-    weekday: `星期${'日一二三四五六'[date.getDay()]}`,
-  }
+  const anchor = synced.value
+  if (!anchor) return '时间未同步'
+  // 以服务器返回的当地钟面为锚点，避免用户所在时区影响显示。
+  return new Date(anchor.clock + now.value - anchor.local).toISOString().slice(11, 19)
 })
-
-async function sync(): Promise<void> {
-  loading.value = true
+async function sync() {
   try {
-    info.value = await fetchCurrentTime()
-    elapsedMs.value = 0
-    syncedAt.value = new Date()
+    const info = await fetchCurrentTime()
+    now.value = Date.now()
+    synced.value = { clock: Date.parse(info.date + 'T' + info.time + 'Z'), local: now.value, timezone: info.timezone }
     error.value = ''
-  } catch (err) {
-    error.value = (err as Error).message
-  } finally {
-    loading.value = false
-  }
+  } catch (cause) { error.value = (cause as Error).message }
 }
-
 onMounted(() => {
   void sync()
-  tickTimer = window.setInterval(() => {
-    elapsedMs.value += 1000
-  }, 1000)
-  syncTimer = window.setInterval(() => {
-    void sync()
-  }, SYNC_INTERVAL)
+  tick = window.setInterval(() => { now.value = Date.now() }, 1000)
+  calibration = window.setInterval(sync, 30_000)
 })
-
-onBeforeUnmount(() => {
-  if (tickTimer) window.clearInterval(tickTimer)
-  if (syncTimer) window.clearInterval(syncTimer)
-})
+onBeforeUnmount(() => { window.clearInterval(tick); window.clearInterval(calibration) })
 </script>
 
 <template>
-  <section class="clock-panel">
-    <div class="clock-head">
-      <div>
-        <p class="clock-label">服务器当前时间</p>
-        <p class="clock-hint">数据来自后端接口，本地每秒走时，每 30 秒自动校准</p>
-      </div>
-      <el-button type="primary" :loading="loading" @click="sync">刷新</el-button>
-    </div>
-
-    <el-skeleton v-if="!display && loading" :rows="2" animated />
-
-    <div v-else-if="display" class="clock-body">
-      <div class="clock-time">{{ display.time }}</div>
-      <div class="clock-date">{{ display.date }} {{ display.weekday }}</div>
-    </div>
-
-    <el-empty v-else description="暂无时间数据" :image-size="80" />
-
-    <div v-if="info" class="clock-meta">
-      <el-tag size="small" type="info" effect="plain">GET /api/v1/time</el-tag>
-      <el-tag size="small" type="success" effect="plain">时区 {{ info.timezone }}</el-tag>
-      <span class="clock-sync">上次同步 {{ syncedAt?.toLocaleTimeString('zh-CN') }}</span>
-    </div>
-
-    <el-alert
-      v-if="error"
-      class="clock-error"
-      type="error"
-      :closable="false"
-      show-icon
-      :title="`获取时间失败：${error}`"
-      description="请确认后端已在 8000 端口启动：uvicorn app.main:app --port 8000"
-    />
-  </section>
+  <button class="clock" :title="error || '服务器时间 UTC' + (synced?.timezone ?? '') + '，点击校准'" @click="sync">
+    <span aria-hidden="true">◷</span> {{ display }}
+  </button>
 </template>

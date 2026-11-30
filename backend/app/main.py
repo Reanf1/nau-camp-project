@@ -1,49 +1,39 @@
-"""FastAPI 应用入口。
-
-当前只提供一个最简接口：返回服务器当前时间，用于验证工程可启动、接口可访问。
-响应沿用项目约定的统一格式：{code, message, data, trace_id}。
-"""
-
-from __future__ import annotations
-
-from datetime import datetime, timedelta
+"""应用工厂仅装配基础设施和路由，导入模块不读取配置或连接数据库。"""
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(
-    title="peixun-demo",
-    version="0.1.0",
-    description="最简骨架：一个返回当前时间的接口",
-)
-
-
-def _utc_offset(now: datetime) -> str:
-    """把时区偏移格式化成 `+08:00` 这种稳定写法，避免依赖系统语言。"""
-    total = int((now.utcoffset() or timedelta()).total_seconds())
-    sign = "-" if total < 0 else "+"
-    hours, minutes = divmod(abs(total) // 60, 60)
-    return f"{sign}{hours:02d}:{minutes:02d}"
+from app.api.routes import health_router, router
+from app.core.config import Settings
+from app.core.errors import register_handlers
+from app.core.trace import TraceMiddleware
+from app.db.session import Database
 
 
-@app.get("/api/v1/time", tags=["system"], summary="当前服务器时间")
-def current_time() -> dict:
-    """返回服务器当前时间。
+def create_app(settings: Settings | None = None):
+    @asynccontextmanager
+    async def lifespan(application):
+        config = settings if settings is not None else Settings()
+        db = Database(config.database_url)
+        application.state.settings = config
+        application.state.db = db
+        try:
+            db.migrate()
+            yield
+        finally:
+            db.engine.dispose()
 
-    - `iso`：带时区偏移的 ISO 8601 字符串，前端可直接解析
-    - `date` / `time`：拆开的日期与时间，便于直接展示
-    - `timestamp`：Unix 秒级时间戳
-    - `timezone`：UTC 偏移，如 `+08:00`
-    """
-    now = datetime.now().astimezone()
-    return {
-        "code": 0,
-        "message": "ok",
-        "data": {
-            "iso": now.isoformat(timespec="seconds"),
-            "date": now.date().isoformat(),
-            "time": now.strftime("%H:%M:%S"),
-            "timestamp": int(now.timestamp()),
-            "timezone": _utc_offset(now),
-        },
-        "trace_id": None,
-    }
+    application = FastAPI(title="可回查原文的会议纪要", version="1.0.0", lifespan=lifespan)
+    application.add_middleware(CORSMiddleware,
+        allow_origin_regex=r"https?://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?",
+        allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-Trace-Id"],
+        expose_headers=["Content-Disposition", "X-Trace-Id"])
+    application.add_middleware(TraceMiddleware)
+    register_handlers(application)
+    application.include_router(health_router)
+    application.include_router(router)
+    return application
+
+
+app = create_app()

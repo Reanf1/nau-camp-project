@@ -1,0 +1,38 @@
+import { download, get, request } from './client'
+import type {
+  Audit, Capabilities, Document, ExportFormat, Meeting, MeetingFields, Minutes, MinutesPatch, Transcript,
+} from '../types/stage1'
+
+const meetings = '/v1/meetings'
+const meetingUrl = (id: number) => meetings + '/' + id
+
+// JSON 保留数组和布尔值，multipart 中的元数据按契约转为文本字段。
+function transcriptBody(source: Transcript, fields: MeetingFields | { confirm_overwrite: boolean }) {
+  if ('raw_text' in source) return { ...source, ...fields }
+  const body = new FormData()
+  body.append('file', source.file)
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) body.append(key, Array.isArray(value) ? JSON.stringify(value) : String(value))
+  }
+  return body
+}
+
+export const getHealth = () => request<{ status: string; database: string }>({ baseURL: '', url: '/health' })
+export const getCapabilities = () => get<Capabilities>('/v1/system/capabilities')
+export const listMeetings = (q = '') => request<Meeting[]>({ url: meetings, params: { q: q || undefined } })
+export const getMeeting = (id: number) => get<Meeting>(meetingUrl(id))
+export const createMeeting = (source: Transcript, fields: MeetingFields) =>
+  request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
+export const deleteMeeting = (id: number) => request<Meeting>({ method: 'DELETE', url: meetingUrl(id) })
+export const getLatestDocument = (id: number) => get<Document>(meetingUrl(id) + '/document')
+export const getDocument = (id: number, docId: number) => get<Document>(meetingUrl(id) + '/documents/' + docId)
+export const replaceDocument = (id: number, source: Transcript, confirm = false) =>
+  request<Document>({ method: 'POST', url: meetingUrl(id) + '/documents', data: transcriptBody(source, { confirm_overwrite: confirm }) })
+export const getAuditLogs = (id: number) => get<Audit[]>(meetingUrl(id) + '/audit-logs')
+export const getMinutes = (id: number) => get<Minutes>(meetingUrl(id) + '/minutes')
+export const generateMinutes = (id: number, mode: 'ensure' | 'regenerate', confirm = false) =>
+  request<Minutes>({ method: 'POST', url: meetingUrl(id) + '/minutes:generate', timeout: 120_000, data: { mode, confirm_overwrite: confirm } })
+export const patchMinutes = (id: number, data: MinutesPatch) =>
+  request<Minutes>({ method: 'PATCH', url: '/v1/minutes/' + id, data })
+export const exportMinutes = (minutesId: number, format: ExportFormat) =>
+  download('/v1/minutes/' + minutesId + '/export', format)

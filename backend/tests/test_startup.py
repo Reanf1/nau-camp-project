@@ -1,0 +1,58 @@
+"""在只含源码、启动器、建表 SQL 的临时目录启动真实 Uvicorn 进程。"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+from app.core.config import BACKEND_DIR
+
+
+def test_run_entrypoint_and_frontend_contract(tmp_path, config):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    shutil.copyfile(BACKEND_DIR / "run.py", backend / "run.py")
+    for source in (BACKEND_DIR / "app").rglob("*.py"):
+        target = backend / source.relative_to(BACKEND_DIR)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    (tmp_path / "db").mkdir()
+    shutil.copyfile(BACKEND_DIR.parent / "db" / "schema.sql", tmp_path / "db" / "schema.sql")
+    env = dict(os.environ, LLM_MODE="mock", DATABASE_URL=config.database_url, APP_HOST="127.0.0.1")
+    process = subprocess.Popen([sys.executable, "backend/run.py", "--port", "0"], cwd=tmp_path, env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        log_file = tmp_path / "logs" / "backend.log"
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+            assert process.poll() is None, log
+            address = re.search(r"Uvicorn running on (http://127\.0\.0\.1:\d+)", log)
+            if address:
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("隔离后端未在时限内启动")
+        base = address[1]
+        with urlopen(base + "/health", timeout=3) as res:
+            assert json.load(res)["data"] == {"database":"ok","status":"ok"}
+        with urlopen(base + "/openapi.json", timeout=3) as res:
+            contract = json.load(res)
+        paths = contract["paths"]
+        assert sum(len(ops) for ops in paths.values()) == 15
+        for url in ["/api/v1/meetings","/api/v1/meetings/{meeting_id}/documents"]:
+            content = paths[url]["post"]["requestBody"]["content"]
+            assert content["application/json"]["schema"]["required"] == ["raw_text"]
+            assert content["multipart/form-data"]["schema"]["required"] == ["file"]
+        assert set(paths["/api/v1/minutes/{minutes_id}/export"]["get"]["responses"]["200"]["content"]) == {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","text/markdown"}
+        assert "trace_id=" in log_file.read_text(encoding="utf-8")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

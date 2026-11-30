@@ -28,13 +28,13 @@ sys.path.insert(0, str(_BACKEND_DIR))
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="会议纪要智能生成系统 - 后端")
-    parser.add_argument("--host", default="0.0.0.0", help="监听地址，默认 0.0.0.0（局域网可访问）")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--host", help="覆盖配置中的监听地址")
+    parser.add_argument("--port", type=int, help="覆盖配置中的监听端口")
     parser.add_argument("--reload", action="store_true", help="代码变更自动重载")
     parser.add_argument(
         "--console", action="store_true", help="同时输出到控制台（默认仅终端交互时开启）"
     )
-    parser.add_argument("--log-level", default="info")
+    parser.add_argument("--log-level", help="覆盖配置中的日志级别")
     return parser.parse_args()
 
 
@@ -57,19 +57,22 @@ def main() -> None:
     try:
         import uvicorn
 
+        from app.core.config import Settings
         from app.core.logging import LOG_FILE, setup_logging, uvicorn_log_config
 
         # 后台运行时 stdout 已丢弃，再打控制台没有意义
         console = args.console or sys.stdout.isatty()
-        setup_logging(console=console)
+        config = Settings()
+        level = args.log_level or config.log_level
+        setup_logging(console=console, level=level)
 
         # uvicorn 更名后的属性名保持一致（reload 会开子进程，需显式传 log_config）
         run_kwargs = {
-            "host": args.host,
-            "port": args.port,
+            "host": args.host or config.app_host,
+            "port": args.port if args.port is not None else config.app_port,
             "log_config": uvicorn_log_config(),
             "access_log": False,  # 访问日志由 app/main.py 中间件记录（带 trace_id）
-            "log_level": args.log_level,
+            "log_level": level,
         }
         if args.reload:
             run_kwargs.update(

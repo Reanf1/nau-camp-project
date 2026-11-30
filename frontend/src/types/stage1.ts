@@ -1,0 +1,135 @@
+export type Kind = 'conclusion' | 'question' | 'action_item'
+export type Presence = 'explicit' | 'tbd' | 'unmentioned'
+export type Stamp = { created_at: string; updated_at: string }
+
+export interface Service {
+  mode: 'mock' | 'openai' | 'cloud'
+  provider: string
+  model: string
+  available: boolean
+  streaming: boolean
+}
+
+export interface Capabilities {
+  llm: Service
+  asr: Service
+  tts: Service
+  limits: {
+    t1_max_chars: number
+    t3_max_context_chars: number
+    max_audio_upload_mb: number
+    max_doc_upload_mb: number
+  }
+}
+
+export interface Meeting extends Stamp {
+  id: number
+  title: string
+  meeting_date: string | null
+  participants: string[]
+  model_name: string | null
+  allocation_revision: number
+  deleted: boolean
+}
+
+export interface Segment {
+  id: number
+  segment_index: number
+  char_start: number
+  char_end: number
+  speaker: string | null
+  text: string
+  uncertain: boolean
+}
+
+export interface Document {
+  id: number
+  meeting_id: number
+  version: number
+  is_active: boolean
+  is_deleted: boolean
+  raw_text: string
+  normalized_text: string
+  content_hash: string
+  char_count: number
+  estimated_tokens: number
+  segments: Segment[]
+}
+
+export interface Ref {
+  document_id: number
+  segment_index: number
+  char_start: number
+  char_end: number
+  quote: string
+  match_level: 'exact' | 'normalized' | 'fuzzy' | 'manual'
+}
+
+export interface Item extends Stamp {
+  id: number
+  minutes_id: number
+  item_type: Kind
+  ordinal: number
+  content: string
+  owner: string | null
+  owner_status: Presence
+  due_date: string | null
+  due_date_raw: string | null
+  due_date_status: Presence
+  status: string
+  source_refs: Ref[]
+  evidence_status: 'verified' | 'needs_review' | 'manual'
+  review_hint: string | null
+  is_manually_edited: boolean
+}
+
+export interface Minutes extends Stamp {
+  id: number
+  meeting_id: number
+  document_id: number | null
+  status: 'pending' | 'generating' | 'saved' | 'failed'
+  needs_regenerate: boolean
+  last_generation_error: string | null
+  summary: string
+  summary_source_refs: Ref[]
+  revision_no: number
+  model_name: string | null
+  prompt_version: string | null
+  conclusions: Item[]
+  questions: Item[]
+  action_items: Item[]
+  review_items: Item[]
+}
+
+export interface Audit {
+  id: number
+  biz_type: 'meeting' | 'minutes'
+  biz_id: number
+  action: 'delete' | 'replace_document' | 'regenerate_overwrite' | 'edit'
+  before_json: Record<string, unknown> | null
+  after_json: Record<string, unknown> | null
+  trace_id: string
+  created_at: string
+}
+
+export type ExportFormat = 'docx' | 'xlsx' | 'md'
+export type WritableItem = Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
+  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'source_refs'>
+export type ItemPatch = ({ id: number } & Partial<WritableItem>) |
+  (Pick<WritableItem, 'item_type' | 'content'> & Partial<WritableItem>)
+
+export interface MinutesPatch {
+  revision_no: number
+  summary?: string
+  summary_source_refs?: Ref[]
+  items?: ItemPatch[]
+  delete_item_ids?: number[]
+}
+
+// 用互斥的两种原文输入决定 JSON 或 multipart，避免同时提交文本和文件。
+export type Transcript = { raw_text: string } | { file: File }
+export interface MeetingFields {
+  title?: string
+  meeting_date?: string
+  participants?: string[]
+}

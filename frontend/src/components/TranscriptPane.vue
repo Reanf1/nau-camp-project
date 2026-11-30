@@ -1,0 +1,81 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { getDocument } from '../api/stage1'
+import { errorText } from '../api/client'
+import type { Document, Ref as Source } from '../types/stage1'
+import { codepoints, highlightSegment, segmentRef } from '../utils/codepoint'
+
+const props = defineProps<{ latest: Document; boundId: number | null; picking: boolean; busy: boolean }>()
+const emit = defineEmits<{ edit: []; pick: [source: Source]; cancel: [] }>()
+const shown = ref(props.latest), selected = ref<Source | null>(null), error = ref(''), loading = ref(false)
+const list = ref<HTMLElement>(), panel = ref<HTMLElement>()
+const cache = new Map<number, Document>()
+const boundVersion = ref<number>()
+let sequence = 0
+const points = computed(() => codepoints(shown.value.normalized_text))
+const segments = computed(() => shown.value.segments.map(segment => ({
+  segment, ...highlightSegment(points.value, segment, selected.value),
+})))
+
+watch(() => props.latest, latest => {
+  ++sequence
+  cache.set(shown.value.id, shown.value)
+  cache.set(latest.id, latest)
+  shown.value = latest; selected.value = null; error.value = ''; loading.value = false
+}, { immediate: true })
+watch([() => props.boundId, () => props.latest], () => {
+  boundVersion.value = cache.get(props.boundId ?? -1)?.version
+}, { immediate: true })
+onBeforeUnmount(() => { ++sequence })
+
+async function display(id: number, source: Source | null = null) {
+  const turn = ++sequence
+  loading.value = true; error.value = ''
+  try {
+    const doc = cache.get(id) ?? await getDocument(props.latest.meeting_id, id)
+    if (turn !== sequence) return false
+    cache.set(id, doc)
+    shown.value = doc; selected.value = source
+    if (id === props.boundId) boundVersion.value = doc.version
+    await nextTick()
+    if (turn !== sequence) return false
+    if (source) {
+      list.value?.querySelector('[data-index="' + source.segment_index + '"]')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    } else if (list.value) list.value.scrollTop = 0
+    return true
+  } catch (cause) { if (turn === sequence) error.value = errorText(cause); return false }
+  finally { if (turn === sequence) loading.value = false }
+}
+async function startPicking() {
+  if (!props.boundId || !(await display(props.boundId))) return false
+  panel.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  return true
+}
+defineExpose({ display, startPicking })
+</script>
+
+<template>
+  <aside ref="panel" class="paper transcript-pane">
+    <div class="section-head"><h2>会议原文</h2><button :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
+    <div v-if="boundId && boundId !== latest.id" class="switcher version-switch">
+      <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="display(latest.id)">最新原文 v{{ latest.version }}</button>
+      <button :disabled="picking" :aria-pressed="shown.id === boundId" @click="display(boundId)">当前纪要对应原文 {{ boundVersion ? 'v' + boundVersion : '' }}</button>
+    </div>
+    <p class="meta">原文 v{{ shown.version }} · {{ shown.segments.length }} 句 · {{ shown.char_count.toLocaleString() }} 字</p>
+    <div v-if="picking" class="notice amber" role="status">点击一句原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
+    <p v-if="error" role="alert" class="notice error">{{ error }}</p>
+    <p v-if="loading" class="meta" role="status">正在读取原文版本…</p>
+    <div ref="list" class="segment-list" :class="{ picking }">
+      <div v-for="line in segments" :key="shown.id + '-' + line.segment.segment_index"
+        class="segment" :class="{ highlighted: line.mark }" :data-index="line.segment.segment_index"
+        :role="picking ? 'button' : undefined" :tabindex="picking ? 0 : undefined"
+        @click="picking && !loading && !busy && emit('pick', segmentRef(shown, line.segment, points))"
+        @keydown.enter.prevent="picking && !loading && !busy && emit('pick', segmentRef(shown, line.segment, points))"
+        @keydown.space.self.prevent="picking && !loading && !busy && emit('pick', segmentRef(shown, line.segment, points))">
+        <span class="sentence-no">{{ String(line.segment.segment_index + 1).padStart(2, '0') }}</span>
+        <div><span v-if="line.segment.speaker" class="speaker">{{ line.segment.speaker }}</span>
+          <p>{{ line.before }}<mark v-if="line.mark">{{ line.mark }}</mark>{{ line.after }}</p></div>
+      </div>
+    </div>
+  </aside>
+</template>

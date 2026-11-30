@@ -1,0 +1,142 @@
+"""阶段一 HTTP 路由，只负责协议解析、调度服务与封装响应。"""
+import json
+from typing import Literal, Type
+
+from fastapi import APIRouter, Request, Response
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+
+from app.core.errors import AppError, ok
+from app.schemas.api import (AuditOut, Capabilities, DocumentCreate, DocumentOut, Envelope, Generate, Health,
+                             MeetingCreate, MeetingOut, MinutesEdit, MinutesOut, TimeInfo)
+from app.services import export_service, meeting_service, minutes_service, system_service
+
+error_responses = {status: {"model": Envelope[dict | list | None]} for status in
+                   (404, 409, 413, 415, 422, 429, 500, 502, 503, 504)}
+router = APIRouter(prefix="/api/v1", responses=error_responses)
+health_router = APIRouter(responses={503: error_responses[503]})
+
+
+@health_router.get("/health", response_model=Envelope[Health])
+def health(request: Request):
+    return ok(system_service.health(request.app.state.db))
+
+
+@router.get("/time", response_model=Envelope[TimeInfo])
+def current_time():
+    return ok(system_service.current_time())
+
+
+@router.get("/system/capabilities", response_model=Envelope[Capabilities])
+def capabilities(request: Request):
+    return ok(system_service.capabilities(request.app.state.settings))
+
+
+def body_spec(model):
+    schema = model.model_json_schema()
+    form = dict(schema["properties"])
+    form.pop("raw_text")
+    if "participants" in form:
+        form["participants"] = {"type": "string", "description": "参会人 JSON 字符串数组"}
+    form["file"] = {"type": "string", "format": "binary"}
+    return {"requestBody": {"required": True, "content": {
+        "application/json": {"schema": schema},
+        "multipart/form-data": {"schema": {"type": "object", "properties": form, "required": ["file"]}},
+    }}}
+
+
+async def transcript_body(request, model: Type[MeetingCreate] | Type[DocumentCreate]):
+    content_type = request.headers.get("content-type", "").split(";")[0].lower()
+    try:
+        if content_type == "application/json":
+            return model.model_validate(await request.json())
+        if content_type != "multipart/form-data":
+            raise AppError(415, 41500, "请提交 JSON 或上传 UTF-8 的 .txt 文件")
+        async with request.form() as form:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile) or not (upload.filename or "").lower().endswith(".txt"):
+                raise AppError(415, 41500, "请选择 UTF-8 编码的 .txt 文件")
+            limit = request.app.state.settings.max_doc_upload_mb * 1024 * 1024
+            blob = await upload.read(limit + 1)
+            if len(blob) > limit:
+                raise AppError(413, 41300, "文件超过上传上限", {"limit_bytes": limit})
+            data = dict(form)
+            del data["file"]
+            if "raw_text" in data:
+                raise AppError(422, 42200, "上传文件时请只提供一份原文")
+            data["raw_text"] = blob.decode("utf-8-sig")
+            if "participants" in data:
+                data["participants"] = json.loads(data["participants"])
+            if data.get("meeting_date") == "":
+                data["meeting_date"] = None
+            return model.model_validate(data)
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise AppError(422, 42200, "请求字段、JSON 或文件编码不正确") from exc
+
+
+@router.post("/meetings", response_model=Envelope[MeetingOut], openapi_extra=body_spec(MeetingCreate))
+async def create_meeting(request: Request):
+    body = await transcript_body(request, MeetingCreate)
+    return ok(await run_in_threadpool(meeting_service.create, request.app.state.db, request.app.state.settings, body))
+
+
+@router.get("/meetings", response_model=Envelope[list[MeetingOut]])
+def meetings(request: Request, q: str | None = None):
+    return ok(meeting_service.list_meetings(request.app.state.db, q))
+
+
+@router.get("/meetings/{meeting_id}", response_model=Envelope[MeetingOut])
+def meeting(request: Request, meeting_id: int):
+    return ok(meeting_service.get(request.app.state.db, meeting_id))
+
+
+@router.delete("/meetings/{meeting_id}", response_model=Envelope[MeetingOut])
+def delete_meeting(request: Request, meeting_id: int):
+    return ok(meeting_service.delete(request.app.state.db, meeting_id))
+
+
+@router.post("/meetings/{meeting_id}/documents", response_model=Envelope[DocumentOut], openapi_extra=body_spec(DocumentCreate))
+async def replace_document(request: Request, meeting_id: int):
+    body = await transcript_body(request, DocumentCreate)
+    return ok(await run_in_threadpool(meeting_service.replace_document, request.app.state.db,
+                                      request.app.state.settings, meeting_id, body))
+
+
+@router.get("/meetings/{meeting_id}/document", response_model=Envelope[DocumentOut])
+def current_document(request: Request, meeting_id: int):
+    return ok(meeting_service.document(request.app.state.db, meeting_id))
+
+
+@router.get("/meetings/{meeting_id}/documents/{document_id}", response_model=Envelope[DocumentOut])
+def historical_document(request: Request, meeting_id: int, document_id: int):
+    return ok(meeting_service.document(request.app.state.db, meeting_id, document_id))
+
+
+@router.get("/meetings/{meeting_id}/audit-logs", response_model=Envelope[list[AuditOut]])
+def audit_logs(request: Request, meeting_id: int):
+    return ok(meeting_service.history(request.app.state.db, meeting_id))
+
+
+@router.post("/meetings/{meeting_id}/minutes:generate", response_model=Envelope[MinutesOut])
+def generate(request: Request, meeting_id: int, body: Generate = Generate()):
+    return ok(minutes_service.generate(request.app.state.db, request.app.state.settings, meeting_id, body))
+
+
+@router.get("/meetings/{meeting_id}/minutes", response_model=Envelope[MinutesOut])
+def minutes(request: Request, meeting_id: int):
+    return ok(minutes_service.get(request.app.state.db, meeting_id))
+
+
+@router.patch("/minutes/{minutes_id}", response_model=Envelope[MinutesOut])
+def edit(request: Request, minutes_id: int, body: MinutesEdit):
+    return ok(minutes_service.edit(request.app.state.db, minutes_id, body))
+
+
+@router.get("/minutes/{minutes_id}/export", response_class=Response,
+            responses={200: {"content": {mime: {"schema": {"type": "string", "format": "binary"}}
+                                         for mime in export_service.FORMATS.values()}}})
+def export(request: Request, minutes_id: int, format: Literal["docx", "xlsx", "md"]):
+    return Response(export_service.render(request.app.state.db, minutes_id, format),
+                    media_type=export_service.FORMATS[format],
+                    headers={"Content-Disposition": f'attachment; filename="minutes-{minutes_id}.{format}"'})
