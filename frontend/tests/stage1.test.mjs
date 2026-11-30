@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { codepoints, highlightSegment, segmentRef } from '../src/utils/codepoint.ts'
-import { buildSubmission, confirmItem, draftFrom, emptyMessage, firstEmpty, groupedRows, newItem, serverTarget } from '../src/utils/minutesDraft.ts'
+import { codepoints, highlightSegment, segmentRef, summaryFragments } from '../src/utils/codepoint.ts'
+import { actionFieldText, buildSubmission, confirmDraftEntry, discardNewItem, draftFrom, emptyMessage, firstEmpty, groupedRows, newItem, serverTarget, summarySource, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
 
-import { hours, meetingTime, serverFieldErrors, validateMeeting } from '../src/utils/meetingForm.ts'
+import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
+import { exportFilename } from '../src/utils/exportFilename.ts'
+import { auditChanges, draftChanges } from '../src/utils/auditChanges.ts'
+import { userErrorText } from '../src/utils/errorText.ts'
+import { calendarDate, calendarDays, currentMeetingTime, hours, localMinute, meetingTime, parseMeetingDate, parseMeetingHour, serverFieldErrors, validateMeeting } from '../src/utils/meetingForm.ts'
 
 test('重复句以全文码点定位，emoji 与生僻字均只占一个偏移', () => {
   const doc = { id: 9, normalized_text: '😀𠮷。重复句。重复句。' }
@@ -76,22 +80,23 @@ function fixture() {
   }
 }
 
-test('待确认事项优先提示置顶，三类确认均保留 ID 并发出一次 confirm', () => {
-  const base = fixture(), draft = draftFrom(base)
-  const pending = groupedRows(draft)[2].rows
-  assert.deepEqual(pending.map(row => row.id), [12, 11, 13])
-  pending.forEach(confirmItem)
-  const groups = groupedRows(draft)
-  assert.deepEqual(groups.map(group => group.rows.map(row => row.id)), [[41, 11, 13], [42, 12], []])
-  for (const row of pending) {
-    assert.equal(row.confirmation_source, 'manual_confirmed')
-    assert.equal(row.confidence, 100)
-    assert.equal(row.review_hint, null)
+test('AI 确认和三类待确认卡只改草稿，保存时统一提交确认，议题归入正式结论', () => {
+  const base = fixture()
+  base.conclusions[0].confirmation_source = 'ai_confirmed'
+  const draft = draftFrom(base)
+  assert.deepEqual(groupedRows(draft)[2].rows.map(row => row.id), [12, 11, 13])
+  for (const id of [11, 12, 13, 41]) {
+    assert.equal(confirmDraftEntry(draft, id), true)
+    const row = draft.rows.find(item => item.id === id)
+    assert.deepEqual([row.confirmation_source, row.confidence, row.review_hint], ['manual_confirmed', 100, null])
   }
+  assert.deepEqual(groupedRows(draft).map(group => group.rows.map(row => row.id)), [[41, 11, 13], [42, 12], []])
+  assert.equal(draft.rows.find(row => row.id === 11).item_type, 'conclusion')
   assert.deepEqual(buildSubmission(base, draft).patch, {
-    revision_no: 4, items: [11, 12, 13].map(id => ({ id, confirm: true })),
+    revision_no: 4, items: [41, 11, 12, 13].map(id => ({ id, confirm: true })),
   })
   assert.equal(base.pending_items[0].item_type, 'question')
+  assert.equal(base.conclusions[0].confirmation_source, 'ai_confirmed')
 })
 
 test('单栏时间与负责人可分别编辑或显式清空，保留未改字段及快照', () => {
@@ -136,4 +141,254 @@ test('会议主题日期小时必填，午夜可选，后端嵌套字段错误�
   assert.equal(meetingTime(valid), '2026-12-01 00:00')
   assert.deepEqual(serverFieldErrors([{ field: 'body.meeting_hour', message: 'Field required' },
     { field: 'body.participants.1', message: '姓名过长' }]), { meeting_hour: '请选择有效整点', participants: '姓名过长' })
+})
+
+test('整点允许手输小时、拒绝分钟秒，日期检查闰年和溢出', () => {
+  for (const [input, expected] of [['0', '00:00'], ['09', '09:00'], [' 9:00 ', '09:00'], ['23:00', '23:00']]) {
+    assert.equal(parseMeetingHour(input), expected)
+  }
+  for (const input of ['', '24', '-1', '12:01', '15:00:00']) assert.equal(parseMeetingHour(input), null)
+  assert.equal(calendarDate(parseMeetingDate('2024-02-29')), '2024-02-29')
+  for (const input of ['2026-02-29', '2026-00-06', '2026-12-32', '0000-01-01', '2026-2-1']) {
+    assert.equal(parseMeetingDate(input), null)
+    assert.ok(validateMeeting({ title: '例会', meeting_date: input, meeting_hour: '00:00' }).meeting_date)
+  }
+})
+
+test('月历从周日起显示六周，跨年格子保留完整日期', () => {
+  const days = calendarDays(parseMeetingDate('2026-12-31'))
+  assert.equal(days.length, 42)
+  assert.deepEqual(days[0], { value: '2026-11-29', day: 29, inMonth: false })
+  assert.deepEqual(days[2], { value: '2026-12-01', day: 1, inMonth: true })
+  assert.deepEqual(days.at(-1), { value: '2027-01-09', day: 9, inMonth: false })
+  assert.equal(new Set(days.map(day => day.value)).size, 42)
+})
+
+test('此刻按会议时区取当前整点，导入时间用查看者时区保留到分钟', () => {
+  assert.deepEqual(currentMeetingTime(new Date('2026-11-30T16:59:59Z')), { meeting_date: '2026-12-01', meeting_hour: '00:00' })
+  const instant = new Date(2026, 11, 1, 15, 7, 56)
+  assert.equal(localMinute(instant.toISOString()), '2026-12-01 15:07')
+})
+
+const source = { document_id: 3, segment_index: 0, char_start: 5, char_end: 8, quote: '甲与乙', match_level: 'exact' }
+
+test('摘要和卡片按原文版本及句号去重，保留精确切片和摘要锚点，旧稿不会误报修改', () => {
+  const refs = [
+    { ...source, anchor_texts: ['甲', '甲'] }, { ...source, anchor_texts: ['乙', '甲', ' '] },
+    { ...source, document_id: 4 }, { ...source, segment_index: 1 }, { ...source, char_start: 4 }, { ...source, char_end: 9 },
+  ]
+  const base = { ...fixture(), summary_source_refs: refs }
+  base.action_items[0].source_refs = refs
+  const draft = draftFrom(base)
+  assert.equal(draft.summary_source_refs.length, 3)
+  assert.deepEqual(draft.rows.find(row => row.id === 42).source_refs, draft.summary_source_refs)
+  assert.equal(draft.summary_source_refs[0].char_start, 5)
+  assert.deepEqual(draft.summary_source_refs[0].anchor_texts, ['甲', '乙'])
+  assert.deepEqual(uniqueSentenceRefs(draft.summary_source_refs), draft.summary_source_refs)
+  assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
+  draft.summary_source_refs[0].anchor_texts.pop()
+  assert.deepEqual(refs[0].anchor_texts, ['甲', '甲'])
+  assert.equal(buildSubmission(base, draft).patch.summary_source_refs.length, 3)
+})
+
+test('摘要多个锚点、重复和重叠子句均可高亮，标签字符始终保留为纯文本', () => {
+  const summary = '😀甲乙丙、甲乙\n<script>原文</script>'
+  const parts = summaryFragments(summary, ['甲乙', '乙丙', '<script>', '甲乙', '', '无匹配'])
+  assert.deepEqual(parts.filter(p => p.marked).map(p => p.text), ['甲乙丙', '甲乙', '<script>'])
+  assert.equal(parts.map(p => p.text).join(''), summary)
+  for (const anchors of [undefined, null, [], ['已删除的锚点']]) {
+    assert.deepEqual(summaryFragments(summary, anchors), [{ text: summary, marked: false }])
+  }
+})
+
+test('本地确认合并正文、负责人、期限及其他草稿；校验失败保留编辑内容和确认状态', () => {
+  const base = fixture(), draft = draftFrom(base), row = draft.rows.find(item => item.id === 12)
+  Object.assign(row, { content: '  ', owner: ' 李航 ', due_time_display: ' 周五 ' })
+  assert.equal(confirmDraftEntry(draft, 12), false)
+  assert.equal(row.confirmation_source, 'unconfirmed')
+  assert.equal(row.owner, ' 李航 ')
+  row.content = '复核本周资金'
+  assert.equal(confirmDraftEntry(draft, 12), true)
+  assert.equal(row.owner, '李航')
+  assert.equal(row.due_time_display, '周五')
+  draft.rows = draft.rows.filter(item => item.id !== 41)
+  draft.summary = '  '
+  assert.equal(confirmDraftEntry(draft, 'summary'), false)
+  draft.summary = '手写摘要'
+  assert.equal(confirmDraftEntry(draft, 'summary'), true)
+  assert.deepEqual(buildSubmission(base, draft).patch, {
+    revision_no: 4, summary: '手写摘要', delete_item_ids: [41],
+    items: [{ id: 12, content: '复核本周资金', owner: '李航', due_time_display: '周五', confirm: true }],
+  })
+  assert.equal(base.conclusions.length, 1)
+  assert.equal(base.pending_items[1].owner, null)
+})
+
+test('新卡取消直接移出草稿，已经入库的卡片不会被这个操作移除', () => {
+  const base = fixture(), draft = draftFrom(base)
+  draft.rows.push(newItem('action_item', -1))
+  assert.equal(discardNewItem(draft, -1), true)
+  assert.equal(discardNewItem(draft, 42), false)
+  assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
+})
+
+test('错误提示不带业务码、排查编号或英文异常，保留有意义的长度限制', () => {
+  assert.equal(userErrorText('会议原文不能为空 · 42210 · 排查编号 abcd', 42210), '会议原文不能为空')
+  assert.equal(userErrorText('会议主题最多 255 个字符'), '会议主题最多 255 个字符')
+  assert.equal(userErrorText('Request failed with status code 502'), '操作未成功，请重试')
+  assert.doesNotMatch(userErrorText('请求参数错误 · 42200', 42200), /42200|参数/)
+  assert.deepEqual(serverFieldErrors([{ field: 'body.title', message: '请填写主题 · 42200' }]), { title: '请填写主题' })
+})
+
+const audit = (action, before_json, after_json) => auditChanges({ action, before_json, after_json })
+
+test('主题修改按主题、整点和参会人逐字段对比，忽略未改的字段及保存时间', () => {
+  const before = { title: '例会', meeting_date: '2026-11-30', meeting_hour: '15:00', participants: [] }
+  const after = { ...before, title: '筹备例会', meeting_hour: '14:00', participants: ['李航'] }
+  assert.deepEqual(audit('update_meeting', before, after), [
+    '会议主题：例会 → 筹备例会', '会议时间：2026-11-30 15:00 → 2026-11-30 14:00', '参会人：未提及 → 李航',
+  ])
+  assert.deepEqual(audit('update_meeting', before, { ...before, updated_at: '另一天' }), ['会议信息与之前相同'])
+})
+
+test('纪要修改按 ID 对比卡片新增、移除、移动、负责人、截止时间和确认状态', () => {
+  const before = fixture(), after = structuredClone(before)
+  before.conclusions[0].confirmation_source = 'ai_confirmed'
+  after.summary = '新摘要'
+  after.summary_source_refs = [source]
+  const moved = after.pending_items.splice(1, 1)[0]
+  Object.assign(moved, { owner: '李航', due_time_display: '2026-12-04 12:00', confirmation_source: 'manual_confirmed' })
+  after.action_items.push(moved)
+  after.conclusions.push({ ...newItem('conclusion', 90), content: '定在周一' })
+  after.pending_items.shift()
+  const changes = audit('edit', before, after)
+  for (const expected of [
+    '会议摘要：筹备会 → 新摘要', '摘要出处：无 → 第 1 句「甲与乙」', '已确定结论 1 · AI确认 → 人工确认',
+    '新增已确定结论 2：定在周一', '删除待确认议题 1：讨论预算', '行动项 2 · 待确认行动项 → 行动项清单（人工确认）',
+    '行动项 2 · 负责人：未提及 → 李航', '行动项 2 · 截止时间：未提及 → 2026-12-04 12:00',
+  ]) assert.ok(changes.includes(expected), expected)
+  assert.equal(changes.length, 8)
+})
+
+test('替换原文、重新生成和删除记录直接说明发生的操作', () => {
+  assert.match(audit('replace_document', { version: 1 }, { version: 2 })[0], /替换会议原文/)
+  assert.deepEqual(audit('regenerate_overwrite', null, fixture()), ['已根据最新原文重新生成并保存纪要', '已确定结论 1 项，行动项 1 项，待确认事项 3 项'])
+  assert.deepEqual(audit('delete', { deleted: false }, { deleted: true }), ['会议已从会议列表中移除'])
+})
+
+test('新卡确认留在草稿，新议题继续待确认，最终提交省略临时 ID', () => {
+  for (const [kind, group] of [['conclusion', 'conclusions'], ['action_item', 'action_items'], ['question', 'pending_items']]) {
+    const base = fixture(), draft = draftFrom(base), row = newItem(kind, -1)
+    draft.rows.push(row)
+    assert.equal(confirmDraftEntry(draft, -1), false)
+    row.content = '发出会议通知'
+    assert.equal(confirmDraftEntry(draft, -1), true)
+    assert.equal(groupedRows(draft).find(g => g.key === group).rows.includes(row), true)
+    const { items } = buildSubmission(base, draft).patch
+    assert.deepEqual(items, [{ item_type: kind, content: row.content, owner: null, due_time_display: null, status: 'open', source_refs: [] }])
+  }
+})
+
+test('本次修改按摘要行和卡片列出草稿中的增删、确认和字段变化，不产生历史记录', () => {
+  const base = fixture()
+  base.summary = '会议主题：筹备会\n预算：两万元'
+  const draft = draftFrom(base)
+  assert.deepEqual(draftChanges(base, draft), [])
+  draft.summary = '会议主题：动员会\n预算：两万元'
+  draft.summary_source_refs.push(source)
+  draft.rows.find(row => row.id === 12).owner = '赵宁'
+  confirmDraftEntry(draft, 12)
+  draft.rows = draft.rows.filter(row => row.id !== 41)
+  draft.rows.push({ ...newItem('conclusion', -1), content: '现场报名' })
+  const changes = draftChanges(base, draft)
+  for (const expected of ['会议摘要 · 会议主题：筹备会 → 动员会', '摘要出处：无 → 第 1 句「甲与乙」',
+    '新增已确定结论 1：现场报名', '删除已确定结论 1：采用草案',
+    '行动项 2 · 待确认行动项 → 行动项清单（人工确认）', '行动项 2 · 负责人：未提及 → 赵宁']) {
+    assert.ok(changes.includes(expected), expected)
+  }
+  assert.doesNotMatch(changes.join('\n'), /两万元/)
+  assert.equal(base.revision_no, 4)
+})
+
+test('负责人和期限各自显示待确认或未提及，确认其他字段不会清空待确认状态', () => {
+  const base = fixture()
+  Object.assign(base.action_items[0], { owner: null, owner_status: 'tbd', due_time_display: null, due_date_status: 'unmentioned', confirmation_source: 'ai_confirmed' })
+  const draft = draftFrom(base), row = draft.rows.find(row => row.id === 42)
+  assert.equal(actionFieldText(row.owner, row.owner_status), '待确认')
+  assert.equal(actionFieldText(row.due_time_display, row.due_date_status), '未提及')
+  assert.equal(actionFieldText(null, 'tbd'), '待确认')
+  assert.equal(actionFieldText('周五下班前', 'tbd'), '周五下班前')
+  confirmDraftEntry(draft, row.id)
+  assert.deepEqual(buildSubmission(base, draft).patch.items, [{ id: 42, confirm: true }])
+  const changed = structuredClone(base)
+  Object.assign(changed.action_items[0], { owner_status: 'unmentioned', due_date_status: 'tbd' })
+  assert.deepEqual(audit('edit', base, changed), ['行动项 1 · 负责人：待确认 → 未提及', '行动项 1 · 截止时间：未提及 → 待确认'])
+})
+
+test('六行摘要只对比变动栏目，插入、删除及统计变化不会带出其他原句', () => {
+  const before = ['会议主题：原主题', '会议时间：周三', '本次会议主要讨论：保持原样', '核心结论（共 1 项）：草案', '行动待办：发邮件', '其他重要信息：旧备注']
+  const after = ['会议主题：新主题', before[1], '地点：一号厅', before[2], '核心结论（共 2 项）：定稿', before[4]]
+  const changes = audit('edit', { summary: before.join('\n') }, { summary: after.join('\n') })
+  assert.deepEqual(changes, [
+    '会议摘要 · 会议主题：原主题 → 新主题', '会议摘要 · 新增：地点：一号厅',
+    '会议摘要 · 核心结论：（共 1 项）草案 → （共 2 项）定稿', '会议摘要 · 删除：其他重要信息：旧备注',
+  ])
+})
+
+test('自定义摘要在相邻未改行间比对，重复行按出现次数处理', () => {
+  const changes = (a, b) => audit('edit', { summary: a }, { summary: b })
+  assert.deepEqual(changes('旧开头\n共同句\n共同句\n旧结尾', '新开头\n共同句\n共同句\n新结尾'), [
+    '会议摘要 · 第 1 行：旧开头 → 新开头', '会议摘要 · 第 4 行：旧结尾 → 新结尾',
+  ])
+  assert.deepEqual(changes('甲\n甲\n乙', '甲\n乙'), ['会议摘要 · 删除：甲'])
+  assert.deepEqual(changes('甲\n乙', '新增\n甲\n乙'), ['会议摘要 · 新增：新增'])
+  assert.deepEqual(changes('甲\n乙', '乙\n甲'), ['会议摘要 · 调整了行序或排版'])
+})
+
+test('摘要悬停优先预览对应锚点，移开回到锁定项，再次点击解除锁定', () => {
+  const a = { ...source, anchor_texts: ['筹备'] }, b = { ...source, segment_index: 1, anchor_texts: ['宣传'] }
+  const first = { target: 'summary', index: 0, source: a }, second = { target: 'summary', index: 1, source: b }
+  let locked = toggleSource(null, first)
+  const marked = preview => summaryFragments('筹备和宣传', summarySource(locked, preview)?.anchor_texts).filter(p => p.marked).map(p => p.text)
+  assert.deepEqual(marked(b), ['宣传'])
+  assert.equal(locked.source, a)
+  assert.deepEqual(marked(null), ['筹备'])
+  locked = toggleSource(locked, second)
+  assert.deepEqual(marked(null), ['宣传'])
+  locked = toggleSource(locked, second)
+  assert.equal(locked, null)
+  assert.deepEqual(marked(null), [])
+  locked = { ...first, target: 42 }
+  assert.deepEqual(marked(a), ['筹备'])
+  assert.deepEqual(marked(null), [])
+  assert.equal(toggleSource(locked, first), first)
+})
+
+test('导出名保留会议日期、中文主题和正确扩展名，清理 Windows 非法字符', () => {
+  const meeting = { meeting_date: '2026-12-01', title: 'AI 应用实践分享会筹备讨论' }
+  for (const format of ['docx', 'xlsx', 'md']) {
+    assert.equal(exportFilename(meeting, format), '2026-12-01_AI 应用实践分享会筹备讨论.' + format)
+  }
+  assert.equal(exportFilename({ ...meeting, title: '  筹备/宣\\传:排*期?"<>|方案. ' }, 'md'), '2026-12-01_筹备 宣 传 排 期 方案.md')
+  assert.equal(exportFilename({ ...meeting, title: '  ' }, 'xlsx'), '2026-12-01_会议纪要.xlsx')
+  assert.equal(exportFilename({ ...meeting, title: '会'.repeat(100) }, 'md'), '2026-12-01_' + '会'.repeat(73) + '.md')
+  const serverName = '2026-12-02_新会议主题.docx'
+  assert.equal(exportFilename(meeting, 'docx', "attachment; filename*=UTF-8''" + encodeURIComponent(serverName)), serverName)
+  for (const header of ["attachment; filename*=UTF-8''%ZZ", 'attachment; filename="minutes-2.docx"',
+    "attachment; filename*=UTF-8''unexpected.exe"]) {
+    assert.equal(exportFilename(meeting, 'docx', header), '2026-12-01_AI 应用实践分享会筹备讨论.docx')
+  }
+})
+
+test('遮罩命中排除对话框内空白、子元素及伸出弹窗的已打开小时面板', () => {
+  const picker = { getBoundingClientRect: () => ({ left: 30, right: 130, top: 50, bottom: 110 }) }
+  const dialog = { getBoundingClientRect: () => ({ left: 10, right: 100, top: 10, bottom: 70 }),
+    querySelector: selector => selector === '.hour-panel:popover-open' ? picker : null }
+  const press = (target, clientX, clientY) => isBackdropPointer(dialog, { target, clientX, clientY })
+  assert.equal(press(dialog, 15, 20), false)
+  assert.equal(press(picker, 110, 90), false)
+  assert.equal(press(dialog, 110, 90), false)
+  assert.equal(press(dialog, 135, 90), true)
+  dialog.querySelector = () => null
+  assert.equal(press(dialog, 110, 90), true)
 })

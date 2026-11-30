@@ -1,4 +1,5 @@
 import axios, { type AxiosRequestConfig } from 'axios'
+import { userErrorText } from '../utils/errorText'
 import type { ApiResponse } from '../types'
 
 const http = axios.create({ baseURL: '/api', timeout: 15_000 })
@@ -24,7 +25,7 @@ http.interceptors.response.use(response => response, async (cause: unknown) => {
   if (!axios.isAxiosError(cause)) throw cause
   const response = cause.response
   let body = response?.data
-  // 导出接口的错误包也会被 Axios 包装为 Blob，先还原才能显示业务码和排查编号。
+  // 导出接口的错误包也会被 Axios 包装为 Blob，先还原才能按出错原因给出提示。
   if (body instanceof Blob) {
     try { body = JSON.parse(await body.text()) } catch { body = null }
   }
@@ -44,14 +45,11 @@ export function get<T>(url: string): Promise<T> {
   return request<T>({ url })
 }
 
-export async function download(url: string, format: string): Promise<Blob> {
+export async function download(url: string, format: string) {
   const response = await http.get<Blob>(url, { params: { format }, responseType: 'blob' })
-  return response.data
+  return { blob: response.data, disposition: String(response.headers['content-disposition'] ?? '') }
 }
 
 export function errorText(cause: unknown): string {
-  if (cause instanceof ApiError) {
-    return [cause.message, cause.code && String(cause.code), cause.traceId && '排查编号 ' + cause.traceId].filter(Boolean).join(' · ')
-  }
-  return cause instanceof Error ? cause.message : '请求失败，请重试'
+  return userErrorText(cause instanceof Error ? cause.message : '', cause instanceof ApiError ? cause.code : 0)
 }

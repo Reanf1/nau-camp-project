@@ -44,9 +44,18 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 16
+        assert sum(len(ops) for ops in paths.values()) == 17
         assert "patch" in paths["/api/v1/meetings/{meeting_id}"]
-        for url in ["/api/v1/meetings","/api/v1/meetings/{meeting_id}/documents"]:
+        metadata_url = "/api/v1/meetings/extract-metadata"
+        schema = paths[metadata_url]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        schemas = contract["components"]["schemas"]
+        envelope = schemas[schema["$ref"].split("/")[-1]]
+        metadata = schemas[envelope["properties"]["data"]["$ref"].split("/")[-1]]
+        assert set(metadata["required"]) == {"title", "meeting_date", "meeting_hour", "participants"}
+        stamp = schemas["DocumentOut"]["properties"]["created_at"]
+        assert (stamp["type"], stamp["format"]) == ("string", "date-time")
+        assert "anchor_texts" in schemas["Ref"]["properties"]
+        for url in ["/api/v1/meetings", metadata_url, "/api/v1/meetings/{meeting_id}/documents"]:
             content = paths[url]["post"]["requestBody"]["content"]
             meta = {"title", "meeting_date", "meeting_hour"} if url.endswith("/meetings") else set()
             assert set(content["application/json"]["schema"]["required"]) == meta | {"raw_text"}

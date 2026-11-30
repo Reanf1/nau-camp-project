@@ -37,3 +37,32 @@ export function segmentRef(doc: Document, segment: Segment, points: string[]): R
     quote: slicePoints(points, segment.char_start, segment.char_end), match_level: 'manual',
   }
 }
+
+// 锚点是摘要的精确子串。合并相交区间后只返回纯文本，模板负责转义。
+export function summaryFragments(summary: string, anchors?: string[] | null) {
+  const ranges: { start: number; end: number }[] = []
+  for (const anchor of new Set(anchors)) {
+    if (!anchor.trim()) continue
+    let start = summary.indexOf(anchor)
+    while (start >= 0) {
+      ranges.push({ start, end: start + anchor.length })
+      start = summary.indexOf(anchor, start + 1)
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start)
+  const merged: typeof ranges = []
+  for (const range of ranges) {
+    const last = merged.at(-1)
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end)
+    else merged.push(range)
+  }
+  const parts: { text: string; marked: boolean }[] = []
+  let cursor = 0
+  for (const { start, end } of merged) {
+    if (cursor < start) parts.push({ text: summary.slice(cursor, start), marked: false })
+    parts.push({ text: summary.slice(start, end), marked: true })
+    cursor = end
+  }
+  if (cursor < summary.length) parts.push({ text: summary.slice(cursor), marked: false })
+  return parts
+}

@@ -1,26 +1,29 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import type { Kind } from '../types/stage1'
-import { confirmItem, groupedRows, itemLabel, newItem, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import type { Kind, Ref as Source } from '../types/stage1'
+import { actionFieldText, confirmDraftEntry, confirmationNames, discardNewItem, groupedRows, itemLabel, newItem, summarySource, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { summaryFragments } from '../utils/codepoint'
 import { ask } from '../utils/decisions'
 import SourceChips from './SourceChips.vue'
 
 const draft = defineModel<MinutesDraft>({ required: true })
-defineProps<{ busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target }>()
+const props = defineProps<{ busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target }>()
 const emit = defineEmits<{
   show: [link: ActiveSource]; bind: [key: Target]; resetLink: [key: Target]
-  invalid: [key: Target]; corrected: [key: Target]; confirmed: []
+  corrected: [key: Target]; invalid: [key: Target]
 }>()
 const root = ref<HTMLFieldSetElement>()
 // 每张卡保留进入编辑时的快照；取消一张卡不影响其他尚未保存的修改。
 const undo = reactive(new Map<Target, () => void>())
 const groups = computed(() => groupedRows(draft.value))
-const confirmations = { ai_confirmed: 'AI确认', manual_confirmed: '人工确认', unconfirmed: '待确认' }
+const preview = ref<Source | null>(null)
+const highlightedSummary = computed(() => summarySource(props.active, preview.value))
+const fragments = computed(() => summaryFragments(draft.value.summary, highlightedSummary.value?.anchor_texts))
 const addLabels = { conclusion: '添加结论', action_item: '添加行动项', question: '添加议题' }
-watch(() => draft.value, () => undo.clear())
+watch(() => draft.value, () => { undo.clear(); preview.value = null })
 
 function rowFor(key: Target) { return draft.value.rows.find(row => row.id === key) }
-function enter(key: Target, added = false) {
+function enter(key: Target) {
   if (undo.has(key)) return
   if (key === 'summary') {
     const text = draft.value.summary, refs = [...draft.value.summary_source_refs]
@@ -28,8 +31,9 @@ function enter(key: Target, added = false) {
   } else {
     const row = rowFor(key)
     if (!row) return
-    const before = { ...row, source_refs: [...row.source_refs] }
-    undo.set(key, added ? () => { draft.value.rows = draft.value.rows.filter(r => r.id !== key) } : () => Object.assign(row, before))
+    const { content, owner, due_time_display, status } = row
+    const before = { content, owner, due_time_display, status, source_refs: [...row.source_refs] }
+    undo.set(key, () => Object.assign(rowFor(key)!, before))
   }
 }
 async function locate(key: Target) {
@@ -44,44 +48,39 @@ function add(kind: Kind) {
   let key = -1
   while (rowFor(key)) key--
   draft.value.rows.push(newItem(kind, key))
-  enter(key, true)
   void locate(key)
 }
 function reset(key: Target) {
   undo.delete(key)
+  if (key === 'summary') preview.value = null
   emit('corrected', key)
   emit('resetLink', key)
 }
-function finish(key: Target) {
-  const text = key === 'summary' ? draft.value.summary : rowFor(key)?.content
-  if (!text?.trim()) { emit('invalid', key); return false }
-  const row = rowFor(key)
-  if (row?.item_type === 'action_item') {
-    row.owner = row.owner?.trim() || null
-    row.due_time_display = row.due_time_display?.trim() || null
-  }
+function confirm(key: Target) {
+  if (!confirmDraftEntry(draft.value, key)) { emit('invalid', key); return }
   reset(key)
-  return true
 }
 function cancel(key: Target) {
-  undo.get(key)?.()
+  if (typeof key !== 'number' || !discardNewItem(draft.value, key)) undo.get(key)?.()
   reset(key)
 }
-function confirm(row: DraftItem) {
-  if (!finish(row.id)) return
-  confirmItem(row)
-  emit('confirmed')
-}
 async function remove(row: DraftItem) {
-  if (await ask({ title: '删除这条' + itemLabel(row) + '？', message: '保存修改后，此条目将从纪要中移除。', accept: '确认删除', danger: true }) !== 'accept') return
+  if (await ask({ title: '删除这条' + itemLabel(row) + '？', message: '点击「保存修改」后，这张卡片会从纪要中删除。', accept: '确认删除', danger: true }) !== 'accept') return
   draft.value.rows = draft.value.rows.filter(item => item.id !== row.id)
   reset(row.id)
 }
 function sources(key: Target) {
   return key === 'summary' ? draft.value.summary_source_refs : rowFor(key)!.source_refs
 }
-function jump(target: Target, index: number) { emit('show', { target, index, source: sources(target)[index] }) }
+function jump(target: Target, index: number) {
+  preview.value = null
+  emit('show', { target, index, source: sources(target)[index] })
+}
+function unpreview(index: number) {
+  if (preview.value === draft.value.summary_source_refs[index]) preview.value = null
+}
 function unlink(key: Target, index: number) {
+  if (key === 'summary') preview.value = null
   sources(key).splice(index, 1)
   emit('resetLink', key)
 }
@@ -90,20 +89,22 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
 
 <template>
   <fieldset ref="root" class="editor paper" :disabled="busy">
-    <section class="editor-section" :class="{ 'active-entry': active?.target === 'summary' }">
+    <section class="editor-section" :class="{ 'summary-fallback': highlightedSummary && (undo.has('summary') || !fragments.some(part => part.marked)) }">
       <div class="section-head"><h2>会议摘要</h2>
         <div class="entry-actions">
           <template v-if="undo.has('summary')">
-            <button @click="finish('summary')">完成</button><button class="quiet" @click="cancel('summary')">取消</button>
+            <button class="quiet" @click="cancel('summary')">取消</button>
+            <button @click="confirm('summary')">确认</button>
           </template>
           <button v-else class="quiet" @click="locate('summary')">编辑</button>
         </div>
       </div>
       <textarea v-if="undo.has('summary')" v-model="draft.summary" data-content="summary" rows="6" aria-label="会议摘要"
         :aria-invalid="invalid === 'summary'" @input="draft.summary.trim() && emit('corrected', 'summary')"></textarea>
-      <p v-else class="read-content">{{ draft.summary }}</p>
+      <p v-else class="read-content"><template v-for="(part, i) in fragments" :key="i"><mark v-if="part.marked">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
       <SourceChips :sources="draft.summary_source_refs" :can-bind="canBind" :editing="undo.has('summary')"
         :active-index="active?.target === 'summary' ? active.index : undefined" @show="jump('summary', $event)"
+        @preview="index => preview = draft.summary_source_refs[index]" @unpreview="unpreview"
         @bind="emit('bind', 'summary')" @remove="unlink('summary', $event)" />
     </section>
     <section v-for="group in groups" :key="group.key" class="editor-section" :class="{ 'review-section': group.key === 'pending_items' }">
@@ -116,16 +117,16 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           <div class="badges">
             <span :class="group.key === 'pending_items' ? ['tag', 'pending-' + row.item_type] : 'entry-label'">{{ itemLabel(row) }} {{ index + 1 }}</span>
             <span class="tag" :class="row.confidence >= 85 ? 'high-confidence' : 'amber'">置信度 {{ row.confidence }}%</span>
-            <span class="tag confirmation">{{ confirmations[row.confirmation_source] }}</span>
+            <span class="tag confirmation">{{ confirmationNames[row.confirmation_source] }}</span>
             <span v-if="row.review_hint" class="tag amber" :title="row.review_hint">建议优先检查</span>
           </div>
           <div class="entry-actions">
-            <button v-if="group.key === 'pending_items'" @click="confirm(row)">确认</button>
             <template v-if="undo.has(row.id)">
-              <button @click="finish(row.id)">完成</button><button class="quiet" @click="cancel(row.id)">取消</button>
+              <button v-if="row.id > 0" class="quiet delete" @click="remove(row)">删除</button>
+              <button class="quiet" @click="cancel(row.id)">取消</button>
             </template>
             <button v-else class="quiet" @click="locate(row.id)">编辑</button>
-            <button class="quiet delete" @click="remove(row)">删除</button>
+            <button v-if="undo.has(row.id) || (row.id > 0 && row.confirmation_source !== 'manual_confirmed')" @click="confirm(row.id)">确认</button>
           </div>
         </div>
         <template v-if="undo.has(row.id)">
@@ -138,10 +139,10 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           </div>
         </template>
         <template v-else>
-          <p class="read-content">{{ row.content }}</p>
+          <p class="read-content"><mark v-if="active?.target === row.id">{{ row.content }}</mark><template v-else>{{ row.content }}</template></p>
           <dl v-if="row.item_type === 'action_item'" class="action-meta">
-            <div><dt>负责人</dt><dd>{{ row.owner || '未提及' }}</dd></div>
-            <div><dt>截止时间</dt><dd>{{ row.due_time_display || '未提及' }}</dd></div>
+            <div><dt>负责人</dt><dd>{{ actionFieldText(row.owner, row.owner_status) }}</dd></div>
+            <div><dt>截止时间</dt><dd>{{ actionFieldText(row.due_time_display, row.due_date_status) }}</dd></div>
             <div><dt>任务状态</dt><dd>{{ row.status === 'done' ? '已完成' : '未完成' }}</dd></div>
           </dl>
         </template>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { errorText } from '../api/client'
 import { fetchCurrentTime } from '../api/time'
 
 const synced = ref<{ clock: number; local: number; timezone: string }>()
@@ -18,7 +19,7 @@ async function sync() {
     now.value = Date.now()
     synced.value = { clock: Date.parse(info.date + 'T' + info.time + 'Z'), local: now.value, timezone: info.timezone }
     error.value = ''
-  } catch (cause) { error.value = (cause as Error).message }
+  } catch (cause) { error.value = errorText(cause) }
 }
 onMounted(() => {
   void sync()

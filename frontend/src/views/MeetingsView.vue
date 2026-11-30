@@ -5,7 +5,7 @@ import { deleteMeeting, listMeetings } from '../api/stage1'
 import { errorText } from '../api/client'
 import type { Meeting } from '../types/stage1'
 import MeetingDialog from '../components/MeetingDialog.vue'
-import { meetingTime } from '../utils/meetingForm'
+import { localMinute, meetingTime } from '../utils/meetingForm'
 import { ask } from '../utils/decisions'
 import { useDraftGuard } from '../utils/draftGuard'
 
@@ -81,8 +81,9 @@ async function remove(meeting: Meeting) {
           <span class="tag">{{ meeting.model_name || '尚无模型记录' }}</span></div>
         <h3><RouterLink :to="'/meetings/' + meeting.id">{{ meeting.title || '未命名会议' }}</RouterLink></h3>
         <p class="meta">参会人 · {{ meeting.participants.join('、') || '未提及' }}</p>
+        <p class="meta">最后修改时间 · {{ localMinute(meeting.updated_at) }}</p>
         <div class="card-actions"><RouterLink class="button" :to="'/meetings/' + meeting.id">打开会议</RouterLink>
-          <button :disabled="busy" @click="editing = meeting">编辑会议</button>
+          <button :disabled="busy" @click="editing = meeting">编辑主题</button>
           <button class="quiet delete" :disabled="busy" @click="remove(meeting)">删除</button></div>
       </article>
     </div>

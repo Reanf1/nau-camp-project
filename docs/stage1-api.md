@@ -13,6 +13,7 @@
 | GET /api/v1/system/capabilities | 无 | 下文的 `Capabilities` |
 | GET /api/v1/meetings | 可选查询串 `q=标题关键词`，按字面子串搜索 | `Meeting[]`，按会议 ID 倒序，过滤软删会议 |
 | POST /api/v1/meetings | 必填 `title`、`meeting_date`、`meeting_hour`、`raw_text`，可选 `participants`。接受 JSON 或下文的 multipart 表单 | `Meeting`，同时保存原文版本 1 和分句 |
+| POST /api/v1/meetings/extract-metadata | JSON `{"raw_text":"会议原文"}` 或 multipart 上传 UTF-8 的 `.txt` 文件，字段名为 `file` | `MetadataExtract`，用于建会前预填，可编辑 |
 | GET /api/v1/meetings/{meeting_id} | 无 | `Meeting` |
 | PATCH /api/v1/meetings/{meeting_id} | JSON 部分更新，可传 `title`、`meeting_date`、`meeting_hour`、`participants` | 更新后的完整 `Meeting`，同时写入 `update_meeting` 审计记录 |
 | DELETE /api/v1/meetings/{meeting_id} | 无请求体。界面确认后调用 | `Meeting`，其中 `deleted=true` |
@@ -20,10 +21,16 @@
 | GET /api/v1/meetings/{meeting_id}/document | 无 | 当前生效的 `Document` |
 | GET /api/v1/meetings/{meeting_id}/documents/{document_id} | 无 | 指定版本的 `Document`。软删会议仍可回查，返回 `is_deleted=true` |
 | GET /api/v1/meetings/{meeting_id}/audit-logs | 无 | 按审计 ID 倒序的 `Audit[]` |
-| POST /api/v1/meetings/{meeting_id}/minutes:generate | 请求体可省略，默认 `{"mode":"ensure","confirm_overwrite":false}`。覆盖传 `{"mode":"regenerate","confirm_overwrite":true}` | `Minutes`。同步返回，前端应为该请求设置模型调用超时 |
+| POST /api/v1/meetings/{meeting_id}/minutes:generate | 请求体可省略，默认 `{"mode":"ensure","confirm_overwrite":false}`。覆盖传 `{"mode":"regenerate","confirm_overwrite":true}`，可选 `guidance` | `Minutes`。同步返回，前端应为该请求设置模型调用超时 |
 | GET /api/v1/meetings/{meeting_id}/minutes | 无 | `Minutes`；从未发起生成时为 HTTP 404 / 40401 |
 | PATCH /api/v1/minutes/{minutes_id} | 下文的部分更新 JSON，必填 `revision_no` | 更新后的完整 `Minutes` |
-| GET /api/v1/minutes/{minutes_id}/export | 必填查询参数 `format=docx`、`xlsx` 或 `md` | 文件字节，带 `Content-Disposition: attachment; filename="minutes-{minutes_id}.{format}"`。出错时返回 JSON 错误包 |
+| GET /api/v1/minutes/{minutes_id}/export | 必填查询参数 `format=docx`、`xlsx` 或 `md` | 文件字节。下载头同时提供 UTF-8 推荐文件名与 ASCII 回退名，详见「三种导出格式」。出错时返回 JSON 错误包 |
+
+### 从原文预填会议信息
+
+`POST /api/v1/meetings/extract-metadata` 返回原文可支持的会议主题、日期、整点和参会人，例如 `{"title":"分享会筹备","meeting_date":"2026-12-01","meeting_hour":"09:00","participants":["李航","王悦"]}`。缺失或无效的主题、日期、整点返回 `null`，未识别到参会人返回 `[]`。时刻向下取整，例如 `15:30` 返回 `15:00`。名单按首次出现去重，过滤标题和角色标签。
+
+预填独立于会议和纪要的保存。空原文返回 `42210`，原文超限返回 `41300`。云端以低温度和 256 个输出 token 提取，DashScope 强制关闭思考，长原文只发送首尾片段。每次模型尝试均可通过 `trace_id` 查询 `metadata_extract` 调用日志。缺密钥返回 `50301`，格式修复一次仍无效返回 `50201`。
 
 ### 新建和编辑会议
 
@@ -69,6 +76,9 @@ type Capabilities = {
     max_audio_upload_mb: number; max_doc_upload_mb: number
   }
 }
+type MetadataExtract = {
+  title: string | null; meeting_date: string | null; meeting_hour: string | null; participants: string[]
+}
 type Meeting = Stamp & {
   id: number; title: string; meeting_date: string; meeting_hour: string; participants: string[]
   model_name: string | null; allocation_revision: number; deleted: boolean
@@ -78,6 +88,7 @@ type Segment = {
   speaker: string | null; text: string; uncertain: boolean
 }
 type Document = {
+  created_at: string
   id: number; meeting_id: number; version: number; is_active: boolean; is_deleted: boolean
   raw_text: string; normalized_text: string; content_hash: string
   char_count: number; estimated_tokens: number; segments: Segment[]
@@ -85,6 +96,7 @@ type Document = {
 type Ref = {
   document_id: number; segment_index: number; char_start: number; char_end: number
   quote: string; match_level: "exact" | "normalized" | "fuzzy" | "manual"
+  anchor_texts?: string[] | null
 }
 type Item = Stamp & {
   id: number; minutes_id: number; item_type: Kind; ordinal: number; content: string
@@ -110,16 +122,33 @@ type Audit = {
 }
 ```
 
+当前、替换和历史原文接口的 `Document.created_at` 均为该原文版本的创建时间，使用带 UTC 偏移的 ISO 8601 字符串。
+
 `segment_index` 从 0 起，`ordinal` 从 1 起。新录入的对话稿以一次连续发言为一段。同一人连说多句、连续多行重复署名或省略署名，都归入同一段；换人或遇到元信息标题时结束。诸如“第一场会议”“会议时间”“地点”“背景”的标题行作为完整段落保留，`speaker=null`。无说话人的普通记录按行、句拆分。
 
 引用固定到 `document_id`。`segment_index` 用来找到发言段，`Ref.char_start` 和 `Ref.char_end` 才是具体引文的位置。用 `Array.from(doc.normalized_text).slice(ref.char_start, ref.char_end).join("")` 可还原 `ref.quote`，包括含换行、表情或生僻字的情况。前端应高亮这个半开区间。同一发言段可有多处不同引用。历史原文版本保留原有段号和坐标，新分段规则在创建新原文版本时生效。
 
+摘要的 `summary_source_refs` 和每条结论、行动项、待确认事项的 `source_refs` 均在各自的列表内按 `(document_id, segment_index)` 合并。每个列表对同一发言段只返回一条出处，区间取最小起点和最大终点，`quote` 从纪要绑定版本的清洗原文重切，包含中间文字。不同条目可分别引用同一段。生成时先用各个原始片段核对事实，再合并展示区间。读取旧稿时也应用此规则，PATCH 会先逐条验证提交的坐标与引文，再保存合并结果。
+
+同一出处支持多条摘要子句时，`anchor_texts` 按展示顺序列出各子句，每条都是当前 `summary` 的精确子串。选择右侧原文出处时，左栏可将这些子句标成暖黄色。选择左栏子句时，可通过包含该子句的出处定位右侧原文。旧数据和人工出处可省略 `anchor_texts` 或返回 `null`。PATCH 会过滤空白、重复及已不在摘要中的锚点。
+
+### 重新生成时补充关注点
+
+`Generate.guidance` 可传字符串或 `null`。服务先去首尾空白，纯空白等同省略，去空白后最多 1000 个字符，超限返回 HTTP 422 / `42200`。重新生成请求示例如下。
+
+```json
+{"mode":"regenerate","confirm_overwrite":true,"guidance":"请分别列出海报和报名表的负责人，保留交付时刻。"}
+```
+
+服务在实际调用模型时将关注点放入每个分段的 `user_guidance`。它只调整提炼侧重点与任务拆分粒度，事实、人名、时间和引文仍以会议原文为依据。`ensure` 命中已保存稿件时返回该稿。mock 模式接受相同参数，按固定规则提取。
+
 ### 纪要展示与分组
 
-- `summary` 是可直接展示和编辑的多行字符串。生成时主题、时间各出现一次，条数取自最终返回的三个列表。模型概括必须有可定位的引文，缺栏时用核对结果补齐。`其他重要信息` 只在有限制、待定议题或后续安排时出现。前端可直接保留换行展示，引文见 `summary_source_refs`。
+- `summary` 是可直接展示和编辑的多行字符串。生成时主题、时间各出现一次，条数取自最终返回的三个列表。模型概括必须有可定位的引文，缺栏时用核对结果补齐。讨论栏只概括议题，结论和待办保留具体内容，同一句或高度重复的概括跨栏去重。摘要中的并列决定、分工和限制分别归栏并关联出处。待办子句按任务内容和已核实的负责人匹配，补写姓名时检查已有主体。`其他重要信息` 只收录未决事项、风险或限制条件。前端可直接保留换行展示，引文见 `summary_source_refs`。
 - `conclusions` 和 `action_items` 分别放已确认的结论和行动项。`confidence` 为 0–100 整数，原文核对通过且分数至少为 85 的结论、行动项标记 `ai_confirmed`。`manual_confirmed` 表示人工确认。
+- 疑似结论降为议题时，`content` 用第三人称概括未决事务并保留待确认状态，逐字原话保存在 `source_refs`。
 - `pending_items` 是完整的待确认列表，其中 `confirmation_source` 均为 `unconfirmed`。保留 `item_type` 以区分结论、议题和行动项。后端先排有 `review_hint` 的条目，再按置信度、`ordinal` 升序排列。待定提议、引文核对失败、声称的负责人缺乏依据时，置信度最高 75，`evidence_status="needs_review"`。低于 85 分、近似原文匹配或行动项缺负责人／期限会带 `review_hint="建议优先检查"`。提示和确认状态是独立字段。
-- 截止时间只显示 `due_time_display ?? "未提及"`。生成时以会议日期为基准，周一为一周开始。比如会议在 `2026-12-01`，原话“周四晚上八点前”显示 `2026-12-03 20:00`，“本周三前”显示 `2026-12-02`，“尽快”保留原话。`due_date` 是可解析的日期，`due_date_raw` 保留原表达，`due_date_status` 表示明确、待定或未提及。
+- 截止时间优先显示 `due_time_display`。缺少显示值时，`due_date_status="tbd"` 表示「待确认」，`unmentioned` 表示「未提及」。生成时以会议日期为基准，周一为一周开始。比如会议在 `2026-12-01`，原话“周四晚上八点前”显示 `2026-12-03 20:00`，“本周三前”显示 `2026-12-02`，“尽快”保留原话。`due_date` 是可解析的日期，`due_date_raw` 保留原表达，`due_date_status` 表示明确、待定或未提及。
 - 新行动项 `status` 默认为 `open`。负责人缺失时 `owner` 为 `null`，`owner_status` 区分 `tbd` 和 `unmentioned`。服务能力中的 `available` 表示配置满足相应模式的条件。
 
 生成摘要示例（确认、增删条目后，系统摘要的统计行随列表更新；显式提交的自定义摘要按原文保存）：
@@ -133,7 +162,7 @@ type Audit = {
 其他重要信息：茶歇安排下次讨论。
 ```
 
-跨轮次行动项的 `source_refs` 可同时包含自荐和拍板两处原话。模型只引用拍板句时，后端最多向前检查六个段号，在能核实自荐人、任务对象和随后拍板时补入原句。姓名相符但任务不同，或提议明确待定时，保留为待确认。逐字稿中的“12月11日”可用会议当年补全，“这周五”和“本周五”按同一日期理解。
+跨轮次行动项的 `source_refs` 可同时包含自荐和拍板两处原话。模型只引用拍板句时，后端最多向前检查六个段号，在能核实自荐人、任务对象和随后拍板时补入原句。只引用自荐时，后端也会在之后三个发言段内核实其他人的明确同意，并补入拍板原句。自荐后的前置条件和交付限制按具体任务核对，紧随相关自荐或拍板的交付期限可作为该任务的期限。姓名相符但任务不同，或提议明确待定时，保留为待确认。指名拍板支持“没问题，赵宁你……”的口语写法。拍板句和紧随其后的同一任务要求可共同支撑行动项。多句发言按当前任务对应的拍板句核实，原话中对任务本身的暂缓或否决仍进入待确认。若行动项正文写明了负责人，后端核实原文后补入负责人栏，缺乏依据时返回 `owner=null`、`owner_status="tbd"`。逐字稿中的“12月11日”可用会议当年补全，“周五”“这周五”和“本周五”按同一日期理解。任务前置的独立时间子句也可支撑截止时间。例如会议日期为 `2026-12-01` 时，“这周五下午三点，还是这里。到时主要看场地……”对应 `due_date="2026-12-04"`、`due_time_display="2026-12-04 15:00"`、`due_date_status="explicit"`。同段多项分工分别核对各自的期限。
 
 ## PATCH 提交格式
 
@@ -157,17 +186,27 @@ type Audit = {
 
 | 操作 | 请求及返回规则 |
 | --- | --- |
-| 一键确认 | `{"id":43,"confirm":true}` 或 `{"id":43,"confirmation_source":"manual_confirmed"}`。待确认议题和结论移到 `conclusions`，待确认行动项移到 `action_items`。保留 ID，置信度设为 100，`review_hint=null`。有出处时 `evidence_status="verified"`，无出处时为 `"manual"` |
+| 一键确认 | `{"id":43,"confirm":true}` 或 `{"id":43,"confirmation_source":"manual_confirmed"}`。已标记「AI确认」的条目也可直接提交，确认后保留原分组并返回 `confirmation_source="manual_confirmed"`。待确认议题和结论移到 `conclusions`，待确认行动项移到 `action_items`。保留 ID，置信度设为 100，`review_hint=null`。有出处时 `evidence_status="verified"`，无出处时为 `"manual"` |
 | 新增或编辑 | 新增省略 `id`，必填类型及非空内容。手工新增的结论和行动项为 `manual_confirmed`、100 分。手工新增议题进入 `pending_items`。编辑已有正式条目标记人工确认，编辑待确认条目后可继续核对或显式确认 |
 | 编辑截止时间 | `{"id":41,"due_time_display":"2026-12-03 20:00"}`。去首尾空白后保存输入为显示值和原话，能换算则设置 `due_date` 与 `explicit`，无法解析则设为 `null` 与 `tbd`。显示字符串最长 128 字符，在同次请求中优先于旧日期字段 |
 | 清空时间或负责人 | `due_time_display:null` 或空串清空展示值、日期、日期原话，并设 `due_date_status="unmentioned"`。`owner:null` 或空串清空负责人，并设 `owner_status="unmentioned"` |
 | 修改出处或删除 | `source_refs` 和 `summary_source_refs` 使用 `Ref[]`，每个引用必须对应纪要绑定的文档和精确切片，清空传 `[]`。删除放入 `delete_item_ids`。同一请求内每个 ID 只能出现一次 |
 
-整个 PATCH 在单个事务内保存。成功后使用响应中的新版本号和分组刷新工作台。
+整个 PATCH 在单个事务内保存。一键确认成功后，`revision_no` 递增 1，`audit_log` 的 `edit` 记录保存完整纪要的 `before_json` 和 `after_json`，可通过会议审计接口回查。使用响应中的新版本号和分组刷新工作台。
 
 ### 三种导出格式
 
-Word 与 Markdown 按节、Excel 按工作表依次输出 **摘要、已确定结论、待确认事项、行动项**。摘要包含会议日期与整点，例如 `2026-12-01 09:00`。行动项列依次为「序号、任务内容、负责人、截止时间、状态、置信度、确认方式、来源定位、原文依据摘录」。置信度含百分号，确认方式为「AI确认」「人工确认」或「待确认」。导出使用服务器上最近保存的版本。
+导出读取服务器最近保存的纪要。推荐文件名为 `YYYY-MM-DD_会议主题.{ext}`，例如 `2026-12-01_AI 应用实践分享会筹备讨论.docx`。文件名中的路径分隔符、Windows 保留标点和控制字符替换为空格，连续空白合并，标题按 UTF-8 截至 220 字节，并保留完整字符，清洗后为空时使用「会议纪要」。文档正文保留会议主题。
+
+响应的 `Content-Disposition` 带有 ASCII 回退名 `filename="minutes-{minutes_id}.{ext}"` 和 RFC 5987 推荐名 `filename*=UTF-8''{percent_encoded}`。跨域响应会公开该头，客户端下载时优先解码 `filename*`。
+
+三种格式都按「会议摘要、已确定结论、行动项、待确认事项」排列。主题、会议时间、参会人和保存稿使用的模型集中列在开头。摘要按栏目分段，人工摘要保留原有段落。出处使用从 1 开始的句号，例如「第 4 句」「第 8、9 句」。状态 `open` 与 `done` 显示为「未完成」与「已完成」。负责人或期限缺失时按字段状态显示「待确认」或「未提及」。已提供的模糊期限保留原话，例如「尽快」。
+
+| 格式 | 阅读与使用 |
+| --- | --- |
+| Word（.docx） | A4 页面顶部列主题和两列会议信息。摘要按段展示并附参考出处。结论和待确认事项逐条编号，附确认方式、置信度、来源句号和缩进原文。行动项使用固定五列表格，依次为序号、任务内容、负责人、截止时间、状态与出处，原文依据列在表后。 |
+| Excel（.xlsx） | 四张工作表依次为「摘要」「已确定结论」「行动项」「待确认事项」。摘要各栏目独占一行。行动项将状态、置信度、确认方式、来源句号和原文依据分列。各表冻结表头，可筛选，长文本按列宽换行，过长的内容在后续行接续。以等号开头的会议文字按文本保存。 |
+| Markdown（.md） | 顶部列元信息。摘要用分项列表，结论和待确认事项用编号列表及原文引用块。行动项使用六列表格，分别展示序号、任务内容、负责人、截止时间、状态、确认与出处，逐条原文放在表后。 |
 
 ## 错误包与生成状态
 
@@ -188,7 +227,7 @@ Word 与 Markdown 按节、Excel 按工作表依次输出 **摘要、已确定�
 
 | 场景 | 错误包的 `data` |
 | --- | --- |
-| 新建或替换的原文清洗后为空 | `null`，定位原文输入框 |
+| 预填、新建或替换的原文清洗后为空 | `null`，定位原文输入框 |
 | 保存空摘要 | `{"target":"summary","item_id":null,"item_type":null}` |
 | 保存已有空条目 | `{"target":"item","item_id":41,"item_type":"action_item","item_index":0}` |
 | 新增空条目 | `{"target":"item","item_id":null,"item_type":"question","item_index":1}` |

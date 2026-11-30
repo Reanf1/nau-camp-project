@@ -1,0 +1,169 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { containsPointer } from '../utils/dialogPointer'
+import { calendarDate, calendarDays, currentMeetingTime, hours, meetingTime, parseMeetingDate, parseMeetingHour } from '../utils/meetingForm'
+
+defineProps<{ invalid?: boolean }>()
+const date = defineModel<string>('date', { required: true })
+const hour = defineModel<string>('hour', { required: true })
+const field = ref<HTMLElement>(), panel = ref<HTMLElement>(), trigger = ref<HTMLButtonElement>()
+const dateInput = ref<HTMLInputElement>(), hourInput = ref<HTMLInputElement>()
+const id = useId(), open = ref(false), tab = ref<'date' | 'hour'>('date')
+const dateText = ref(''), hourText = ref(''), month = ref(new Date()), hint = ref('')
+const days = computed(() => calendarDays(month.value))
+const display = computed(() => meetingTime({ meeting_date: date.value, meeting_hour: hour.value }))
+
+// 使用原生浮层，让较短的编辑弹窗也能完整展示月历；靠近窗口底部时向上展开。
+function position() {
+  if (!open.value || !field.value || !panel.value) return
+  const box = field.value.getBoundingClientRect(), popup = panel.value
+  const below = window.innerHeight - box.bottom - 8, above = box.top - 8
+  const down = below >= popup.scrollHeight + 6 || below >= above
+  popup.style.maxHeight = Math.max(0, down ? below - 4 : above - 4) + 'px'
+  popup.style.left = Math.max(8, Math.min(box.left, window.innerWidth - popup.offsetWidth - 8)) + 'px'
+  popup.style.top = (down ? box.bottom + 4 : box.top - popup.offsetHeight - 4) + 'px'
+}
+function toggle() {
+  if (open.value) { close(); return }
+  dateText.value = date.value
+  hourText.value = hour.value
+  month.value = parseMeetingDate(date.value || currentMeetingTime().meeting_date) ?? new Date()
+  tab.value = 'date'
+  hint.value = ''
+  panel.value?.showPopover()
+  open.value = true
+  position()
+  dateInput.value?.focus({ preventScroll: true })
+}
+function close(restoreFocus = true) {
+  panel.value?.hidePopover()
+  open.value = false
+  if (restoreFocus) trigger.value?.focus({ preventScroll: true })
+}
+// 浮层和触发框共同组成一个控件，切换日期、整点或手输时均保持打开。
+function outsidePress(event: PointerEvent) {
+  const path = event.composedPath()
+  if (!field.value || !panel.value || path.includes(field.value) || path.includes(panel.value)) return
+  if (event.target === field.value.closest('dialog') && containsPointer(panel.value, event)) return
+  close(false)
+}
+function escape(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (event.target instanceof Element && event.target.closest('dialog') !== field.value?.closest('dialog')) return
+  event.preventDefault()
+  event.stopPropagation()
+  close()
+}
+function clear() {
+  date.value = ''; hour.value = ''
+  close()
+}
+function navigate(offset: number) {
+  const next = new Date(month.value)
+  next.setDate(1)
+  next.setMonth(next.getMonth() + offset)
+  if (next.getFullYear() >= 1 && next.getFullYear() <= 9999) month.value = next
+}
+function pickDate(value: string) {
+  dateText.value = value
+  const parsed = parseMeetingDate(value)
+  if (parsed) month.value = parsed
+  hint.value = ''
+}
+function now() {
+  const current = currentMeetingTime()
+  pickDate(current.meeting_date); hourText.value = current.meeting_hour
+}
+function confirm() {
+  const parsed = parseMeetingDate(dateText.value.trim()), chosenHour = parseMeetingHour(hourText.value)
+  if (!parsed || !chosenHour) {
+    hint.value = !parsed ? '请输入有效日期，例如 2026-12-01' : '请选择整点，例如 15:00'
+    const input = !parsed ? dateInput : hourInput
+    input.value?.focus()
+    return
+  }
+  date.value = calendarDate(parsed); hour.value = chosenHour
+  close()
+}
+function stopTracking() {
+  document.removeEventListener('pointerdown', outsidePress, true)
+  document.removeEventListener('keydown', escape, true)
+  window.removeEventListener('resize', position)
+  window.removeEventListener('scroll', position, true)
+}
+watch(open, visible => {
+  if (!visible) { stopTracking(); return }
+  document.addEventListener('pointerdown', outsidePress, true)
+  document.addEventListener('keydown', escape, true)
+  window.addEventListener('resize', position)
+  window.addEventListener('scroll', position, true)
+})
+watch([tab, hint], () => nextTick(position))
+onBeforeUnmount(stopTracking)
+</script>
+
+<template>
+  <div ref="field" class="hour-picker">
+    <div class="hour-field">
+      <button ref="trigger" type="button" class="hour-trigger" aria-haspopup="dialog" :aria-controls="id"
+        :aria-expanded="open" :aria-invalid="!!invalid" :aria-label="'会议时间，' + (display || '请选择日期和整点')"
+        @click="toggle"><span aria-hidden="true">◷</span>{{ display || '请选择日期和整点' }}</button>
+      <button v-if="display" type="button" class="hour-clear" aria-label="清空会议时间" @click="clear">×</button>
+    </div>
+    <div :id="id" ref="panel" popover="manual" role="dialog" aria-label="选择会议日期和整点" class="hour-panel">
+      <div class="picker-inputs">
+        <input ref="dateInput" :value="dateText" aria-label="会议日期" placeholder="年-月-日"
+          @focus="tab = 'date'" @click="tab = 'date'" @input="pickDate(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="confirm" />
+        <input ref="hourInput" v-model="hourText" aria-label="会议整点" placeholder="选择整点"
+          @focus="tab = 'hour'" @click="tab = 'hour'" @input="hint = ''" @keydown.enter.prevent="confirm" />
+      </div>
+      <template v-if="tab === 'date'">
+        <div class="month-nav">
+          <button type="button" aria-label="上一年" @click="navigate(-12)">«</button>
+          <button type="button" aria-label="上一月" @click="navigate(-1)">‹</button>
+          <strong aria-live="polite">{{ month.getFullYear() }} 年 {{ month.getMonth() + 1 }} 月</strong>
+          <button type="button" aria-label="下一月" @click="navigate(1)">›</button>
+          <button type="button" aria-label="下一年" @click="navigate(12)">»</button>
+        </div>
+        <div class="calendar-grid">
+          <span v-for="weekday in '日一二三四五六'" :key="weekday">{{ weekday }}</span>
+          <button v-for="day in days" :key="day.value" type="button" :class="{ adjacent: !day.inMonth }"
+            :aria-label="day.value" :aria-pressed="dateText === day.value" :disabled="!parseMeetingDate(day.value)"
+            @click="pickDate(day.value)">{{ day.day }}</button>
+        </div>
+      </template>
+      <div v-else class="hours-grid">
+        <button v-for="value in hours" :key="value" type="button" :aria-pressed="value === parseMeetingHour(hourText)"
+          @click="hourText = value; hint = ''">{{ value }}</button>
+      </div>
+      <p v-if="hint" class="field-error" role="alert">{{ hint }}</p>
+      <div class="picker-actions"><button type="button" class="quiet" @click="now">此刻</button>
+        <button type="button" class="primary" @click="confirm">确定</button></div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.hour-picker { position: relative; margin-top: .32rem; }
+.hour-field { display: flex; align-items: center; position: relative; }
+.hour-trigger { width: 100%; min-height: 2.55rem; justify-content: flex-start; gap: .6rem; padding-right: 2.5rem; background: #fffefa; }
+.hour-clear { position: absolute; right: .35rem; min-height: 1.9rem; width: 1.9rem; padding: 0; background: transparent; border: 0; }
+.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow: auto;
+  padding: .7rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--ink); background: var(--paper); box-shadow: 0 6px 22px #173d3329; }
+.picker-inputs { display: grid; grid-template-columns: 1.2fr 1fr; gap: .55rem; }
+.picker-inputs input { min-height: 2rem; padding: .35rem .55rem; font-size: .85rem; }
+.month-nav, .picker-actions { display: flex; align-items: center; gap: .15rem; }
+.month-nav { margin-block: .5rem; }
+.month-nav strong { flex: 1; text-align: center; font-size: .95rem; }
+.month-nav button, .calendar-grid button, .hours-grid button { min-height: 2rem; padding: .25rem; background: transparent; border: 0; }
+.month-nav button { width: 1.8rem; font-size: 1.15rem; }
+.calendar-grid, .hours-grid { display: grid; text-align: center; gap: .1rem; }
+.calendar-grid { grid-template-columns: repeat(7, 1fr); }
+.calendar-grid span { padding-block: .35rem; color: var(--muted); font-size: .8rem; border-bottom: 1px solid var(--line); }
+.calendar-grid button { width: 2rem; justify-self: center; border-radius: 50%; }
+.calendar-grid .adjacent { color: #77837a; }
+.hours-grid { grid-template-columns: repeat(4, 1fr); margin-top: .6rem; }
+.hour-panel button[aria-pressed="true"] { color: white; background: var(--ink); }
+.picker-actions { justify-content: flex-end; margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+.picker-actions button { min-height: 1.9rem; }
+</style>

@@ -1,9 +1,12 @@
 """阶段一验收：从公开 API 检查输入、版本、编辑与实际 Office 文件内容。"""
 import sqlite3
+from urllib.parse import unquote
 from io import BytesIO
 
 import pytest
 from docx import Document
+from docx.oxml.ns import qn
+from docx.shared import Cm
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import func, select
@@ -243,17 +246,18 @@ def test_p1_08_09_edit_exports_restart(client, config):
     md = downloads["md"].content.decode()
     assert "| 序号 | 任务内容 |" in md and "人工核对摘要" in md and "未提及" in md
     # 未修改的摘要出处仍可包含同一句。软删只移除行动项表中的该条记录。
-    assert second["content"] not in md.split("## 行动项")[1]
+    assert second["content"] not in md.split("## 三、行动项清单")[1].split("## 四、")[0]
     word = Document(BytesIO(downloads["docx"].content))
-    assert [p.text for p in word.paragraphs] == ["活动讨论","摘要","已确定结论","待确认事项","行动项"]
-    assert any("人工核对摘要" == c.text for table in word.tables for row in table.rows for c in row.cells)
+    assert [p.text for p in word.paragraphs if p.style.name in ("Title", "Heading 1")] == [
+        "活动讨论", "一、会议摘要", "二、已确定结论", "三、行动项清单", "四、待确认事项"]
+    assert "人工核对摘要" in [p.text for p in word.paragraphs]
     book = load_workbook(BytesIO(downloads["xlsx"].content))
-    assert book.sheetnames == ["摘要","已确定结论","待确认事项","行动项"]
+    assert book.sheetnames == ["摘要","已确定结论","行动项","待确认事项"]
     rows = list(book["行动项"].values)
     assert rows[0] == ACTION_HEADERS and len(rows) == 2
-    assert rows[1][2:4] == ("未提及","未提及") and "原文 #" in rows[1][7]
+    assert rows[1][2:4] == ("未提及","未提及") and rows[1][7] == "第 1 句"
     assert rows[1][8] == a["source_refs"][0]["quote"]
-    assert book["待确认事项"]["B2"].value == "人工议题"
+    assert book["待确认事项"]["C2"].value == "人工议题"
 
 
 def test_database_baseline(client):
@@ -332,33 +336,69 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     saved = data(client.patch(url, json={"revision_no":1, "items":[{"item_type":"action_item",
                       "content":"联系场地", "owner":"李航", "due_time_display":"2026-12-04"}]}))
     task, manual = saved["action_items"]
-    expected_headers = ("序号","任务内容","负责人","截止时间","状态","置信度","确认方式","来源定位","原文依据摘录")
-    expected_values = [task["content"], "赵宁", "2026-12-02 17:00", "open", "94%", "AI确认"]
-    manual_values = [manual["content"], "李航", "2026-12-04", "open", "100%", "人工确认"]
+    expected_headers = ("序号","任务内容","负责人","截止时间","状态","置信度","确认方式","来源句号","原文依据摘录")
+    expected_values = [task["content"], "赵宁", "2026-12-02 17:00", "未完成", "94%", "AI确认"]
+    manual_values = [manual["content"], "李航", "2026-12-04", "未完成", "100%", "人工确认"]
     def download(fmt):
-        response = client.get(url+"/export", params={"format":fmt})
-        assert response.status_code == 200, response.text
+        response = client.get(url+"/export", params={"format":fmt}, headers={"Origin":"http://localhost:8080"})
+        assert response.status_code == 200
+        fallback, name = response.headers["content-disposition"].split("; filename*=UTF-8''")
+        assert fallback == f'attachment; filename="minutes-{minutes["id"]}.{fmt}"'
+        assert unquote(name) == f"2026-12-01_活动筹备会.{fmt}"
+        assert "Content-Disposition" in response.headers["access-control-expose-headers"]
         return response.content
 
     md = download("md").decode()
-    assert "| 会议时间 | 2026-12-01 09:00 |" in md and "## 待确认事项" in md
-    assert " | ".join(expected_headers) in md
-    assert " | ".join(expected_values) in md and " | ".join(manual_values) in md
-    assert "72% | 待确认" in md
+    assert md.startswith("# 活动筹备会\n") and "- 会议时间：2026-12-01 09:00" in md
+    assert "| 序号 | 任务内容 | 负责人 | 截止时间 | 状态 | 确认与出处 |" in md
+    assert " | ".join(expected_values[:4]) in md and " | ".join(manual_values[:4]) in md
+    assert "AI确认 · 置信度 94% · 第 1 句" in md and "人工确认 · 置信度 100%" in md
+    assert "## 四、待确认事项" in md and "【待确认议题】" in md and "置信度 72%" in md and "> 原文依据：「" in md
+    assert md.count("会议时间：") == 1 and all(t not in md for t in ("<br>", "原文 #", "纪要版本"))
+
     word = Document(BytesIO(download("docx")))
+    meta, actions = word.tables
     cells = lambda row: [c.text for c in row.cells]
-    assert ["会议时间","2026-12-01 09:00"] in [cells(r) for r in word.tables[0].rows]
-    assert cells(word.tables[2].rows[1])[6:8] == ["72%", "待确认"]
-    assert tuple(cells(word.tables[3].rows[0])) == expected_headers
-    assert cells(word.tables[3].rows[1])[1:7] == expected_values
-    assert cells(word.tables[3].rows[2])[1:7] == manual_values
+    assert ["会议时间","2026-12-01 09:00"] in [cells(r) for r in meta.rows]
+    assert cells(actions.rows[0]) == ["序号", "任务内容", "负责人", "截止时间", "状态与出处"]
+    for row, values in zip(actions.rows[1:], [expected_values, manual_values]):
+        assert cells(row)[1:4] == values[:3]
+        assert all(value in cells(row)[4] for value in values[3:])
+    assert "第 1 句" in cells(actions.rows[1])[4]
+    assert not actions.autofit
+    assert actions.rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
+    shade = actions.cell(0, 0)._tc.tcPr.find(qn("w:shd"))
+    assert (shade.get(qn("w:val")), shade.get(qn("w:fill"))) == ("clear", "E2F0EA")
+    for col, width in zip(actions.columns, [1.1, 7.4, 2.1, 3.1, 3.7]):
+        assert col.width.cm == pytest.approx(width, abs=.01)
+        assert all(c.width == col.width for c in col.cells)
+    section = word.sections[0]
+    assert [getattr(section, k).cm for k in ("page_width","page_height","left_margin","right_margin","top_margin","bottom_margin")] == pytest.approx([21,29.7,1.8,1.8,2,2], abs=.01)
+    fonts = word.styles["Normal"].element.rPr.rFonts
+    assert [fonts.get(qn("w:" + name)) for name in ("ascii","hAnsi","eastAsia")] == ["微软雅黑"] * 3
+    assert str(word.styles["Title"].font.color.rgb) == "073E32"
+    assert any(p.text.startswith("原文依据：「") and p.paragraph_format.left_indent > Cm(0) for p in word.paragraphs)
+    assert any("待确认 · 置信度 72% · 出处：第 2 句" in p.text for p in word.paragraphs)
+
     book = load_workbook(BytesIO(download("xlsx")))
-    assert ("会议时间","2026-12-01 09:00") in list(book["摘要"].values)
-    assert list(book["待确认事项"].values)[1][6:8] == ("72%", "待确认")
+    summary = dict(list(book["摘要"].values)[1:])
+    assert summary["会议时间"] == "2026-12-01 09:00"
+    assert {"本次会议主要讨论", "核心结论", "行动待办", "其他重要信息", "参考出处", "原文依据摘录"} <= summary.keys()
+    assert "纪要版本" not in summary and "摘要" not in summary
+    assert list(book["已确定结论"].values)[0] == ("序号","结论内容","置信度","确认方式","来源句号","原文依据摘录")
+    pending = list(book["待确认事项"].values)
+    assert pending[0] == ("序号","类型","事项内容","负责人","截止时间","状态","置信度","来源句号","原文依据摘录")
+    assert pending[1][1] == "待确认议题" and pending[1][3:8] == (None, None, None, "72%", "第 2 句")
     header, first, second = book["行动项"].values
     assert header == expected_headers
     assert list(first[1:7]) == expected_values and list(second[1:7]) == manual_values
-    assert first[8] == task["source_refs"][0]["quote"]
+    assert first[7:] == ("第 1 句", task["source_refs"][0]["quote"])
+    for sheet in book:
+        assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == sheet.dimensions
+        assert sheet["A1"].font.bold and sheet["A1"].fill.fgColor.rgb.endswith("E2F0EA")
+        assert all(c.alignment.wrap_text and c.border.left.style == "thin" for row in sheet for c in row)
+    assert book["行动项"].column_dimensions["B"].width >= 46 and book["行动项"].column_dimensions["I"].width >= 54
+    assert book["行动项"]["B3"].fill.fgColor.rgb != book["行动项"]["B2"].fill.fgColor.rgb
 
 
 def test_xlsx_preserves_long_literal_text(client):
@@ -370,7 +410,8 @@ def test_xlsx_preserves_long_literal_text(client):
     sheet = load_workbook(BytesIO(client.get(url+"/export?format=xlsx").content))["行动项"]
     cells = [sheet.cell(i,2) for i in range(2,sheet.max_row+1)]
     assert "".join(c.value for c in cells) == content
-    assert all(c.data_type == "s" for c in cells)
+    assert all(c.data_type == "s" and len(c.value.encode("utf-16-le")) <= 65534 for c in cells)
+    assert len(cells) > 1 and all(24 <= sheet.row_dimensions[c.row].height <= 409 for c in cells)
 
 
 def test_verifier_handles_first_person_with_date_and_qualified_tbd_owner():
@@ -451,3 +492,105 @@ def test_verifier_handles_concise_question_and_qualified_due_clause():
     _, _, items = verify(extraction, grounder, None)
     assert items[0]["evidence_status"] == "verified" and items[0]["owner"] == "李航" and items[0]["due_date_status"] == "tbd"
     assert items[1]["evidence_status"] == "needs_review" and items[1]["item_type"] == "question"
+
+
+def test_document_version_timestamps_are_utc(client):
+    from datetime import datetime, timedelta
+
+    mid = create(client, "第一次讨论。")["id"]
+    url = f"{BASE}/{mid}"
+    first = data(client.get(url+"/document"))
+    second = data(client.post(url+"/documents", json={"raw_text":"第二次讨论。"}))
+    for version in (first, second):
+        assert datetime.fromisoformat(version["created_at"]).utcoffset() == timedelta(0)
+        historical = data(client.get(f"{url}/documents/{version['id']}"))
+        assert historical["created_at"] == version["created_at"]
+    assert data(client.get(url+"/document"))["created_at"] == second["created_at"]
+    data(client.delete(url))
+    assert data(client.get(f"{url}/documents/{first['id']}"))["created_at"] == first["created_at"]
+
+
+@pytest.mark.parametrize("confirmation", [{"confirm": True}, {"confirmation_source": "manual_confirmed"}])
+def test_one_click_confirms_ai_item_and_audits_snapshots(client, confirmation):
+    mid = create(client, "赵宁负责确认场地。")["id"]
+    before = data(gen(client, mid))
+    item, = before["action_items"]
+    assert item["confirmation_source"] == "ai_confirmed" and item["review_hint"]
+    url = f"/api/v1/minutes/{before['id']}"
+    response = client.patch(url, json={"revision_no":before["revision_no"], "items":[{"id":item["id"], **confirmation}]})
+    after = data(response)
+    confirmed, = after["action_items"]
+    assert (confirmed["id"], confirmed["confirmation_source"], confirmed["confidence"], confirmed["review_hint"]) == (
+        item["id"], "manual_confirmed", 100, None)
+    assert after["revision_no"] == before["revision_no"] + 1
+    assert data(client.get(f"{BASE}/{mid}/minutes")) == after
+    log, = data(client.get(f"{BASE}/{mid}/audit-logs"))
+    assert (log["action"], log["biz_type"], log["biz_id"], log["trace_id"]) == (
+        "edit", "minutes", before["id"], response.json()["trace_id"])
+    assert (log["before_json"], log["after_json"]) == (before, after)
+
+
+@pytest.mark.parametrize("title,expected", [
+    ('AI /实践\\分享:筹备*?"<>|\x01\x80  讨论.', "AI 实践 分享 筹备 讨论"),
+    ('/*?.."', "会议纪要"),
+    ("𠮷" * 100, "𠮷" * 55),
+])
+def test_download_filename_handles_unsafe_and_multibyte_titles(client, title, expected):
+    meeting = create(client, "陈晨：讨论安排。", title=title, meeting_date="2026-12-01")
+    minutes = data(gen(client, meeting["id"]))
+    response = client.get(f"/api/v1/minutes/{minutes['id']}/export?format=md")
+    assert response.status_code == 200
+    header = response.headers["content-disposition"]
+    assert header.isascii() and header.startswith(f'attachment; filename="minutes-{minutes["id"]}.md"; ')
+    name = unquote(header.split("filename*=UTF-8''")[1])
+    assert name == f"2026-12-01_{expected}.md" and len(name.encode()) <= 255
+
+
+def test_exports_keep_missing_states_multiline_and_human_references(client):
+    from app.models import Minutes
+
+    raw = "陈晨：确认参会名单。\n王悦：核对海报。"
+    mid = create(client, raw)["id"]
+    minutes = data(gen(client, mid))
+    url = f"/api/v1/minutes/{minutes['id']}"
+    doc = data(client.get(f"{BASE}/{mid}/document"))
+    refs = [{k: seg[k] for k in ("segment_index", "char_start", "char_end")} |
+            {"document_id": doc["id"], "quote": seg["text"], "match_level":"manual"} for seg in doc["segments"]]
+    summary = "会议主题：旧标题\n会议时间：旧时间\n本次会议主要讨论：第一行\n第二行\n其他重要信息：核实材料"
+    patch = {"revision_no":minutes["revision_no"], "summary":summary, "summary_source_refs":refs[::-1],
+             "items":[{"item_type":"action_item", "content":"核对 A | B\n整理材料", "owner_status":"tbd",
+                       "due_date_status":"tbd", "status":"done", "source_refs":refs},
+                      {"item_type":"action_item", "content":"另行整理材料"}]}
+    saved = data(client.patch(url, json=patch))
+    ids = {item["content"]:item["id"] for item in saved["action_items"]}
+    with client.app.state.db.write() as session:
+        # 已保存的待确认行动项也须完整展示其三态、完成状态和出处。
+        pending = session.get(MinutesItem, ids["另行整理材料"])
+        pending.confirmation_source = "unconfirmed"
+        pending.confidence = 75
+        session.get(Minutes, minutes["id"]).model_name = "已保存模型"
+    def download(fmt):
+        res = client.get(url + "/export", params={"format":fmt})
+        assert res.status_code == 200
+        return res.content
+
+    md = download("md").decode()
+    assert r"| 核对 A \| B 整理材料 | 待确认 | 待确认 | 已完成 |" in md
+    assert "参考出处：第 1、2 句" in md and "【待确认行动项】另行整理材料" in md
+    assert "负责人：未提及 · 截止时间：未提及 · 状态：未完成" in md
+    assert "旧标题" not in md and "旧时间" not in md and "<br>" not in md
+    word = Document(BytesIO(download("docx")))
+    assert any("已保存模型" == c.text for r in word.tables[0].rows for c in r.cells)
+    visible = [p.text for p in word.paragraphs]
+    assert "参考出处：第 1、2 句" in visible and any("第一行\n第二行" in p for p in visible)
+    assert any("【待确认行动项】另行整理材料" in p for p in visible)
+    last = [c.text for c in word.tables[1].rows[-1].cells]
+    assert last[2:4] == ["待确认","待确认"] and last[4].startswith("已完成\n") and last[4].endswith("第 1、2 句")
+    book = load_workbook(BytesIO(download("xlsx")))
+    overview = {r[0].value:r[1] for r in book["摘要"]}
+    assert overview["本次会议主要讨论"].value == "第一行\n第二行"
+    assert overview["参考出处"].value == "第 1、2 句"
+    sheet = book["摘要"]
+    assert sheet.row_dimensions[overview["本次会议主要讨论"].row].height > sheet.row_dimensions[overview["会议时间"].row].height
+    assert list(book["行动项"].values)[-1][2:5] == ("待确认","待确认","已完成")
+    assert list(book["待确认事项"].values)[-1][1:7] == ("待确认行动项","另行整理材料","未提及","未提及","未完成","75%")

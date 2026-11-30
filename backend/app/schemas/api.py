@@ -76,11 +76,12 @@ class Capabilities(BaseModel):
 
 
 class CreatedOut(Out):
-    created_at: datetime
+    created_at: datetime = Field(json_schema_extra={"format": "date-time"})
 
     @field_serializer("created_at")
-    def serialize_created(self, value: datetime):
-        return value.replace(tzinfo=timezone.utc).isoformat()
+    def serialize_created(self, value: datetime) -> str:
+        utc_value = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return utc_value.isoformat()
 
 
 class Timed(CreatedOut):
@@ -131,6 +132,12 @@ class DocumentCreate(TranscriptInput):
 class Generate(Input):
     mode: Literal["ensure", "regenerate"] = "ensure"
     confirm_overwrite: bool = False
+    guidance: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("guidance", mode="before")
+    @classmethod
+    def trim_guidance(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
 
 
 class Ref(Input):
@@ -141,6 +148,14 @@ class Ref(Input):
     quote: str
     match_level: Match
     anchor_texts: list[str] | None = None
+
+    @field_validator("anchor_texts", mode="before")
+    @classmethod
+    def clean_anchors(cls, values):
+        # 锚点是可选的显示提示；原文坐标和引文本身仍须严格校验。
+        if not isinstance(values, list):
+            return None
+        return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
 
 
 class ItemEdit(Input):

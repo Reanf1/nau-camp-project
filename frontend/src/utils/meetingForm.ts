@@ -1,15 +1,57 @@
-import type { Meeting, MeetingFields } from '../types/stage1'
+import type { MeetingFields } from '../types/stage1'
+import { userErrorText } from './errorText.ts'
 
 export type MeetingField = keyof MeetingFields | 'transcript'
 export type FieldErrors = Partial<Record<MeetingField, string>>
 export const hours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0') + ':00')
-export const meetingTime = (meeting: Meeting) => meeting.meeting_date + ' ' + meeting.meeting_hour
+export const meetingTime = (meeting: Pick<MeetingFields, 'meeting_date' | 'meeting_hour'>) =>
+  [meeting.meeting_date, meeting.meeting_hour].filter(Boolean).join(' ')
+
+const pad = (value: number) => String(value).padStart(2, '0')
+export const calendarDate = (date: Date) =>
+  [String(date.getFullYear()).padStart(4, '0'), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
+
+export function parseMeetingDate(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return null
+  const date = new Date(value + 'T12:00:00')
+  return calendarDate(date) === value ? date : null
+}
+
+export function parseMeetingHour(value: string) {
+  const match = /^(\d{1,2})(?::00)?$/.exec(value.trim())
+  return match ? hours[Number(match[1])] ?? null : null
+}
+
+// 月历从周日开始，补齐前后月份，始终显示完整的六周。
+export function calendarDays(month: Date) {
+  const first = new Date(month)
+  first.setDate(1)
+  const start = 1 - first.getDay()
+  return Array.from({ length: 42 }, (_, i) => {
+    const day = new Date(first)
+    day.setDate(start + i)
+    return { value: calendarDate(day), day: day.getDate(), inMonth: day.getMonth() === first.getMonth() }
+  })
+}
+
+export function localMinute(timestamp: string) {
+  const date = new Date(timestamp)
+  return Number.isNaN(date.getTime()) ? '未记录' : calendarDate(date) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+}
+
+// 会议日期和整点按北京时间填写，导入与修改时间则按查看者本地时间显示。
+export function currentMeetingTime(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric',
+    month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(now)
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)!.value
+  return { meeting_date: [get('year'), get('month'), get('day')].join('-'), meeting_hour: get('hour') + ':00' }
+}
 
 export function validateMeeting(fields: MeetingFields): FieldErrors {
   const errors: FieldErrors = {}
   if (!fields.title.trim()) errors.title = '请填写会议主题'
   else if (Array.from(fields.title.trim()).length > 255) errors.title = '会议主题最多 255 个字符'
-  if (!fields.meeting_date) errors.meeting_date = '请选择会议日期'
+  if (!parseMeetingDate(fields.meeting_date)) errors.meeting_date = '请选择会议日期'
   if (!hours.includes(fields.meeting_hour)) errors.meeting_hour = '请选择会议整点时间'
   if (fields.participants?.some(name => Array.from(name).length > 128)) errors.participants = '每位参会人的姓名最多 128 个字符'
   return errors
@@ -25,7 +67,7 @@ export function serverFieldErrors(data: unknown): FieldErrors {
     if (!['title', 'meeting_date', 'meeting_hour', 'participants', 'transcript'].includes(key)) continue
     const defaults = { title: '请检查会议主题', meeting_date: '请检查会议日期', meeting_hour: '请选择有效整点',
       participants: '请检查参会人姓名', transcript: '请检查会议原文' }
-    errors[key as MeetingField] = /[\u3400-\u9fff]/.test(problem.message ?? '') ? problem.message : defaults[key as MeetingField]
+    errors[key as MeetingField] = userErrorText(problem.message ?? '', 0, defaults[key as MeetingField])
   }
   return errors
 }

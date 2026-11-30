@@ -9,22 +9,34 @@ from sqlalchemy import select, update
 from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import MeetingDocument, Minutes, MinutesItem
-from app.schemas.api import ItemOut, MinutesOut
+from app.schemas.api import ItemOut, MinutesOut, Ref
 from . import llm_client
 from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
 from .mock_extractor import is_person_label
-from .verifier import Grounder, resolve_date, verify
+from .verifier import Grounder, merge_refs, merge_summary_refs, render_summary, resolve_date, verify
 
 
 def _view(session, row):
     groups = {"conclusions": [], "action_items": [], "pending_items": []}
     query = select(MinutesItem).where(MinutesItem.minutes_id == row.id, MinutesItem.deleted_at.is_(None))
-    for item in session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id)):
+    items = session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id)).all()
+    refs = row.summary_source_refs
+    grounder = None
+    if row.document_id and any(len({(r["document_id"], r["segment_index"]) for r in group}) < len(group)
+                               for group in [refs, *(item.source_refs for item in items)]):
+        # 仅旧稿有重复段号时额外加载一次该稿绑定的原文。
+        doc = session.get(MeetingDocument, row.document_id)
+        grounder = Grounder(doc.id, doc.normalized_text, ())
+    for item in items:
         group = "pending_items" if item.confirmation_source == "unconfirmed" else {
             "conclusion": "conclusions", "action_item": "action_items"}[item.item_type]
-        groups[group].append(ItemOut.model_validate(item))
+        view = ItemOut.model_validate(item)
+        if grounder:
+            view.source_refs = [Ref.model_validate(r) for r in merge_refs(item.source_refs, grounder)]
+        groups[group].append(view)
     groups["pending_items"].sort(key=lambda item: (item.review_hint is None, item.confidence, item.ordinal))
     fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
+    fields["summary_source_refs"] = merge_summary_refs(refs, row.summary, grounder)
     if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
         fields["status"] = "saved" if row.document_id else "failed"
     return MinutesOut(**fields, **groups)
@@ -83,7 +95,7 @@ def generate(db, config, mid, body):
             source = session.get(MeetingDocument, token[1])
             spans = snapshot(session, source)
             grounder = Grounder(source.id, source.normalized_text, spans)
-        result = llm_client.extract(db, config, rid, spans, metadata)
+        result = llm_client.extract(db, config, rid, spans, metadata, body.guidance)
         summary, refs, items = verify(result, grounder, meeting_date, metadata)
         with db.write() as session:
             meeting = meeting_row(session, mid, lock=True)
@@ -171,7 +183,7 @@ def _update_item(item, edit, grounder, meeting_date, index):
     if "source_refs" in fields:
         if edit.source_refs is None:
             raise AppError(422, 42212, "出处须为数组")
-        item.source_refs = grounder.validate_manual(edit.source_refs)
+        item.source_refs = merge_refs(grounder.validate_manual(edit.source_refs, item.content), grounder)
         if item.source_refs:
             item.evidence_status = "verified"
             if item.confidence >= 85 and item.confirmation_source != "unconfirmed":
@@ -192,6 +204,33 @@ def _update_item(item, edit, grounder, meeting_date, index):
     elif item.confirmation_source != "unconfirmed":
         item.confirmation_source = "manual_confirmed"
     item.is_manually_edited = True
+
+
+def _refresh_summary(before, after, grounder, participants):
+    """仅重写系统摘要中受条目编辑影响的栏目，保留其余栏目的文字和出处。"""
+    fields = ("id", "content", "owner", "owner_status", "source_refs")
+    changed = {group for group in ("conclusions", "action_items")
+               if [tuple(i[k] for k in fields) for i in before[group]] != [tuple(i[k] for k in fields) for i in after[group]]}
+    if not changed and len(before["pending_items"]) == len(after["pending_items"]):
+        return after["summary"], after["summary_source_refs"]
+    lines = before["summary"].splitlines()
+    if len(lines) < 5 or not lines[0].startswith("会议主题：") or not lines[1].startswith("会议时间："):
+        return after["summary"], after["summary_source_refs"]
+    sections = {key: {} for key in ("discussion", "conclusion", "action", "other")}
+    for line in lines[2:]:
+        match = re.fullmatch(r"(本次会议主要讨论|核心结论|行动待办|其他重要信息)(?:（共 [^）]+）)?：(.*)", line)
+        if not match:
+            return after["summary"], after["summary_source_refs"]
+        key = {"本次会议主要讨论": "discussion", "核心结论": "conclusion", "行动待办": "action", "其他重要信息": "other"}[match[1]]
+        group = {"conclusion": "conclusions", "action": "action_items"}.get(key)
+        if group and (not after[group] or group in changed):
+            continue
+        for clause in match[2].rstrip("。").split("；"):
+            sections[key][clause] = [r for r in after["summary_source_refs"] if clause in (r["anchor_texts"] or [])]
+    summary, refs = render_summary(sections, after["conclusions"], after["action_items"],
+                                   len(after["pending_items"]), lines[:2], grounder, participants)
+    # 旧版本的合法出处没有锚点，仍可用于原文侧定位。
+    return summary, refs + [r for r in after["summary_source_refs"] if not r["anchor_texts"]]
 
 
 def edit(db, rid, body):
@@ -215,10 +254,6 @@ def edit(db, rid, body):
             if not (body.summary or "").strip():
                 raise AppError(422, 42210, "摘要不能为空", {"target": "summary", "item_id": None, "item_type": None})
             row.summary = body.summary.strip()
-        if "summary_source_refs" in body.model_fields_set:
-            if body.summary_source_refs is None:
-                raise AppError(422, 42212, "摘要出处须为数组")
-            row.summary_source_refs = grounder.validate_manual(body.summary_source_refs)
         existing = {i.id:i for i in session.scalars(select(MinutesItem).where(
             MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None)))}
         ids = [e.id for e in body.items if e.id is not None] + body.delete_item_ids
@@ -250,32 +285,16 @@ def edit(db, rid, body):
         clear_lock(row)
         row.revision_no += 1
         session.flush()
+        refs = row.summary_source_refs
+        if (body.items or body.delete_item_ids) and "summary" not in body.model_fields_set:
+            updated = _view(session, row).model_dump(mode="json")
+            row.summary, refs = _refresh_summary(before, updated, grounder, meeting.participants)
+        if "summary_source_refs" in body.model_fields_set:
+            if body.summary_source_refs is None:
+                raise AppError(422, 42212, "摘要出处须为数组")
+            refs = grounder.validate_manual(body.summary_source_refs, row.summary)
+        row.summary_source_refs = merge_summary_refs(refs, row.summary, grounder)
+        session.flush()
         after = _view(session, row)
-        # 编辑或确认条目后同步生成摘要的统计行；显式重写的人工摘要按原文保存。
-        if after.summary == before["summary"] and after.summary.startswith("会议主题："):
-            updated_refs = list(after.summary_source_refs)
-            for group, label, empty in (("conclusions", "核心结论", "暂无已确认结论。"),
-                                        ("action_items", "行动待办", "暂无已确认行动项。")):
-                current = getattr(after, group)
-                changed = [(i.id, i.content) for i in current] != [(i["id"], i["content"]) for i in before[group]]
-                count = f"共 {len(current)} 项"
-                if group == "action_items":
-                    count += f"，另有 {len(after.pending_items)} 项待确认"
-                pattern = rf"^{label}（共 \d+ 项(?:，另有 \d+ 项待确认)?）：(.*)$"
-                match = re.search(pattern, after.summary, re.M)
-                if match:
-                    description = match[1]
-                    if changed:
-                        description = "；".join(i.content.rstrip("。；") for i in current[:2]) + "。" if current else empty
-                        for i in current[:2]:
-                            updated_refs.extend(r for r in i.source_refs if r not in updated_refs)
-                    line = f"{label}（{count}）：{description}"
-                    after.summary = after.summary[:match.start()] + line + after.summary[match.end():]
-            row.summary = after.summary
-            if "summary_source_refs" not in body.model_fields_set:
-                after.summary_source_refs = updated_refs
-                row.summary_source_refs = [ref.model_dump() for ref in updated_refs]
-            session.flush()
-            after.updated_at = row.updated_at
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))
         return after

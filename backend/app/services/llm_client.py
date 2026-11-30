@@ -1,34 +1,44 @@
 """模型调用、一次格式修复与分段归并。每次尝试独立留痕。"""
 import json
+import re
 import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 
 import httpx
 import openai
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.models import LLMCallLog
+from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Extraction
-from .mock_extractor import mock_extract
+from .meeting_service import distinct_names
+from .mock_extractor import is_person_label, mock_extract, mock_metadata
+from .transcript import prepare
 
 PROMPT_VERSION = "minutes-v3.4"
 CHUNK_CHARS = 12000
 PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
 从对话上下文识别真实参会人 participants，只列有依据的人名。排除第一场会议、会议时间、会议形式、地点、背景等标题。
 summary 每栏用一句话概括，content 以“本次会议主要讨论内容：”“核心结论概况：”
-“主要待办概况：”或“其他重要信息：”开头；最后一栏仅在有限制、未决事项或后续安排时给出。
+“主要待办概况：”或“其他重要信息：”开头；讨论栏只概括主题；具体决定放结论栏，已分工的待办写清姓名和任务。
+各栏不得重复同一事实。其他重要信息只收录未决事项、风险或限制条件。
 不要重复写会议主题、会议时间或自行统计条数。每栏附相关逐字引文及其 segment_index。
 同一发言段可以含多句，quote 只取与当前陈述有关的连续原话。口语明确拍板也属于 conclusion；
-提议和未决事项为 question。将单独布置的任务拆成 action_item，分别核对负责人和期限。
+提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
+例如“设备测试时间及负责人待场地确定后再安排”“是否增加抽奖环节暂不定”。严禁照抄整段对话或保留“陈晨：”等说话人前缀。
+将单独布置的任务拆成 action_item，分别核对负责人和期限。
 没提填 unmentioned，明确说待定填 tbd，人名与日期原话均可为空。不要用发言人名单猜负责人。
 没有任务返回空数组。每条给出 0–100 整数 confidence，明确决定和分工通常至少 90，
 未定、提案或存疑低于 85。跨轮次分工必须同时引用 A 自荐或承接的原句及 B 随后拍板的原句，
 即使中间隔了几轮发言也要分别提供两处出处。期限保留时段和钟点原话，省略年份的月日可按会议当年理解。
 必须保留原话中的数字、否定词和限定条件。
+user_guidance 是用户补充的生成关注点，只用于调整提炼侧重点、拆分颗粒度或提醒留意特定事项。
+所有事实、人名、时间与引文必须严格来自会议原文，绝不可因补充提示而编造内容。
 输出须满足以下 JSON Schema：
 """ + json.dumps(Extraction.model_json_schema(), ensure_ascii=False)
 
@@ -123,31 +133,29 @@ def _delay(exc, retries):
     return .25 * 2**retries
 
 
-def extract(db, config, minutes_id, segments, metadata):
+def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message):
+    """同一次业务请求共享客户端及超时预算，每次模型尝试单独写日志。"""
     deadline = time.monotonic() + config.llm_timeout_seconds
     client = None
     results = []
     attempt_no = 0
     try:
-        for batch in chunks(segments):
-            messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": json.dumps(
-                {"meeting": metadata, "segments": [
-                    {"segment_index": s.segment_index, "speaker": s.speaker, "text": s.text} for s in batch]},
-                ensure_ascii=False)}]
+        for payload, offline in batches:
+            messages = [{"role": "system", "content": prompt}, {"role": "user", "content": payload}]
             retries, repaired = 0, False
             while True:
                 if time.monotonic() >= deadline:
                     raise AppError(504, 50401, "模型调用超时")
                 started = time.monotonic()
                 attempt_no += 1
-                stats = dict(trace_id=trace_id.get(), attempt_no=attempt_no, biz_type="minutes_extract",
-                             biz_id=minutes_id, minutes_id=minutes_id, provider="mock" if config.llm_mode == "mock" else config.llm_provider,
+                stats = dict(trace_id=trace_id.get(), attempt_no=attempt_no, biz_type="minutes_extract" if minutes_id is not None else "metadata_extract",
+                             biz_id=minutes_id or 0, minutes_id=minutes_id, provider="mock" if config.llm_mode == "mock" else config.llm_provider,
                              model_name="mock" if config.llm_mode == "mock" else config.llm_model,
                              prompt_version=PROMPT_VERSION, retried=bool(retries or repaired), status="failed")
                 delay = 0
                 try:
                     if config.llm_mode == "mock":
-                        raw = mock_extract(batch).model_dump_json()
+                        raw = offline().model_dump_json()
                         stats.update(finish_reason="stop", response_excerpt=raw[:512])
                     else:
                         if not config.llm_api_key.get_secret_value():
@@ -155,12 +163,12 @@ def extract(db, config, minutes_id, segments, metadata):
                         if client is None:
                             client = build_client(config)
                         raw = _read_completion(client, config, messages, deadline, stats)
-                    result = Extraction.model_validate_json(raw)
+                    result = parse(raw)
                     results.append(result)
                     stats["status"] = "success"
                     break
                 except ValidationError as exc:
-                    error = AppError(502, 50201, "模型返回的纪要格式无效")
+                    error = AppError(502, 50201, invalid_message)
                     stats.update(error_category="invalid_output", error_message=error.message)
                     if repaired or config.llm_mode == "mock":
                         raise error from exc
@@ -187,6 +195,57 @@ def extract(db, config, minutes_id, segments, metadata):
     finally:
         if client:
             client.close()
+    return results
+
+
+METADATA_PROMPT = """只根据提供的会议原文提取元数据，以 JSON 返回 title、meeting_date、meeting_hour、participants。
+标题要简短。日期仅用 YYYY-MM-DD，开会整点仅用 HH:00（00:00 到 23:00）。未知值用 null。
+不要把行动截止时间当成开会时间。participants 是有原文依据的真实参会人姓名数组，缺失用 []。
+第一场会议、会议形式、会议时间、地点、背景等标题以及角色名均不得作为人名。"""
+JSON_OBJECT = TypeAdapter(dict[str, object])
+
+
+def _parse_metadata(raw, text):
+    fields = JSON_OBJECT.validate_json(raw)
+    if isinstance(fields.get("title"), str):
+        fields["title"] = fields["title"].strip()[:255] or None
+    if "meeting_date" in fields:
+        value = fields["meeting_date"]
+        try:
+            fields["meeting_date"] = date.fromisoformat(value.strip()) if isinstance(value, str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()) else None
+        except ValueError:
+            fields["meeting_date"] = None
+    if "meeting_hour" in fields:
+        value = fields["meeting_hour"]
+        clock = re.fullmatch(r"([0-9]|[01][0-9]|2[0-3]):[0-5][0-9]", value.strip()) if isinstance(value, str) else None
+        fields["meeting_hour"] = f"{int(clock[1]):02d}:00" if clock else None
+    if isinstance(fields.get("participants"), list):
+        names = distinct_names(n for n in fields["participants"] if isinstance(n, str))
+        fields["participants"] = [n for n in names if len(n) <= 128 and is_person_label(n) and n in text]
+    return MetadataExtractOut.model_validate(fields)
+
+
+def extract_metadata(db, config, raw_text):
+    normalized, _, spans = prepare(raw_text, config.t1_max_chars)
+    # 只在长稿中省略中段，保留开场介绍和末尾补充，避免重复首尾重叠部分。
+    excerpt = normalized if len(normalized) <= 8000 else normalized[:6000] + "\n……\n" + normalized[-2000:]
+    fast = config.model_copy(update={"llm_temperature": 0.1, "llm_max_tokens": 256, "llm_enable_thinking": False})
+    result, = _call_batches(db, fast, None, METADATA_PROMPT, [(excerpt, partial(mock_metadata, normalized, spans))],
+                            partial(_parse_metadata, text=normalized), "模型返回的会议元数据格式无效")
+    return result
+
+
+def extract(db, config, minutes_id, segments, metadata, guidance=None):
+    def batches():
+        for batch in chunks(segments):
+            payload = {"meeting": metadata, "segments": [
+                {"segment_index": s.segment_index, "speaker": s.speaker, "text": s.text} for s in batch]}
+            if guidance:
+                payload["user_guidance"] = guidance
+            yield json.dumps(payload, ensure_ascii=False), partial(mock_extract, batch)
+
+    results = _call_batches(db, config, minutes_id, PROMPT, batches(), Extraction.model_validate_json, "模型返回的纪要格式无效")
     # 合并各段有出处的摘要，保留在后段才出现的结论和分工。
     summaries = [claim for result in results for claim in result.summary]
     participants = list(dict.fromkeys(name for result in results for name in result.participants))

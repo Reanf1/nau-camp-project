@@ -1,11 +1,16 @@
-import type { Item, Kind, Minutes, MinutesPatch, Ref } from '../types/stage1'
+import type { Confirmation, Item, ItemPatch, Kind, Minutes, MinutesPatch, Presence, Ref } from '../types/stage1'
 
 export type Target = 'summary' | number
-export type DraftItem = Pick<Item, 'id' | 'item_type' | 'content' | 'owner' | 'due_time_display' | 'status' |
-  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'evidence_status' | 'ordinal'> & { confirm?: true }
+export type DraftItem = Pick<Item, 'id' | 'item_type' | 'content' | 'owner' | 'owner_status' | 'due_time_display' | 'due_date_status' | 'status' |
+  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'evidence_status' | 'ordinal'>
 export interface MinutesDraft { summary: string; summary_source_refs: Ref[]; rows: DraftItem[] }
 export interface ActiveSource { target: Target; index: number; source: Ref }
 
+export const confirmationNames: Record<Confirmation, string> = {
+  ai_confirmed: 'AI确认', manual_confirmed: '人工确认', unconfirmed: '待确认',
+}
+
+const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const fields = ['content', 'owner', 'due_time_display', 'status', 'source_refs'] as const
 const kinds = { conclusion: '结论', question: '议题', action_item: '行动项' }
 export const sections = [
@@ -17,28 +22,49 @@ export const sections = [
 function allItems(minutes: Minutes) {
   return [...minutes.conclusions, ...minutes.action_items, ...minutes.pending_items]
 }
+export const sourceKey = (ref: Ref) => [ref.document_id, ref.segment_index].join('/')
+
+// 一句只显示一个入口；旧稿没有完整原文时保留第一处有效切片，合并它支持的摘要子句。
+export function uniqueSentenceRefs(refs: Ref[]) {
+  const merged = new Map<string, Ref>()
+  for (const ref of refs) {
+    const key = sourceKey(ref)
+    const prev = merged.get(key)
+    const value = { ...(prev ?? ref) }
+    if (prev?.anchor_texts || ref.anchor_texts) {
+      value.anchor_texts = [...new Set([...(prev?.anchor_texts ?? []), ...(ref.anchor_texts ?? [])].filter(text => text.trim()))]
+    }
+    merged.set(key, value)
+  }
+  return [...merged.values()]
+}
+
 export function draftFrom(minutes: Minutes): MinutesDraft {
   // 表单与服务端快照分别保存引用数组，允许取消编辑并计算最小 PATCH。
   return JSON.parse(JSON.stringify({
-    summary: minutes.summary, summary_source_refs: minutes.summary_source_refs, rows: allItems(minutes),
+    summary: minutes.summary, summary_source_refs: uniqueSentenceRefs(minutes.summary_source_refs),
+    rows: allItems(minutes).map(row => ({ ...row, source_refs: uniqueSentenceRefs(row.source_refs) })),
   }))
 }
 
 export function newItem(kind: Kind, localId: number): DraftItem {
   return {
-    id: localId, item_type: kind, content: '', owner: null, due_time_display: null, status: 'open',
+    id: localId, item_type: kind, content: '', owner: null, owner_status: 'unmentioned',
+    due_time_display: null, due_date_status: 'unmentioned', status: 'open',
     confidence: 100, confirmation_source: kind === 'question' ? 'unconfirmed' : 'manual_confirmed',
     source_refs: [], evidence_status: 'manual', review_hint: null, ordinal: Number.MAX_SAFE_INTEGER,
   }
 }
 
-export function confirmItem(row: DraftItem) {
-  if (row.item_type === 'question') row.item_type = 'conclusion'
-  row.confirm = true
-  row.confirmation_source = 'manual_confirmed'
-  row.confidence = 100
-  row.review_hint = null
-  row.evidence_status = row.source_refs.length ? 'verified' : 'manual'
+// 临时条目使用负数 ID，只在浏览器草稿中存在。
+export function discardNewItem(draft: MinutesDraft, id: number) {
+  if (id >= 0) return false
+  draft.rows = draft.rows.filter(row => row.id !== id)
+  return true
+}
+
+export function actionFieldText(text: string | null, status: Presence) {
+  return text || (status === 'tbd' ? '待确认' : '未提及')
 }
 
 export const itemLabel = (row: DraftItem) =>
@@ -72,24 +98,53 @@ export function firstEmpty(draft: MinutesDraft): Target | undefined {
   }
 }
 
+// 确认只改变本地草稿，既有议题的正式分组和后端人工确认规则一致。
+export function confirmDraftEntry(draft: MinutesDraft, key: Target) {
+  if (key === 'summary') return Boolean(draft.summary.trim())
+  const row = draft.rows.find(item => item.id === key)
+  if (!row?.content.trim()) return false
+  row.owner = row.owner?.trim() || null
+  row.due_time_display = row.due_time_display?.trim() || null
+  if (row.id > 0) {
+    if (row.item_type === 'question') row.item_type = 'conclusion'
+    row.confirmation_source = 'manual_confirmed'
+    row.confidence = 100
+    row.review_hint = null
+    row.evidence_status = row.source_refs.length ? 'verified' : 'manual'
+  }
+  return true
+}
+
+export function toggleSource(active: ActiveSource | null, link: ActiveSource) {
+  return active?.target === link.target && active.index === link.index ? null : link
+}
+
+export function summarySource(active: ActiveSource | null, preview: Ref | null) {
+  return preview ?? (active?.target === 'summary' ? active.source : null)
+}
+
+function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
+  const confirm = original && original.confirmation_source !== 'manual_confirmed' && row.confirmation_source === 'manual_confirmed'
+  const values = { ...row, owner: row.owner?.trim() || null, due_time_display: row.due_time_display?.trim() || null }
+  const keys = fields.filter(key => !original ||
+    !equal(key === 'source_refs' ? uniqueSentenceRefs(original.source_refs) : original[key], values[key]))
+  if (!keys.length && !confirm) return
+  const changes = Object.fromEntries(keys.map(key => [key, values[key]]))
+  if (!original) return { item_type: row.item_type, content: row.content, ...changes }
+  return confirm ? { id: row.id, ...changes, confirm: true } : { id: row.id, ...changes }
+}
+
 export function buildSubmission(base: Minutes, draft: MinutesDraft) {
   const patch: MinutesPatch = { revision_no: base.revision_no }
   const itemKeys: number[] = []
   if (draft.summary !== base.summary) patch.summary = draft.summary
-  const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
-  if (!equal(draft.summary_source_refs, base.summary_source_refs)) patch.summary_source_refs = draft.summary_source_refs
+  if (!equal(draft.summary_source_refs, uniqueSentenceRefs(base.summary_source_refs))) patch.summary_source_refs = draft.summary_source_refs
   const original = new Map(allItems(base).map(item => [item.id, item]))
   for (const row of draft.rows) {
     const prev = original.get(row.id)
     original.delete(row.id)
-    // 直接点工具栏保存也按单栏输入的语义处理空白，显式清空可空字段。
-    const values = { ...row, owner: row.owner?.trim() || null, due_time_display: row.due_time_display?.trim() || null }
-    const entries = fields.filter(key => !prev || !equal(prev[key], values[key])).map(key => [key, values[key]])
-    if (!entries.length && !row.confirm) continue
-    const changes = Object.fromEntries(entries)
-    // confirm 由后端负责转换议题、计分与落库；显示用的置信度不回写。
-    if (row.confirm) changes.confirm = true
-    const item = prev ? { id: row.id, ...changes } : { item_type: row.item_type, content: row.content, ...changes }
+    const item = itemPatch(row, prev)
+    if (!item) continue
     patch.items ??= []
     patch.items.push(item)
     itemKeys.push(row.id)

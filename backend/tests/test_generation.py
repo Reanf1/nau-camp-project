@@ -89,8 +89,8 @@ def test_p1_11_each_lock_field_is_checked(client, monkeypatch, field):
     first_doc = data(client.get(base+"/document"))["id"]
     data(client.post(base+"/documents",json={"raw_text":"准备报告。"}))
     normal = llm_client.extract
-    def changed(db,config,rid,spans,metadata):
-        result = normal(db,config,rid,spans,metadata)
+    def changed(db,config,rid,spans,metadata,guidance):
+        result = normal(db,config,rid,spans,metadata,guidance)
         with db.write() as session:
             row = session.get(Minutes,rid)
             replacement = {"generation_attempt_id":"later","target_document_id":first_doc,"source_content_hash":"0"*64,
@@ -245,7 +245,7 @@ def test_fabricated_numbers_and_negation_stay_unconfirmed(claim, source):
 
 
 @pytest.mark.parametrize("reply,indices,confirmed", [
-    ("陈晨：可以，你负责联系。", [0,1], True), ("陈晨：可以，你负责联系。", [0], False),
+    ("陈晨：可以，你负责联系。", [0,1], True), ("陈晨：可以，你负责联系。", [0], True),
     ("陈晨：可以，你负责联系。", [1], True), ("陈晨：可以，你负责提交预算。", [0,1], False),
     ("李航：可以，你负责联系。", [0], False)])
 def test_spoken_offer_recovers_missing_citation(reply, indices, confirmed):

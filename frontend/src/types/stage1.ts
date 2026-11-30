@@ -23,6 +23,13 @@ export interface Capabilities {
   }
 }
 
+export interface MetadataExtractOut {
+  title: string | null
+  meeting_date: string | null
+  meeting_hour: string | null
+  participants: string[]
+}
+
 export interface Meeting extends Stamp {
   id: number
   title: string
@@ -45,6 +52,7 @@ export interface Segment {
 }
 
 export interface Document {
+  created_at: string
   id: number
   meeting_id: number
   version: number
@@ -64,6 +72,7 @@ export interface Ref {
   char_start: number
   char_end: number
   quote: string
+  anchor_texts?: string[] | null
   match_level: 'exact' | 'normalized' | 'fuzzy' | 'manual'
 }
 

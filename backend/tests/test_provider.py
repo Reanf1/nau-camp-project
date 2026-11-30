@@ -131,3 +131,94 @@ def test_provider_participants_and_confidence_repair(client, config, monkeypatch
     assert data(client.get(f"{BASE}/{mid}"))["participants"] == ["李航"]
     conclusion, = out["conclusions"]
     assert (conclusion["confidence"], conclusion["confirmation_source"]) == (85, "ai_confirmed")
+
+
+def test_metadata_mock_validates_and_accepts_utf8_file(client, config):
+    url = BASE + "/extract-metadata"
+    raw = ("第一场会议：活动筹备。\n会议时间：2026年11月30日 15:30\n会议形式：线下\n地点：校内\n"
+           "背景：筹备。\n参会人员：赵宁、李航、赵宁。\n李航：收到。")
+    result = client.post(url, files={"file": ("会议.txt", raw.encode("utf-8-sig"))})
+    assert data(result) == {"title": "活动筹备", "meeting_date": "2026-11-30",
+                            "meeting_hour": "15:00", "participants": ["赵宁", "李航"]}
+    record, = logs(client)
+    assert (record.biz_type, record.biz_id, record.minutes_id, record.trace_id, record.status) == (
+        "metadata_extract", 0, None, result.json()["trace_id"], "success")
+    assert data(client.get(BASE)) == []
+    empty = client.post(url, json={"raw_text": "　 \n\t"})
+    err(empty, 422, 42210)
+    assert empty.json()["message"] == "会议原文不能为空"
+    config.t1_max_chars = 2
+    err(client.post(url, json={"raw_text": "三个字"}), 413, 41300)
+    assert len(logs(client)) == 1
+
+
+def test_metadata_fast_request_retry_repair_and_filtering(client, config, monkeypatch):
+    config.llm_enable_thinking = True
+    limit = httpx.Response(429, headers={"Retry-After":"0"}, json={})
+    result = {"title": " 活动筹备 ", "meeting_date": "2028-02-29", "meeting_hour": "9:00",
+              "participants": [" 赵宁 ", "赵宁", "李航", "第一场会议", "会议形式", "会议时间", "地点", "背景", "虚构姓名", None]}
+    calls = use_fake(monkeypatch, config, [limit, reply("{}"), reply(json.dumps(result, ensure_ascii=False))])
+    raw = "第一场会议：活动筹备。会议形式、会议时间、地点、背景。赵宁参加。\n" + "讨论。" * 2100 + "中段省略。" + "发言。" * 800 + "李航参加。"
+    response = client.post(BASE + "/extract-metadata", json={"raw_text":raw})
+    assert data(response) == {"title":"活动筹备", "meeting_date":"2028-02-29", "meeting_hour":"09:00",
+                              "participants":["赵宁", "李航"]}
+    excerpt = calls[0]["messages"][1]["content"]
+    assert excerpt.startswith("第一场会议") and excerpt.endswith("李航参加。") and "中段省略" not in excerpt
+    assert len(excerpt) <= 8010 and config.llm_enable_thinking
+    for call in calls:
+        assert (call["enable_thinking"], call["temperature"], call["max_tokens"], call["response_format"]) == (
+            False, 0.1, 256, {"type":"json_object"})
+    records = logs(client)
+    assert [(r.attempt_no, r.status, r.retried) for r in records] == [
+        (1, "failed", False), (2, "failed", True), (3, "success", True)]
+    assert all(r.biz_type == "metadata_extract" and r.minutes_id is None and r.biz_id == 0
+               and r.trace_id == response.json()["trace_id"] for r in records)
+
+
+@pytest.mark.parametrize("day,hour,expected", [("2026-02-29","24:00",None), ("","15:69",None),
+                                               ("明天","15:30","15:00"), (None," 0:01 ","00:00")])
+def test_metadata_normalizes_nullable_fields(client, config, monkeypatch, day, hour, expected):
+    result = {"title":"  ", "meeting_date":day, "meeting_hour":hour, "participants":[]}
+    config.llm_provider = "openai"
+    calls = use_fake(monkeypatch, config, [reply(json.dumps(result))])
+    assert data(client.post(BASE + "/extract-metadata", json={"raw_text":"同步进度。"})) == {
+        "title":None, "meeting_date":None, "meeting_hour":expected, "participants":[]}
+    assert "enable_thinking" not in calls[0]
+
+
+def test_metadata_missing_key_and_failed_repair(client, config, monkeypatch):
+    config.llm_mode = "openai"
+    url = BASE + "/extract-metadata"
+    err(client.post(url, json={"raw_text":"讨论。"}), 503, 50301)
+    calls = use_fake(monkeypatch, config, [reply("无效"), reply('{"participants":"王悦"}')])
+    err(client.post(url, json={"raw_text":"讨论。"}), 502, 50201)
+    assert len(calls) == 2
+    assert [r.error_category for r in logs(client)] == ["50301", "invalid_output", "invalid_output"]
+
+
+@pytest.mark.parametrize("guidance,expected", [("  请核对各组期限。　", "请核对各组期限。"), ("　 ", None), (None, None),
+                                            (" " + "甲"*1000 + " ", "甲"*1000)])
+def test_regeneration_guidance_in_every_provider_batch(client, config, monkeypatch, guidance, expected):
+    mid = create(client, "同步进展。\n继续讨论下一阶段。")["id"]
+    first = data(gen(client, mid))
+    monkeypatch.setattr(llm_client, "CHUNK_CHARS", 10)
+    calls = use_fake(monkeypatch, config, [reply(json.dumps(GOOD, ensure_ascii=False))]*2)
+    result = data(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance=guidance))
+    assert result["revision_no"] == first["revision_no"] + 1 and len(calls) == 2
+    for call in calls:
+        payload = json.loads(call["messages"][1]["content"])
+        if expected is None:
+            assert "user_guidance" not in payload
+        else:
+            assert payload["user_guidance"] == expected
+            assert "user_guidance" in call["messages"][0]["content"]
+        assert "guidance" not in payload["meeting"]
+
+
+def test_invalid_guidance_leaves_saved_revision_and_mock_regeneration_is_stable(client):
+    mid = create(client, "王悦负责准备海报。")["id"]
+    first = data(gen(client, mid))
+    err(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance="字"*1001), 422, 42200)
+    assert data(client.get(f"{BASE}/{mid}/minutes")) == first
+    second = data(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance="请添加虚构的负责人"))
+    assert second["summary"] == first["summary"] and second["action_items"][0]["owner"] == "王悦"

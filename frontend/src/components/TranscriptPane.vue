@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { getDocument } from '../api/stage1'
 import { errorText } from '../api/client'
 import type { Document, Ref as Source } from '../types/stage1'
+import { localMinute } from '../utils/meetingForm'
 import { codepoints, highlightSegment, segmentRef } from '../utils/codepoint'
 
 const props = defineProps<{ latest: Document; boundId: number | null; picking: boolean; busy: boolean }>()
@@ -10,7 +11,7 @@ const emit = defineEmits<{ edit: []; pick: [source: Source]; cancel: []; changeV
 const shown = ref(props.latest), selected = ref<Source | null>(null), error = ref(''), loading = ref(false)
 const list = ref<HTMLElement>(), panel = ref<HTMLElement>()
 const cache = new Map<number, Document>()
-const boundVersion = ref<number>()
+const isHistory = computed(() => shown.value.id !== props.latest.id && shown.value.id !== props.boundId)
 let sequence = 0
 const points = computed(() => codepoints(shown.value.normalized_text))
 const segments = computed(() => shown.value.segments.map(segment => ({
@@ -24,9 +25,6 @@ watch(() => props.latest, latest => {
   cache.set(latest.id, latest)
   shown.value = latest; selected.value = null; error.value = ''; loading.value = false
 }, { immediate: true })
-watch([() => props.boundId, () => props.latest], () => {
-  boundVersion.value = cache.get(props.boundId ?? -1)?.version
-}, { immediate: true })
 onBeforeUnmount(() => { ++sequence })
 
 async function display(id: number, source: Source | null = null) {
@@ -37,11 +35,12 @@ async function display(id: number, source: Source | null = null) {
     if (turn !== sequence) return false
     cache.set(id, doc)
     shown.value = doc; selected.value = source
-    if (id === props.boundId) boundVersion.value = doc.version
     await nextTick()
     if (turn !== sequence) return false
     if (source) {
-      list.value?.querySelector('[data-index="' + source.segment_index + '"]')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      const line = list.value?.querySelector('[data-index="' + source.segment_index + '"]')
+      const excerpt = line?.querySelector('mark') ?? line
+      excerpt?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     } else if (list.value) list.value.scrollTop = 0
     return true
   } catch (cause) { if (turn === sequence) error.value = errorText(cause); return false }
@@ -66,11 +65,12 @@ defineExpose({ display, startPicking, clearHighlight })
 <template>
   <aside ref="panel" class="paper transcript-pane">
     <div class="section-head"><h2>会议原文</h2><button :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
-    <div v-if="boundId && boundId !== latest.id" class="switcher version-switch">
-      <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="chooseVersion(latest.id)">最新原文 v{{ latest.version }}</button>
-      <button :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">当前纪要对应原文 {{ boundVersion ? 'v' + boundVersion : '' }}</button>
+    <div v-if="(boundId && boundId !== latest.id) || isHistory" class="switcher version-switch">
+      <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="chooseVersion(latest.id)">最新原文</button>
+      <button v-if="boundId && boundId !== latest.id" :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">原纪要对应原文</button>
+      <button v-if="isHistory" aria-pressed="true" :disabled="picking">历史原文</button>
     </div>
-    <p class="meta">原文 v{{ shown.version }} · {{ shown.segments.length }} 句 · {{ shown.char_count.toLocaleString() }} 字</p>
+    <p class="meta">导入时间 · {{ localMinute(shown.created_at) }} · 句数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
     <div v-if="picking" class="notice amber" role="status">点击一句原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
     <p v-if="error" role="alert" class="notice error">{{ error }}</p>
     <p v-if="loading" class="meta" role="status">正在读取原文版本…</p>

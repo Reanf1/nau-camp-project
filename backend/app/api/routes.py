@@ -1,6 +1,7 @@
 """阶段一 HTTP 路由，只负责协议解析、调度服务与封装响应。"""
 import json
 from typing import Literal, Type
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
@@ -155,6 +156,7 @@ def edit(request: Request, minutes_id: int, body: MinutesEdit):
             responses={200: {"content": {mime: {"schema": {"type": "string", "format": "binary"}}
                                          for mime in export_service.FORMATS.values()}}})
 def export(request: Request, minutes_id: int, format: Literal["docx", "xlsx", "md"]):
-    return Response(export_service.render(request.app.state.db, minutes_id, format),
-                    media_type=export_service.FORMATS[format],
-                    headers={"Content-Disposition": f'attachment; filename="minutes-{minutes_id}.{format}"'})
+    content, filename = export_service.render(request.app.state.db, minutes_id, format)
+    encoded = quote(filename, safe="")
+    attachment = f'attachment; filename="minutes-{minutes_id}.{format}"; ' + f"filename*=UTF-8''{encoded}"
+    return Response(content, media_type=export_service.FORMATS[format], headers={"Content-Disposition": attachment})
