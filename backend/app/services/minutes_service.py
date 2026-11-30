@@ -1,6 +1,7 @@
 """以会议行串行化短写事务；模型在两次事务之间运行，不持有连接。"""
 from collections import Counter
 from datetime import timedelta
+import re
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -10,18 +11,19 @@ from app.db.base import utcnow
 from app.models import MeetingDocument, Minutes, MinutesItem
 from app.schemas.api import ItemOut, MinutesOut
 from . import llm_client
-from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, meeting_row, minutes_row, require_unlocked, snapshot
-from .verifier import Grounder, verify
-
-GROUP = {"conclusion": "conclusions", "question": "questions", "action_item": "action_items"}
+from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
+from .mock_extractor import is_person_label
+from .verifier import Grounder, resolve_date, verify
 
 
 def _view(session, row):
-    groups = {name: [] for name in (*GROUP.values(), "review_items")}
+    groups = {"conclusions": [], "action_items": [], "pending_items": []}
     query = select(MinutesItem).where(MinutesItem.minutes_id == row.id, MinutesItem.deleted_at.is_(None))
     for item in session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id)):
-        group = "review_items" if item.evidence_status == "needs_review" else GROUP[item.item_type]
+        group = "pending_items" if item.confirmation_source == "unconfirmed" else {
+            "conclusion": "conclusions", "action_item": "action_items"}[item.item_type]
         groups[group].append(ItemOut.model_validate(item))
+    groups["pending_items"].sort(key=lambda item: (item.review_hint is None, item.confidence, item.ordinal))
     fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
     if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
         fields["status"] = "saved" if row.document_id else "failed"
@@ -72,6 +74,8 @@ def generate(db, config, mid, body):
         row.target_document_id, row.source_content_hash, row.base_revision_no = doc.id, doc.content_hash, row.revision_no
         row.lease_expires_at = utcnow() + timedelta(seconds=180)
         token, rid, meeting_date = _token(row), row.id, meeting.meeting_date
+        metadata = dict(title=meeting.title, meeting_date=meeting_date.isoformat(),
+                        meeting_hour=meeting.meeting_hour, participants=meeting.participants)
 
     try:
         # 建立一致的只读快照后立即释放连接，调用模型时不占事务。
@@ -79,8 +83,8 @@ def generate(db, config, mid, body):
             source = session.get(MeetingDocument, token[1])
             spans = snapshot(session, source)
             grounder = Grounder(source.id, source.normalized_text, spans)
-        result = llm_client.extract(db, config, rid, spans)
-        summary, refs, items = verify(result, grounder, meeting_date)
+        result = llm_client.extract(db, config, rid, spans, metadata)
+        summary, refs, items = verify(result, grounder, meeting_date, metadata)
         with db.write() as session:
             meeting = meeting_row(session, mid, lock=True)
             row, current = minutes_row(session, mid), active_doc(session, mid)
@@ -101,6 +105,9 @@ def generate(db, config, mid, body):
                 ordinals[kind] += 1
                 session.add(MinutesItem(minutes_id=rid, ordinal=ordinals[kind], **item))
             row.document_id, row.summary, row.summary_source_refs = current.id, summary, refs
+            if not meeting.participants:
+                meeting.participants = [name for name in distinct_names(result.participants)
+                                        if is_person_label(name) and name in grounder.text]
             row.status, row.needs_regenerate, row.last_generation_error = "saved", False, None
             row.revision_no += 1
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
@@ -122,11 +129,12 @@ def generate(db, config, mid, body):
         raise
 
 
-def _update_item(item, edit, grounder):
+def _update_item(item, edit, grounder, meeting_date, index):
     fields = edit.model_fields_set
-    if "content" in fields:
+    if "content" in fields or item.id is None:
         if not (edit.content or "").strip():
-            raise AppError(422, 42210, "条目内容不能为空")
+            raise AppError(422, 42210, "条目内容不能为空", {"target": "item", "item_id": item.id,
+                           "item_type": edit.item_type or item.item_type, "item_index": index})
         item.content = edit.content.strip()
     for key in ("item_type", "status", "owner_status", "due_date_status"):
         if key in fields and getattr(edit, key) is None:
@@ -148,17 +156,41 @@ def _update_item(item, edit, grounder):
             setattr(item, state, "tbd")
     if item.due_date_status == "unmentioned" and ("due_date" in fields or "due_date_status" in fields):
         item.due_date_raw = None
+    if "owner" in fields:
+        item.owner = (item.owner or "").strip() or None
+        if not (edit.owner or "").strip():
+            item.owner_status = "unmentioned"
+    if "due_time_display" in fields:
+        item.due_time_display = (edit.due_time_display or "").strip() or None
+        item.due_date_raw = item.due_time_display
+        item.due_date = resolve_date(item.due_time_display, meeting_date)
+        item.due_date_status = "explicit" if item.due_date else "tbd" if item.due_time_display else "unmentioned"
+    elif fields & {"due_date", "due_date_raw", "due_date_status"}:
+        display = item.due_date.isoformat() if item.due_date else item.due_date_raw
+        item.due_time_display = display[:128] if display else None
     if "source_refs" in fields:
         if edit.source_refs is None:
             raise AppError(422, 42212, "出处须为数组")
         item.source_refs = grounder.validate_manual(edit.source_refs)
         if item.source_refs:
             item.evidence_status = "verified"
-            item.review_hint = None
+            if item.confidence >= 85 and item.confirmation_source != "unconfirmed":
+                item.review_hint = None
         elif item.evidence_status != "needs_review":
             item.evidence_status = "manual"
     elif "content" in fields and item.evidence_status != "needs_review":
         item.evidence_status = "manual"
+    if edit.confirm or edit.confirmation_source == "manual_confirmed":
+        if item.item_type == "question":
+            item.item_type = "conclusion"
+        item.confirmation_source = "manual_confirmed"
+        item.confidence = 100
+        item.evidence_status = "verified" if item.source_refs else "manual"
+        item.review_hint = None
+    elif item.item_type == "question":
+        item.confirmation_source = "unconfirmed"
+    elif item.confirmation_source != "unconfirmed":
+        item.confirmation_source = "manual_confirmed"
     item.is_manually_edited = True
 
 
@@ -181,7 +213,7 @@ def edit(db, rid, body):
         grounder = Grounder(doc.id, doc.normalized_text, snapshot(session, doc))
         if "summary" in body.model_fields_set:
             if not (body.summary or "").strip():
-                raise AppError(422, 42210, "摘要不能为空")
+                raise AppError(422, 42210, "摘要不能为空", {"target": "summary", "item_id": None, "item_type": None})
             row.summary = body.summary.strip()
         if "summary_source_refs" in body.model_fields_set:
             if body.summary_source_refs is None:
@@ -195,21 +227,21 @@ def edit(db, rid, body):
         ordinals = Counter()
         for item in existing.values():
             ordinals[item.item_type] = max(ordinals[item.item_type], item.ordinal)
-        for e in body.items:
+        for index, e in enumerate(body.items):
             if e.id is None:
-                if not (e.content or "").strip():
-                    raise AppError(422, 42210, "新增条目内容不能为空")
-                if not e.item_type:
-                    raise AppError(422, 42200, "新增条目须指定类型")
                 item = MinutesItem(minutes_id=rid, item_type=e.item_type, evidence_status="manual",
-                                   owner_status="unmentioned", due_date_status="unmentioned")
-                session.add(item)
+                                   owner_status="unmentioned", due_date_status="unmentioned", confidence=100)
             else:
                 item = existing[e.id]
-            if e.id is None or (e.item_type and e.item_type != item.item_type):
-                ordinals[e.item_type] += 1
-                item.ordinal = ordinals[e.item_type]
-            _update_item(item, e, grounder)
+            previous_type = item.item_type
+            _update_item(item, e, grounder, meeting.meeting_date, index)
+            if not item.item_type:
+                raise AppError(422, 42200, "新增条目须指定类型")
+            if e.id is None or previous_type != item.item_type:
+                ordinals[item.item_type] += 1
+                item.ordinal = ordinals[item.item_type]
+            if e.id is None:
+                session.add(item)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
         if body.delete_item_ids:
@@ -219,5 +251,31 @@ def edit(db, rid, body):
         row.revision_no += 1
         session.flush()
         after = _view(session, row)
+        # 编辑或确认条目后同步生成摘要的统计行；显式重写的人工摘要按原文保存。
+        if after.summary == before["summary"] and after.summary.startswith("会议主题："):
+            updated_refs = list(after.summary_source_refs)
+            for group, label, empty in (("conclusions", "核心结论", "暂无已确认结论。"),
+                                        ("action_items", "行动待办", "暂无已确认行动项。")):
+                current = getattr(after, group)
+                changed = [(i.id, i.content) for i in current] != [(i["id"], i["content"]) for i in before[group]]
+                count = f"共 {len(current)} 项"
+                if group == "action_items":
+                    count += f"，另有 {len(after.pending_items)} 项待确认"
+                pattern = rf"^{label}（共 \d+ 项(?:，另有 \d+ 项待确认)?）：(.*)$"
+                match = re.search(pattern, after.summary, re.M)
+                if match:
+                    description = match[1]
+                    if changed:
+                        description = "；".join(i.content.rstrip("。；") for i in current[:2]) + "。" if current else empty
+                        for i in current[:2]:
+                            updated_refs.extend(r for r in i.source_refs if r not in updated_refs)
+                    line = f"{label}（{count}）：{description}"
+                    after.summary = after.summary[:match.start()] + line + after.summary[match.end():]
+            row.summary = after.summary
+            if "summary_source_refs" not in body.model_fields_set:
+                after.summary_source_refs = updated_refs
+                row.summary_source_refs = [ref.model_dump() for ref in updated_refs]
+            session.flush()
+            after.updated_at = row.updated_at
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))
         return after

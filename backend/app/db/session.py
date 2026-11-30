@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -12,6 +12,50 @@ from app.core.config import BACKEND_DIR
 
 SCHEMA = BACKEND_DIR.parent / "db" / "schema.sql"
 VERSION = "001_phase1_base"
+PRE_REFINEMENT_CHECKSUM = "8b3599efc1361faf821f288c0821163d639be531d042ca9cddabf288dc524187"
+
+
+def upgrade_stage1(conn, statements, mysql):
+    """升级已登记的旧基线，保留会议、条目 ID 和所有外键引用。"""
+    meeting_ddl = next(s for s in statements if s.startswith("CREATE TABLE IF NOT EXISTS meeting ("))
+    if mysql:
+        if "meeting_hour" not in {c["name"] for c in inspect(conn).get_columns("meeting")}:
+            conn.exec_driver_sql("ALTER TABLE meeting ADD COLUMN meeting_hour VARCHAR(5)")
+        conn.exec_driver_sql("""UPDATE meeting SET meeting_date = COALESCE(meeting_date,
+            DATE(DATE_ADD(created_at, INTERVAL 8 HOUR))), meeting_hour = COALESCE(meeting_hour, '00:00')""")
+        conn.exec_driver_sql("""ALTER TABLE meeting MODIFY title VARCHAR(255) NOT NULL,
+            MODIFY meeting_date DATE NOT NULL, MODIFY meeting_hour VARCHAR(5) NOT NULL,
+            MODIFY participants JSON NOT NULL DEFAULT ('[]')""")
+        checks = {c["name"] for c in inspect(conn).get_check_constraints("meeting")}
+        hours = ",".join(f"'{hour:02d}:00'" for hour in range(24))
+        for name, rule in (("meeting_title_nonempty", "length(trim(title)) > 0"),
+                           ("meeting_whole_hour", f"meeting_hour IN ({hours})")):
+            if name not in checks:
+                conn.exec_driver_sql(f"ALTER TABLE meeting ADD CONSTRAINT {name} CHECK ({rule})")
+    else:
+        # SQLite 修改列的 NOT NULL 需重建父表；在同一事务内复制后恢复原表名。
+        conn.exec_driver_sql(meeting_ddl.replace("EXISTS meeting (", "EXISTS meeting_upgrade (", 1))
+        conn.exec_driver_sql("""INSERT INTO meeting_upgrade
+            (id,title,meeting_date,meeting_hour,participants,allocation_revision,model_name,deleted,updated_at,created_at)
+            SELECT id,title,COALESCE(meeting_date,DATE(created_at,'+8 hours')),'00:00',
+            participants,allocation_revision,model_name,deleted,updated_at,created_at FROM meeting""")
+        conn.exec_driver_sql("DROP TABLE meeting")
+        conn.exec_driver_sql("ALTER TABLE meeting_upgrade RENAME TO meeting")
+    existing = {c["name"] for c in inspect(conn).get_columns("minutes_item")}
+    for column, definition in (
+        ("due_time_display", "VARCHAR(128)"),
+        ("confidence", "INTEGER NOT NULL DEFAULT 100 CHECK (confidence BETWEEN 0 AND 100)"),
+        ("confirmation_source", "VARCHAR(24) NOT NULL DEFAULT 'ai_confirmed' "
+         "CHECK (confirmation_source IN ('ai_confirmed','manual_confirmed','unconfirmed'))"),
+    ):
+        if column not in existing:
+            conn.exec_driver_sql(f"ALTER TABLE minutes_item ADD COLUMN {column} {definition}")
+    conn.exec_driver_sql("""UPDATE minutes_item SET
+        due_time_display = COALESCE(CAST(due_date AS CHAR), SUBSTR(due_date_raw,1,128)),
+        confidence = CASE WHEN evidence_status = 'needs_review' THEN 75 ELSE 100 END,
+        confirmation_source = CASE WHEN item_type = 'question' OR evidence_status = 'needs_review' THEN 'unconfirmed'
+            WHEN is_manually_edited OR evidence_status = 'manual' THEN 'manual_confirmed' ELSE 'ai_confirmed' END,
+        review_hint = CASE WHEN evidence_status = 'needs_review' THEN '建议优先检查' ELSE review_hint END""")
 
 
 class Database:
@@ -61,21 +105,32 @@ class Database:
                 if conn.scalar(text("SELECT GET_LOCK('nau_phase1_migration', 30)")) != 1:
                     raise RuntimeError("等待数据库迁移锁超时")
             else:
+                conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 # 基线第一个语句创建迁移登记表。MySQL 的 DDL 自动提交，允许中断后重跑。
                 statements = [s.strip() for s in sql.split(";") if s.strip()]
                 conn.exec_driver_sql(statements[0])
                 old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": VERSION})
-                if old:
-                    if old != checksum:
-                        raise RuntimeError("已应用的阶段一迁移校验和不一致")
+                if old == checksum:
                     return
-                for statement in statements[1:]:
-                    conn.exec_driver_sql(statement)
-                conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v, :c)"),
-                             {"v": VERSION, "c": checksum})
+                if old:
+                    if old != PRE_REFINEMENT_CHECKSUM:
+                        raise RuntimeError("已应用的阶段一迁移校验和不一致")
+                    upgrade_stage1(conn, statements, mysql)
+                    if not mysql and conn.exec_driver_sql("PRAGMA foreign_key_check").first():
+                        raise RuntimeError("升级后的外键引用不一致")
+                    conn.execute(text("UPDATE schema_migration SET checksum=:c WHERE version=:v"),
+                                 {"v": VERSION, "c": checksum})
+                else:
+                    for statement in statements[1:]:
+                        conn.exec_driver_sql(statement)
+                    conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v, :c)"),
+                                 {"v": VERSION, "c": checksum})
                 conn.commit()
             finally:
                 if mysql:
                     conn.execute(text("SELECT RELEASE_LOCK('nau_phase1_migration')"))
+                else:
+                    conn.rollback()
+                    conn.exec_driver_sql("PRAGMA foreign_keys=ON")

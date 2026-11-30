@@ -15,13 +15,20 @@ from app.models import LLMCallLog
 from app.schemas.llm import Extraction
 from .mock_extractor import mock_extract
 
-PROMPT_VERSION = "minutes-v1"
+PROMPT_VERSION = "minutes-v3.4"
 CHUNK_CHARS = 12000
 PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
-摘要通常 3–5 句，短会可更少；每条提供原话和句号。仅明确拍板才是 conclusion；
+从对话上下文识别真实参会人 participants，只列有依据的人名。排除第一场会议、会议时间、会议形式、地点、背景等标题。
+summary 每栏用一句话概括，content 以“本次会议主要讨论内容：”“核心结论概况：”
+“主要待办概况：”或“其他重要信息：”开头；最后一栏仅在有限制、未决事项或后续安排时给出。
+不要重复写会议主题、会议时间或自行统计条数。每栏附相关逐字引文及其 segment_index。
+同一发言段可以含多句，quote 只取与当前陈述有关的连续原话。口语明确拍板也属于 conclusion；
 提议和未决事项为 question。将单独布置的任务拆成 action_item，分别核对负责人和期限。
 没提填 unmentioned，明确说待定填 tbd，人名与日期原话均可为空。不要用发言人名单猜负责人。
-没有任务返回空数组。不确定时标记 low_confidence。必须保留原话中的数字、否定词和限定条件。
+没有任务返回空数组。每条给出 0–100 整数 confidence，明确决定和分工通常至少 90，
+未定、提案或存疑低于 85。跨轮次分工必须同时引用 A 自荐或承接的原句及 B 随后拍板的原句，
+即使中间隔了几轮发言也要分别提供两处出处。期限保留时段和钟点原话，省略年份的月日可按会议当年理解。
+必须保留原话中的数字、否定词和限定条件。
 输出须满足以下 JSON Schema：
 """ + json.dumps(Extraction.model_json_schema(), ensure_ascii=False)
 
@@ -116,7 +123,7 @@ def _delay(exc, retries):
     return .25 * 2**retries
 
 
-def extract(db, config, minutes_id, segments):
+def extract(db, config, minutes_id, segments, metadata):
     deadline = time.monotonic() + config.llm_timeout_seconds
     client = None
     results = []
@@ -124,7 +131,8 @@ def extract(db, config, minutes_id, segments):
     try:
         for batch in chunks(segments):
             messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": json.dumps(
-                [{"segment_index": s.segment_index, "speaker": s.speaker, "text": s.text} for s in batch],
+                {"meeting": metadata, "segments": [
+                    {"segment_index": s.segment_index, "speaker": s.speaker, "text": s.text} for s in batch]},
                 ensure_ascii=False)}]
             retries, repaired = 0, False
             while True:
@@ -179,14 +187,9 @@ def extract(db, config, minutes_id, segments):
     finally:
         if client:
             client.close()
-    # 跨段按任务内容、负责人和期限共同去重。摘要覆盖多个分段，再补足五句。
-    summaries = [r.summary[0] for r in results]
-    if len(summaries) > 5:
-        summaries = [summaries[i*(len(summaries)-1)//4] for i in range(5)]
-    for r in results:
-        for claim in r.summary[1:]:
-            if len(summaries) < 5 and claim not in summaries:
-                summaries.append(claim)
+    # 合并各段有出处的摘要，保留在后段才出现的结论和分工。
+    summaries = [claim for result in results for claim in result.summary]
+    participants = list(dict.fromkeys(name for result in results for name in result.participants))
     items, seen = [], set()
     for r in results:
         for item in r.items:
@@ -194,4 +197,4 @@ def extract(db, config, minutes_id, segments):
             if key not in seen:
                 items.append(item)
                 seen.add(key)
-    return Extraction(summary=summaries, items=items)
+    return Extraction(participants=participants, summary=summaries, items=items)

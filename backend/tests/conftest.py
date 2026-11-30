@@ -40,10 +40,11 @@ def err(response, status, code):
 
 
 BASE = "/api/v1/meetings"
+METADATA = {"title": "活动筹备会", "meeting_date": "2026-11-30", "meeting_hour": "15:00"}
 
 
 def create(c, transcript, **kwargs):
-    return data(c.post(BASE, json={"raw_text": transcript, **kwargs}))
+    return data(c.post(BASE, json={**METADATA, "raw_text": transcript, **kwargs}))
 
 
 def gen(c, mid, **kwargs):

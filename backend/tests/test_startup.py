@@ -44,11 +44,13 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 15
+        assert sum(len(ops) for ops in paths.values()) == 16
+        assert "patch" in paths["/api/v1/meetings/{meeting_id}"]
         for url in ["/api/v1/meetings","/api/v1/meetings/{meeting_id}/documents"]:
             content = paths[url]["post"]["requestBody"]["content"]
-            assert content["application/json"]["schema"]["required"] == ["raw_text"]
-            assert content["multipart/form-data"]["schema"]["required"] == ["file"]
+            meta = {"title", "meeting_date", "meeting_hour"} if url.endswith("/meetings") else set()
+            assert set(content["application/json"]["schema"]["required"]) == meta | {"raw_text"}
+            assert set(content["multipart/form-data"]["schema"]["required"]) == meta | {"file"}
         assert set(paths["/api/v1/minutes/{minutes_id}/export"]["get"]["responses"]["200"]["content"]) == {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","text/markdown"}

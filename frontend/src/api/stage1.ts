@@ -23,6 +23,8 @@ export const listMeetings = (q = '') => request<Meeting[]>({ url: meetings, para
 export const getMeeting = (id: number) => get<Meeting>(meetingUrl(id))
 export const createMeeting = (source: Transcript, fields: MeetingFields) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
+export const updateMeeting = (id: number, data: Partial<MeetingFields>) =>
+  request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })
 export const deleteMeeting = (id: number) => request<Meeting>({ method: 'DELETE', url: meetingUrl(id) })
 export const getLatestDocument = (id: number) => get<Document>(meetingUrl(id) + '/document')
 export const getDocument = (id: number, docId: number) => get<Document>(meetingUrl(id) + '/documents/' + docId)

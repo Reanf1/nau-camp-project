@@ -8,8 +8,12 @@ from openpyxl import Workbook
 
 from .minutes_service import saved_for_export
 
-ACTION_HEADERS = ("序号", "任务内容", "负责人", "截止时间", "状态", "来源定位", "原文依据摘录")
-TEXT_HEADERS = ("序号", "内容", "来源定位", "原文依据摘录")
+DETAIL_HEADERS = ("置信度", "确认方式", "来源定位", "原文依据摘录")
+ACTION_HEADERS = ("序号", "任务内容", "负责人", "截止时间", "状态", *DETAIL_HEADERS)
+TEXT_HEADERS = ("序号", "内容", *DETAIL_HEADERS)
+PENDING_HEADERS = ("序号", "内容", "类型", "负责人", "截止时间", "状态", *DETAIL_HEADERS)
+CONFIRMATION = {"ai_confirmed": "AI确认", "manual_confirmed": "人工确认", "unconfirmed": "待确认"}
+KINDS = {"conclusion": "待确认结论", "question": "待确认议题", "action_item": "待确认行动项"}
 FORMATS = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -23,28 +27,27 @@ def evidence(refs):
             "；".join(r.quote for r in refs))
 
 
-def item_row(item, index):
-    if item.item_type != "action_item":
-        return (index, item.content, *evidence(item.source_refs))
-    owner = item.owner or LABELS.get(item.owner_status, "待确认")
-    due = item.due_date.isoformat() if item.due_date else LABELS.get(item.due_date_status, "待确认")
-    return (index, item.content, owner, due, item.status, *evidence(item.source_refs))
+def item_row(item, index, pending):
+    fields = [index, item.content]
+    if pending:
+        fields.append(KINDS[item.item_type])
+    if item.item_type == "action_item":
+        fields.extend([item.owner or LABELS.get(item.owner_status, "待确认"), item.due_time_display or "未提及", item.status])
+    elif pending:
+        fields.extend(["", "", ""])
+    return (*fields, f"{item.confidence}%", CONFIRMATION[item.confirmation_source], *evidence(item.source_refs))
 
 
 def sections(meeting, minutes):
-    summary = [("会议主题", meeting.title), ("会议日期", str(meeting.meeting_date or "未提及")),
+    summary = [("会议主题", meeting.title), ("会议时间", f"{meeting.meeting_date} {meeting.meeting_hour}"),
                ("参会人", "、".join(meeting.participants) or "未提及"), ("纪要版本", minutes.revision_no),
                ("摘要", minutes.summary)]
     location, quotes = evidence(minutes.summary_source_refs)
     yield "摘要", ("字段", "内容"), summary + [("来源定位", location), ("原文依据摘录", quotes)]
-    for name, kind, items in (("已确定结论", "conclusion", minutes.conclusions), ("待确认议题", "question", minutes.questions),
-                               ("行动项", "action_item", minutes.action_items)):
-        rows = [item_row(item, n) for n, item in enumerate(items, 1)]
-        review = [i for i in minutes.review_items if i.item_type == kind]
-        if review:
-            rows.append(("待核对区",))
-            rows.extend(item_row(item, n) for n, item in enumerate(review, 1))
-        yield name, ACTION_HEADERS if kind == "action_item" else TEXT_HEADERS, rows
+    for name, headers, items in (("已确定结论", TEXT_HEADERS, minutes.conclusions),
+                                 ("待确认事项", PENDING_HEADERS, minutes.pending_items),
+                                 ("行动项", ACTION_HEADERS, minutes.action_items)):
+        yield name, headers, [item_row(item, n, name == "待确认事项") for n, item in enumerate(items, 1)]
 
 
 def xml_safe(value):

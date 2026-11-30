@@ -63,6 +63,7 @@ def test_p1_11_concurrent_writer_and_late_reply(client, monkeypatch):
         try:
             assert ready.wait(10)
             err(gen(client,mid),409,40902)
+            err(client.patch(base,json={"title":"生成中编辑"}),409,40902)
             err(client.post(base+"/documents",json={"raw_text":"改稿"}),409,40902)
             err(client.patch(f"/api/v1/minutes/{old['id']}",json={"revision_no":1}),409,40902)
             busy = data(client.get(base+"/minutes"))
@@ -88,8 +89,8 @@ def test_p1_11_each_lock_field_is_checked(client, monkeypatch, field):
     first_doc = data(client.get(base+"/document"))["id"]
     data(client.post(base+"/documents",json={"raw_text":"准备报告。"}))
     normal = llm_client.extract
-    def changed(db,config,rid,spans):
-        result = normal(db,config,rid,spans)
+    def changed(db,config,rid,spans,metadata):
+        result = normal(db,config,rid,spans,metadata)
         with db.write() as session:
             row = session.get(Minutes,rid)
             replacement = {"generation_attempt_id":"later","target_document_id":first_doc,"source_content_hash":"0"*64,
@@ -117,26 +118,29 @@ def test_p1_11_three_gates_and_manual_review(client, monkeypatch):
         candidate("整理预算。",task,owner=None,owner_status="explicit",due_date_raw="明天",due_date_status="explicit")])
     monkeypatch.setattr(llm_client,"extract",lambda *_:result)
     out = data(gen(client,mid))
-    assert not out["conclusions"] and out["questions"][0]["owner"] is None
-    assert len(out["review_items"]) == 3
-    a, = out["action_items"]
+    assert not out["conclusions"] and not out["action_items"]
+    pending = out["pending_items"]
+    assert len(pending) == 5 and all(i["confirmation_source"] == "unconfirmed" for i in pending)
+    question, = [i for i in pending if i["item_type"] == "question"]
+    assert question["owner"] is None and question["confidence"] <= 75
+    a, = [i for i in pending if i["content"] == "需要整理预算"]
     assert a["owner"] is None and a["due_date_raw"] is None and a["review_hint"]
-    reviewed = out["review_items"][0]
+    reviewed, = [i for i in pending if i["content"] == "整理预算"]
     assert reviewed["owner_status"] == "tbd" and reviewed["owner"] is None
-    other = out["review_items"][-1]
+    other, = [i for i in pending if i["content"] == "整理预算。"]
     assert other["due_date_status"] == "tbd" and other["due_date"] is None
     saved = data(client.patch(f"/api/v1/minutes/{out['id']}",json={"revision_no":1,
-        "items":[{"id":reviewed["id"],"source_refs":a["source_refs"]}]}))
+        "items":[{"id":reviewed["id"],"source_refs":a["source_refs"],"confirm":True}]}))
     assert any(i["id"] == reviewed["id"] and i["evidence_status"] == "verified" for i in saved["action_items"])
 
 
 def test_trace_unique_normalized_fuzzy_and_index():
-    text, _, spans = prepare("王悦：项目，今天启动！\n重复。\n重复。\n需要整理一份完整预算报告。",100)
+    text, _, spans = prepare("王悦：项目，今天启动！\n陈晨：重复。\n李航：重复。\n需要整理一份完整预算报告。",100)
     g = Grounder(7,text,spans)
     assert g.match(Quote(quote="重复。")) is None
     exact = g.match(Quote(quote="重复。",segment_index=2))
     normalized = g.match(Quote(quote="项目今天启动",segment_index=0))
-    fuzzy = g.match(Quote(quote="需要整理一项完整预算报告。",segment_index=3))
+    fuzzy = g.match(Quote(quote="需要整理一项完整预算报告。",segment_index=2))
     for ref, level in [(exact,"exact"),(normalized,"normalized"),(fuzzy,"fuzzy")]:
         assert ref["match_level"] == level
         assert text[ref["char_start"]:ref["char_end"]] == ref["quote"]
@@ -184,3 +188,74 @@ def test_ensure_takes_over_expired_confirmed_generation(client):
     assert second["revision_no"] == 2 and second["status"] == "saved"
     assert len(second["action_items"]) == 1
     assert second["action_items"][0]["id"] != first["action_items"][0]["id"]
+
+
+def test_confidence_routing_order_and_confirmation(client, monkeypatch):
+    claims = [
+        ("conclusion", "报名表只收一种联系方式。", 85), ("action_item", "王悦负责整理预算。", 85),
+        ("question", "报名渠道有两种。", 96), ("conclusion", "优先申请报告厅。", 84),
+        ("action_item", "赵宁负责联系场地。", 83), ("question", "明天安排报名。", 68),
+        ("question", "需要整理一份完整预算报告。", 99),
+        ("conclusion", "材料已经提交。", 99)]
+    mid = create(client, "\n".join(s for _,s,_ in claims[:-1]))["id"]
+    def extract(*_):
+        items = [Candidate(item_type=k, content=s, confidence=n, owner=s[:2] if k=="action_item" else None,
+                           owner_status="explicit" if k=="action_item" else "unmentioned",
+                           due_date_raw=None, due_date_status="unmentioned",
+                           evidence=[Quote(quote=s.replace("一份完整","一项完整"),segment_index=i)])
+                 for i,(k,s,n) in enumerate(claims)]
+        return Extraction(summary=[Claim(content=claims[0][1], evidence=items[0].evidence)], items=items)
+    monkeypatch.setattr(llm_client, "extract", extract)
+    minutes = data(gen(client, mid))
+    for key in ("conclusions", "action_items"):
+        official, = minutes[key]
+        assert (official["confidence"], official["confirmation_source"]) == (85, "ai_confirmed")
+    pending = minutes["pending_items"]
+    assert [(i["confidence"], i["review_hint"]) for i in pending] == [
+        (68,"建议优先检查"), (75,"建议优先检查"), (83,"建议优先检查"), (84,"建议优先检查"),
+        (99,"建议优先检查"), (96,None)]
+    assert all(i["confirmation_source"] == "unconfirmed" for i in pending)
+    url = f"/api/v1/minutes/{minutes['id']}"
+    edited = data(client.patch(url, json={"revision_no":1, "items":[{"id":pending[0]["id"],"content":"改后的议题",
+                                                                     "source_refs":pending[0]["source_refs"]}]}))
+    assert edited["pending_items"][0]["id"] == pending[0]["id"]
+    assert edited["pending_items"][0]["review_hint"] == "建议优先检查"
+    confirmations = [{"id":i["id"], **({"confirm":True} if n%2 else {"confirmation_source":"manual_confirmed"})}
+                     for n,i in enumerate(pending)]
+    saved = data(client.patch(url, json={"revision_no":2, "items":confirmations}))
+    assert not saved["pending_items"] and len(saved["conclusions"]) == 6 and len(saved["action_items"]) == 2
+    promoted = [i for i in saved["action_items"]+saved["conclusions"] if i["id"] in {p["id"] for p in pending}]
+    assert all(i["confidence"] == 100 and i["review_hint"] is None and i["confirmation_source"]=="manual_confirmed"
+               and i["evidence_status"] == ("verified" if i["source_refs"] else "manual") for i in promoted)
+
+
+@pytest.mark.parametrize("claim,source", [
+    ("报名表收两种联系方式", "报名表只收一种联系方式。"),
+    ("按90人准备", "先按八十人准备。"),
+    ("不同意采用蓝色方案", "同意采用蓝色方案。"),
+    ("采用蓝色方案", "不同意采用蓝色方案。")])
+def test_fabricated_numbers_and_negation_stay_unconfirmed(claim, source):
+    text, _, spans = prepare(source, 100)
+    ref = Quote(quote=source, segment_index=0)
+    candidate = Candidate(item_type="conclusion", content=claim, confidence=99, evidence=[ref], owner=None,
+                          owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+    _, _, items = verify(Extraction(summary=[Claim(content=source, evidence=[ref])],items=[candidate]),
+                         Grounder(1,text,spans), None)
+    assert items[0]["confidence"] <= 75 and items[0]["confirmation_source"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("reply,indices,confirmed", [
+    ("陈晨：可以，你负责联系。", [0,1], True), ("陈晨：可以，你负责联系。", [0], False),
+    ("陈晨：可以，你负责联系。", [1], True), ("陈晨：可以，你负责提交预算。", [0,1], False),
+    ("李航：可以，你负责联系。", [0], False)])
+def test_spoken_offer_recovers_missing_citation(reply, indices, confirmed):
+    text, _, spans = prepare("李航：我可以联系场地。\n" + reply, 200)
+    quotes = [Quote(quote=spans[i].text, segment_index=i) for i in indices]
+    candidate = Candidate(item_type="action_item", content="联系场地", evidence=quotes, confidence=96,
+                          owner="李航", owner_status="explicit", due_date_raw=None, due_date_status="unmentioned")
+    _, _, items = verify(Extraction(summary=[Claim(content="联系场地", evidence=quotes)], items=[candidate]),
+                         Grounder(1, text, spans), None)
+    item, = items
+    assert (item["confirmation_source"] == "ai_confirmed") is confirmed
+    assert item["owner"] == ("李航" if confirmed else None)
+    assert [r["segment_index"] for r in item["source_refs"]] == ([0,1] if confirmed else indices)

@@ -63,7 +63,7 @@ def document_out(session, doc, deleted=False):
     return DocumentOut(id=doc.id, meeting_id=doc.meeting_id, raw_text=doc.raw_text,
                        normalized_text=doc.normalized_text, char_count=doc.char_count, version=doc.version,
                        is_active=doc.active_meeting_id is not None, is_deleted=deleted, content_hash=doc.content_hash,
-                       estimated_tokens=doc.estimated_tokens, segments=segment_rows(session, doc.id))
+                       estimated_tokens=doc.estimated_tokens, segments=segment_rows(session, doc.id), created_at=doc.created_at)
 
 
 def _insert_document(session, meeting, raw, prepared, version):
@@ -74,21 +74,41 @@ def _insert_document(session, meeting, raw, prepared, version):
     session.add(doc)
     session.flush()
     session.add_all([MeetingSegment(document_id=doc.id, **asdict(s)) for s in spans])
-    if not meeting.participants:
-        meeting.participants = list(dict.fromkeys(s.speaker for s in spans if s.speaker))
     return doc
 
 
 def create(db, config, body):
     prepared = prepare(body.raw_text, config.t1_max_chars)
     with db.write() as session:
-        meeting = Meeting(title=(body.title or "").strip() or "未命名会议", meeting_date=body.meeting_date,
-                          participants=list(dict.fromkeys(p.strip() for p in body.participants or [] if p.strip())))
+        meeting = Meeting(title=body.title, meeting_date=body.meeting_date, meeting_hour=body.meeting_hour,
+                          participants=distinct_names(body.participants))
         session.add(meeting)
         session.flush()
         _insert_document(session, meeting, body.raw_text, prepared, 1)
         session.flush()
         return MeetingOut.model_validate(meeting)
+
+
+def distinct_names(names):
+    return list(dict.fromkeys(name.strip() for name in names if name.strip()))
+
+
+def edit(db, mid, body):
+    with db.write() as session:
+        meeting = meeting_row(session, mid, lock=True)
+        row = minutes_row(session, mid)
+        require_unlocked(row)
+        before = MeetingOut.model_validate(meeting).model_dump(mode="json")
+        for key, value in body.model_dump(exclude_unset=True).items():
+            setattr(meeting, key, distinct_names(value) if key == "participants" else value)
+        if row and row.status == "generating":
+            # 租约已过期，旧模型结果使用了编辑前的元数据。
+            row.status = "saved" if row.document_id else "failed"
+            clear_lock(row)
+        session.flush()
+        after = MeetingOut.model_validate(meeting)
+        audit(session, "meeting", mid, "update_meeting", before, after.model_dump(mode="json"))
+        return after
 
 
 def list_meetings(db, q):

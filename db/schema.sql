@@ -36,9 +36,13 @@ CREATE TABLE IF NOT EXISTS idempotency_record (
 
 CREATE TABLE IF NOT EXISTS meeting (
 	id INTEGER NOT NULL /*!80000 AUTO_INCREMENT */,
-	title VARCHAR(255) NOT NULL,
-	meeting_date DATE,
-	participants JSON NOT NULL,
+	title VARCHAR(255) NOT NULL CHECK (length(trim(title)) > 0),
+	meeting_date DATE NOT NULL,
+	meeting_hour VARCHAR(5) NOT NULL CHECK (meeting_hour IN (
+		'00:00','01:00','02:00','03:00','04:00','05:00','06:00','07:00',
+		'08:00','09:00','10:00','11:00','12:00','13:00','14:00','15:00',
+		'16:00','17:00','18:00','19:00','20:00','21:00','22:00','23:00')),
+	participants JSON NOT NULL DEFAULT ('[]'),
 	allocation_revision INTEGER NOT NULL DEFAULT '0',
 	model_name VARCHAR(128),
 	deleted BOOL NOT NULL DEFAULT '0',
@@ -142,6 +146,10 @@ CREATE TABLE IF NOT EXISTS minutes_item (
 	due_date DATE,
 	due_date_raw TEXT,
 	due_date_status VARCHAR(16) NOT NULL,
+	due_time_display VARCHAR(128),
+	confidence INTEGER NOT NULL DEFAULT 100 CHECK (confidence BETWEEN 0 AND 100),
+	confirmation_source VARCHAR(24) NOT NULL DEFAULT 'ai_confirmed'
+		CHECK (confirmation_source IN ('ai_confirmed','manual_confirmed','unconfirmed')),
 	status VARCHAR(32) NOT NULL,
 	source_refs JSON NOT NULL,
 	evidence_status VARCHAR(16) NOT NULL,

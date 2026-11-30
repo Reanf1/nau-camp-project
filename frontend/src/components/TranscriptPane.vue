@@ -6,7 +6,7 @@ import type { Document, Ref as Source } from '../types/stage1'
 import { codepoints, highlightSegment, segmentRef } from '../utils/codepoint'
 
 const props = defineProps<{ latest: Document; boundId: number | null; picking: boolean; busy: boolean }>()
-const emit = defineEmits<{ edit: []; pick: [source: Source]; cancel: [] }>()
+const emit = defineEmits<{ edit: []; pick: [source: Source]; cancel: []; changeVersion: [] }>()
 const shown = ref(props.latest), selected = ref<Source | null>(null), error = ref(''), loading = ref(false)
 const list = ref<HTMLElement>(), panel = ref<HTMLElement>()
 const cache = new Map<number, Document>()
@@ -18,6 +18,7 @@ const segments = computed(() => shown.value.segments.map(segment => ({
 })))
 
 watch(() => props.latest, latest => {
+  emit('changeVersion')
   ++sequence
   cache.set(shown.value.id, shown.value)
   cache.set(latest.id, latest)
@@ -51,15 +52,23 @@ async function startPicking() {
   panel.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   return true
 }
-defineExpose({ display, startPicking })
+function clearHighlight() {
+  ++sequence
+  selected.value = null; loading.value = false
+}
+function chooseVersion(id: number) {
+  emit('changeVersion')
+  void display(id)
+}
+defineExpose({ display, startPicking, clearHighlight })
 </script>
 
 <template>
   <aside ref="panel" class="paper transcript-pane">
     <div class="section-head"><h2>会议原文</h2><button :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
     <div v-if="boundId && boundId !== latest.id" class="switcher version-switch">
-      <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="display(latest.id)">最新原文 v{{ latest.version }}</button>
-      <button :disabled="picking" :aria-pressed="shown.id === boundId" @click="display(boundId)">当前纪要对应原文 {{ boundVersion ? 'v' + boundVersion : '' }}</button>
+      <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="chooseVersion(latest.id)">最新原文 v{{ latest.version }}</button>
+      <button :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">当前纪要对应原文 {{ boundVersion ? 'v' + boundVersion : '' }}</button>
     </div>
     <p class="meta">原文 v{{ shown.version }} · {{ shown.segments.length }} 句 · {{ shown.char_count.toLocaleString() }} 字</p>
     <div v-if="picking" class="notice amber" role="status">点击一句原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
@@ -73,7 +82,7 @@ defineExpose({ display, startPicking })
         @keydown.enter.prevent="picking && !loading && !busy && emit('pick', segmentRef(shown, line.segment, points))"
         @keydown.space.self.prevent="picking && !loading && !busy && emit('pick', segmentRef(shown, line.segment, points))">
         <span class="sentence-no">{{ String(line.segment.segment_index + 1).padStart(2, '0') }}</span>
-        <div><span v-if="line.segment.speaker" class="speaker">{{ line.segment.speaker }}</span>
+        <div><span v-if="line.speaker" class="speaker">{{ line.speaker }}</span>
           <p>{{ line.before }}<mark v-if="line.mark">{{ line.mark }}</mark>{{ line.after }}</p></div>
       </div>
     </div>

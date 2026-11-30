@@ -15,7 +15,8 @@ class Meeting(Timestamps, Base):
     __tablename__ = "meeting"
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(255))
-    meeting_date: Mapped[date | None] = mapped_column(Date)
+    meeting_date: Mapped[date] = mapped_column(Date)
+    meeting_hour: Mapped[str] = mapped_column(String(5))
     participants: Mapped[list] = mapped_column(JSON, default=list)
     allocation_revision: Mapped[int] = mapped_column(default=0, server_default="0")
     model_name: Mapped[str | None] = mapped_column(String(128))
@@ -81,6 +82,9 @@ class MinutesItem(Timestamps, Base):
     due_date: Mapped[date | None]
     due_date_raw: Mapped[str | None] = mapped_column(Text)
     due_date_status: Mapped[str] = mapped_column(String(16), default="unmentioned")
+    due_time_display: Mapped[str | None] = mapped_column(String(128))
+    confidence: Mapped[int] = mapped_column(default=100, server_default="100")
+    confirmation_source: Mapped[str] = mapped_column(String(24), default="ai_confirmed", server_default="ai_confirmed")
     status: Mapped[str] = mapped_column(String(32), default="open")
     source_refs: Mapped[list] = mapped_column(JSON, default=list)
     evidence_status: Mapped[str] = mapped_column(String(16))

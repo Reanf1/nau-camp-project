@@ -1,5 +1,6 @@
 export type Kind = 'conclusion' | 'question' | 'action_item'
 export type Presence = 'explicit' | 'tbd' | 'unmentioned'
+export type Confirmation = 'ai_confirmed' | 'manual_confirmed' | 'unconfirmed'
 export type Stamp = { created_at: string; updated_at: string }
 
 export interface Service {
@@ -25,7 +26,8 @@ export interface Capabilities {
 export interface Meeting extends Stamp {
   id: number
   title: string
-  meeting_date: string | null
+  meeting_date: string
+  meeting_hour: string
   participants: string[]
   model_name: string | null
   allocation_revision: number
@@ -77,6 +79,9 @@ export interface Item extends Stamp {
   due_date_raw: string | null
   due_date_status: Presence
   status: string
+  due_time_display: string | null
+  confidence: number
+  confirmation_source: Confirmation
   source_refs: Ref[]
   evidence_status: 'verified' | 'needs_review' | 'manual'
   review_hint: string | null
@@ -96,16 +101,15 @@ export interface Minutes extends Stamp {
   model_name: string | null
   prompt_version: string | null
   conclusions: Item[]
-  questions: Item[]
   action_items: Item[]
-  review_items: Item[]
+  pending_items: Item[]
 }
 
 export interface Audit {
   id: number
   biz_type: 'meeting' | 'minutes'
   biz_id: number
-  action: 'delete' | 'replace_document' | 'regenerate_overwrite' | 'edit'
+  action: 'update_meeting' | 'delete' | 'replace_document' | 'regenerate_overwrite' | 'edit'
   before_json: Record<string, unknown> | null
   after_json: Record<string, unknown> | null
   trace_id: string
@@ -114,7 +118,7 @@ export interface Audit {
 
 export type ExportFormat = 'docx' | 'xlsx' | 'md'
 export type WritableItem = Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
-  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'source_refs'>
+  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs' | 'confirmation_source'> & { confirm?: boolean }
 export type ItemPatch = ({ id: number } & Partial<WritableItem>) |
   (Pick<WritableItem, 'item_type' | 'content'> & Partial<WritableItem>)
 
@@ -129,7 +133,8 @@ export interface MinutesPatch {
 // 用互斥的两种原文输入决定 JSON 或 multipart，避免同时提交文本和文件。
 export type Transcript = { raw_text: string } | { file: File }
 export interface MeetingFields {
-  title?: string
-  meeting_date?: string
+  title: string
+  meeting_date: string
+  meeting_hour: string
   participants?: string[]
 }

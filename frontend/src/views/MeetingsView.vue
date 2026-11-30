@@ -1,21 +1,18 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { createMeeting, deleteMeeting, listMeetings } from '../api/stage1'
+import { deleteMeeting, listMeetings } from '../api/stage1'
 import { errorText } from '../api/client'
 import type { Meeting } from '../types/stage1'
-import AppDialog from '../components/AppDialog.vue'
-import TranscriptInput from '../components/TranscriptInput.vue'
-import { ask, askDraft } from '../utils/decisions'
+import MeetingDialog from '../components/MeetingDialog.vue'
+import { meetingTime } from '../utils/meetingForm'
+import { ask } from '../utils/decisions'
 import { useDraftGuard } from '../utils/draftGuard'
-import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter()
-const limits = inject(limitsKey)
 const meetings = ref<Meeting[]>([]), query = ref(''), loading = ref(true), listError = ref('')
-const creating = ref(false), busy = ref(false), formError = ref('')
-const title = ref(''), date = ref(''), participants = ref(''), source = ref(newTranscript())
-const dirty = computed(() => creating.value && Boolean(title.value || date.value || participants.value || source.value.text || source.value.file))
+const creating = ref(false), editing = ref<Meeting>(), busy = ref(false)
+const dialog = ref<InstanceType<typeof MeetingDialog>>()
 let sequence = 0, debounce: number
 
 async function refresh() {
@@ -41,38 +38,15 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => { ++sequence; window.clearTimeout(debounce) })
-function openCreate() {
-  title.value = ''; date.value = ''; participants.value = ''; source.value = newTranscript()
-  formError.value = ''; creating.value = true
+function openCreate() { editing.value = undefined; creating.value = true }
+function closeDialog() { creating.value = false; editing.value = undefined }
+async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate') {
+  closeDialog()
+  if (next === 'close') await refresh()
+  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : {} })
 }
-
-async function submit(open: boolean, generate = false) {
-  if (busy.value) return false
-  busy.value = true
-  formError.value = ''
-  let result: Meeting
-  try {
-    const names = participants.value.split(/[、,，;；\n]/).map(name => name.trim()).filter(Boolean)
-    result = await createMeeting(validatedSource(source.value, limits?.value?.t1_max_chars), {
-      title: title.value.trim() || undefined, meeting_date: date.value || undefined, participants: names.length ? names : undefined,
-    })
-    creating.value = false
-  } catch (cause) { formError.value = errorText(cause); return false }
-  finally { busy.value = false }
-  if (open) await router.push({ name: 'workbench', params: { id: result.id }, query: generate ? { generate: '1' } : {} })
-  else await refresh()
-  return true
-}
-useDraftGuard(dirty, busy, () => submit(false))
-async function closeCreate() {
-  if (busy.value) return
-  if (dirty.value) {
-    const choice = await askDraft()
-    if (choice === 'cancel') return
-    if (choice === 'accept') { await submit(false); return }
-  }
-  creating.value = false
-}
+useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog.value?.dirty)),
+  computed(() => Boolean(dialog.value?.busy)), () => dialog.value?.save() ?? Promise.resolve(true))
 async function remove(meeting: Meeting) {
   if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。', accept: '确认删除', danger: true }) !== 'accept') return
   busy.value = true
@@ -103,25 +77,15 @@ async function remove(meeting: Meeting) {
     </div>
     <div v-else class="meeting-grid">
       <article v-for="meeting in meetings" :key="meeting.id" class="paper meeting-card">
-        <div class="section-head"><span class="meta">{{ meeting.meeting_date || '未提及' }}</span>
+        <div class="section-head"><span class="meta">{{ meetingTime(meeting) }}</span>
           <span class="tag">{{ meeting.model_name || '尚无模型记录' }}</span></div>
         <h3><RouterLink :to="'/meetings/' + meeting.id">{{ meeting.title || '未命名会议' }}</RouterLink></h3>
         <p class="meta">参会人 · {{ meeting.participants.join('、') || '未提及' }}</p>
         <div class="card-actions"><RouterLink class="button" :to="'/meetings/' + meeting.id">打开会议</RouterLink>
+          <button :disabled="busy" @click="editing = meeting">编辑会议</button>
           <button class="quiet delete" :disabled="busy" @click="remove(meeting)">删除</button></div>
       </article>
     </div>
-    <AppDialog v-if="creating" title="新建会议" @cancel="closeCreate">
-      <fieldset :disabled="busy">
-        <label>会议主题 <small>选填</small><input v-model="title" placeholder="未命名会议" /></label>
-        <div class="field-grid"><label>会议日期 <small>选填</small><input v-model="date" type="date" /></label>
-          <label>参会人 <small>选填</small><input v-model="participants" placeholder="多位姓名用顿号或逗号分隔" /></label></div>
-        <TranscriptInput v-model="source" />
-      </fieldset>
-      <p v-if="formError" role="alert" class="notice error">{{ formError }}</p>
-      <div class="dialog-actions"><button :disabled="busy" @click="closeCreate">取消</button>
-        <button :disabled="busy || source.reading" @click="submit(true)">仅创建会议</button>
-        <button class="primary" :disabled="busy || source.reading" @click="submit(true, true)">{{ busy ? '正在创建…' : '创建并生成纪要' }}</button></div>
-    </AppDialog>
+    <MeetingDialog v-if="creating || editing" ref="dialog" :meeting="editing" @close="closeDialog" @saved="saved" />
   </section>
 </template>

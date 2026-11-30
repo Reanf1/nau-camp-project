@@ -1,13 +1,28 @@
 """前后端共用的公开契约。显式维护字段，避免将生成锁或配置密钥送到前端。"""
+import re
 from datetime import date, datetime, timezone
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_serializer, field_validator
 
 Kind = Literal["conclusion", "question", "action_item"]
 Presence = Literal["explicit", "tbd", "unmentioned"]
 Match = Literal["exact", "normalized", "fuzzy", "manual"]
+Confirmation = Literal["ai_confirmed", "manual_confirmed", "unconfirmed"]
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+Hour = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")]
+Names = list[Annotated[str, Field(max_length=128)]]
 T = TypeVar("T")
+
+
+def calendar_date(value):
+    # 阻止 Pydantic 将时间戳或午夜日期时间自动转成日期。
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("会议日期须为 YYYY-MM-DD")
+    return value
+
+
+MeetingDate = Annotated[date, BeforeValidator(calendar_date)]
 
 
 class Input(BaseModel):
@@ -60,24 +75,56 @@ class Capabilities(BaseModel):
     limits: Limits
 
 
-class Timed(Out):
+class CreatedOut(Out):
     created_at: datetime
+
+    @field_serializer("created_at")
+    def serialize_created(self, value: datetime):
+        return value.replace(tzinfo=timezone.utc).isoformat()
+
+
+class Timed(CreatedOut):
     updated_at: datetime
 
-    @field_serializer("created_at", "updated_at")
+    @field_serializer("updated_at")
     def serialize_utc(self, value: datetime):
         return value.replace(tzinfo=timezone.utc).isoformat()
 
 
 class MeetingCreate(Input):
-    title: str | None = Field(None, max_length=255)
-    meeting_date: date | None = None
-    participants: list[Annotated[str, Field(max_length=128)]] | None = None
+    title: Title
+    meeting_date: MeetingDate
+    meeting_hour: Hour
+    participants: Names = Field(default_factory=list)
     raw_text: str
 
 
-class DocumentCreate(Input):
+class MeetingEdit(Input):
+    title: Title | None = None
+    meeting_date: MeetingDate | None = None
+    meeting_hour: Hour | None = None
+    participants: Names | None = None
+
+    @field_validator("title", "meeting_date", "meeting_hour", "participants")
+    @classmethod
+    def provided_value(cls, value):
+        if value is None:
+            raise ValueError("提供的字段不能为空值")
+        return value
+
+
+class TranscriptInput(Input):
     raw_text: str
+
+
+class MetadataExtractOut(Out):
+    title: Title | None
+    meeting_date: date | None
+    meeting_hour: Hour | None
+    participants: Names
+
+
+class DocumentCreate(TranscriptInput):
     confirm_overwrite: bool = False
 
 
@@ -93,6 +140,7 @@ class Ref(Input):
     char_end: int = Field(strict=True)
     quote: str
     match_level: Match
+    anchor_texts: list[str] | None = None
 
 
 class ItemEdit(Input):
@@ -104,6 +152,9 @@ class ItemEdit(Input):
     due_date: date | None = None
     due_date_raw: str | None = None
     due_date_status: Presence | None = None
+    due_time_display: str | None = Field(None, max_length=128)
+    confirm: bool = False
+    confirmation_source: Literal["manual_confirmed"] | None = None
     status: str | None = Field(None, min_length=1, max_length=32)
     source_refs: list[Ref] | None = None
 
@@ -119,7 +170,8 @@ class MinutesEdit(Input):
 class MeetingOut(Timed):
     id: int
     title: str
-    meeting_date: date | None
+    meeting_date: date
+    meeting_hour: Hour
     participants: list[str]
     model_name: str | None
     allocation_revision: int
@@ -136,7 +188,7 @@ class Segment(Out):
     uncertain: bool
 
 
-class DocumentOut(Out):
+class DocumentOut(CreatedOut):
     id: int
     meeting_id: int
     version: int
@@ -161,6 +213,9 @@ class ItemOut(Timed):
     due_date: date | None
     due_date_raw: str | None
     due_date_status: Presence
+    due_time_display: str | None
+    confidence: int = Field(ge=0, le=100)
+    confirmation_source: Confirmation
     status: str
     source_refs: list[Ref]
     evidence_status: Literal["verified", "needs_review", "manual"]
@@ -181,9 +236,8 @@ class MinutesOut(Timed):
     model_name: str | None
     prompt_version: str | None
     conclusions: list[ItemOut]
-    questions: list[ItemOut]
     action_items: list[ItemOut]
-    review_items: list[ItemOut]
+    pending_items: list[ItemOut]
 
 
 class AuditOut(Out):

@@ -8,7 +8,7 @@ import AppDialog from './AppDialog.vue'
 const props = defineProps<{ meetingId: number }>()
 defineEmits<{ close: [] }>()
 const logs = ref<Audit[]>([]), loading = ref(true), error = ref('')
-const names = { delete: '删除会议', replace_document: '替换原文', regenerate_overwrite: '覆盖重生成', edit: '编辑纪要' }
+const names = { update_meeting: '编辑会议', delete: '删除会议', replace_document: '替换原文', regenerate_overwrite: '覆盖重生成', edit: '编辑纪要' }
 async function load() {
   loading.value = true; error.value = ''
   try { logs.value = await getAuditLogs(props.meetingId) }

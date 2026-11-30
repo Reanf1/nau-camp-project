@@ -9,8 +9,9 @@ from starlette.datastructures import UploadFile
 
 from app.core.errors import AppError, ok
 from app.schemas.api import (AuditOut, Capabilities, DocumentCreate, DocumentOut, Envelope, Generate, Health,
-                             MeetingCreate, MeetingOut, MinutesEdit, MinutesOut, TimeInfo)
-from app.services import export_service, meeting_service, minutes_service, system_service
+                             MeetingCreate, MeetingEdit, MeetingOut, MetadataExtractOut, MinutesEdit, MinutesOut,
+                             TimeInfo, TranscriptInput)
+from app.services import export_service, llm_client, meeting_service, minutes_service, system_service
 
 error_responses = {status: {"model": Envelope[dict | list | None]} for status in
                    (404, 409, 413, 415, 422, 429, 500, 502, 503, 504)}
@@ -42,11 +43,12 @@ def body_spec(model):
     form["file"] = {"type": "string", "format": "binary"}
     return {"requestBody": {"required": True, "content": {
         "application/json": {"schema": schema},
-        "multipart/form-data": {"schema": {"type": "object", "properties": form, "required": ["file"]}},
+        "multipart/form-data": {"schema": {"type": "object", "properties": form,
+                                          "required": ["file" if k == "raw_text" else k for k in schema["required"]]}},
     }}}
 
 
-async def transcript_body(request, model: Type[MeetingCreate] | Type[DocumentCreate]):
+async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptInput]):
     content_type = request.headers.get("content-type", "").split(";")[0].lower()
     try:
         if content_type == "application/json":
@@ -67,11 +69,16 @@ async def transcript_body(request, model: Type[MeetingCreate] | Type[DocumentCre
                 raise AppError(422, 42200, "上传文件时请只提供一份原文")
             data["raw_text"] = blob.decode("utf-8-sig")
             if "participants" in data:
-                data["participants"] = json.loads(data["participants"])
-            if data.get("meeting_date") == "":
-                data["meeting_date"] = None
+                try:
+                    data["participants"] = json.loads(data["participants"])
+                except (ValueError, TypeError) as exc:
+                    raise AppError(422, 42200, "参会人须为 JSON 字符串数组",
+                                   [{"field": "body.participants", "message": "参会人须为 JSON 字符串数组"}]) from exc
             return model.model_validate(data)
-    except (ValidationError, ValueError, TypeError) as exc:
+    except ValidationError as exc:
+        details = [{"field": ".".join(map(str, ("body", *e["loc"]))), "message": e["msg"]} for e in exc.errors()]
+        raise AppError(422, 42200, "请求字段不正确", details) from exc
+    except (ValueError, TypeError) as exc:
         raise AppError(422, 42200, "请求字段、JSON 或文件编码不正确") from exc
 
 
@@ -86,6 +93,12 @@ def meetings(request: Request, q: str | None = None):
     return ok(meeting_service.list_meetings(request.app.state.db, q))
 
 
+@router.post("/meetings/extract-metadata", response_model=Envelope[MetadataExtractOut], openapi_extra=body_spec(TranscriptInput))
+async def extract_metadata(request: Request):
+    body = await transcript_body(request, TranscriptInput)
+    return ok(await run_in_threadpool(llm_client.extract_metadata, request.app.state.db, request.app.state.settings, body.raw_text))
+
+
 @router.get("/meetings/{meeting_id}", response_model=Envelope[MeetingOut])
 def meeting(request: Request, meeting_id: int):
     return ok(meeting_service.get(request.app.state.db, meeting_id))
@@ -94,6 +107,11 @@ def meeting(request: Request, meeting_id: int):
 @router.delete("/meetings/{meeting_id}", response_model=Envelope[MeetingOut])
 def delete_meeting(request: Request, meeting_id: int):
     return ok(meeting_service.delete(request.app.state.db, meeting_id))
+
+
+@router.patch("/meetings/{meeting_id}", response_model=Envelope[MeetingOut])
+def edit_meeting(request: Request, meeting_id: int, body: MeetingEdit):
+    return ok(meeting_service.edit(request.app.state.db, meeting_id, body))
 
 
 @router.post("/meetings/{meeting_id}/documents", response_model=Envelope[DocumentOut], openapi_extra=body_spec(DocumentCreate))

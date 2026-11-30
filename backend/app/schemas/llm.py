@@ -26,11 +26,13 @@ class Candidate(Claim):
     item_type: Kind
     owner: Annotated[str, Field(max_length=255)] | None
     owner_status: Presence
-    due_date_raw: str | None
+    due_date_raw: Annotated[str, Field(max_length=128)] | None
     due_date_status: Presence
     low_confidence: bool = False
+    confidence: int = Field(default=90, ge=0, le=100)
 
 
 class Extraction(Structured):
-    summary: list[Claim] = Field(min_length=1, max_length=5)
+    participants: list[Annotated[str, Field(max_length=128)]] = Field(default_factory=list)
+    summary: list[Claim]
     items: list[Candidate]
