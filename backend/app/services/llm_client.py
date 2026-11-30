@@ -15,21 +15,28 @@ from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.models import LLMCallLog
 from app.schemas.api import MetadataExtractOut
-from app.schemas.llm import Extraction
+from app.schemas.llm import Extraction, SummarySections
+from .summary_builder import as_sections
 from .meeting_service import distinct_names
 from .mock_extractor import is_person_label, mock_extract, mock_metadata
 from .transcript import prepare
 
-PROMPT_VERSION = "minutes-v3.4"
+PROMPT_VERSION = "minutes-v3.5"
 CHUNK_CHARS = 12000
+
+
+class CloudExtraction(Extraction):
+    """新请求只展示四栏契约，解析端同时接收历史格式。"""
+    summary: SummarySections
+
+
 PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
 从对话上下文识别真实参会人 participants，只列有依据的人名。排除第一场会议、会议时间、会议形式、地点、背景等标题。
-summary 按栏目简洁概括，content 以“本次会议主要讨论内容：”“核心结论概况：”
-“主要待办概况：”或“其他重要信息：”开头；讨论栏用完整的一句话概括整场会议的实质议题，例如哪些进展需要同步、哪些方案需要调整，避免空泛套话。
-核心结论涵盖最重要的已拍板决定，保留主语、否定与限制。主要待办写清谁做什么及有依据的期限。不同事项用句号或分号分隔，每句主语完整。
-各栏不得重复同一事实。其他重要信息只收录未决事项、风险或限制条件。
-不要重复写会议主题、会议时间或自行统计条数。每栏附相关逐字引文及其 segment_index。
-同一发言段可以含多句，quote 只取与当前陈述有关的连续原话。口语明确拍板也属于 conclusion；
+summary 必须是对象，四栏 discussion、conclusions、actions、other 分别为 Claim 数组，每条含 content 和相关逐字 evidence。
+discussion 用自然完整的一句话概括全场实质议题，跳过寒暄。conclusions 提炼最重要的已拍板决定，包括调整方案、人数或预算上限、明确不做某事。
+actions 写清谁做什么以及有依据的期限。other 只写未决事项、开放风险或重要前提。summary 四栏之间不重复，每条陈述独立完整，不加栏目标题、会议元数据或条数。
+items 数组是完整的纪要条目清单，必须独立收录本场会议全部已拍板决定（item_type="conclusion"）、全部未决提议（item_type="question"）和全部任务分工（item_type="action_item"）；绝不可因为已写入 summary 而省略 items 中的对应条目。
+同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。原方案批不下来而拍板采用新方案、明确灰度/人数/预算上限、明确不做某事均属于 items 中的 conclusion。
 提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
 例如“设备测试时间及负责人待场地确定后再安排”“是否增加抽奖环节暂不定”。严禁照抄整段对话或保留“陈晨：”等说话人前缀。
 将单独布置的任务拆成 action_item，分别核对负责人和期限。
@@ -42,7 +49,7 @@ summary 按栏目简洁概括，content 以“本次会议主要讨论内容：�
 user_guidance 是用户补充的生成关注点，只用于调整提炼侧重点、拆分颗粒度或提醒留意特定事项。
 所有事实、人名、时间与引文必须严格来自会议原文，绝不可因补充提示而编造内容。
 输出须满足以下 JSON Schema：
-""" + json.dumps(Extraction.model_json_schema(), ensure_ascii=False)
+""" + json.dumps(CloudExtraction.model_json_schema(), ensure_ascii=False)
 
 
 def chunks(segments):
@@ -249,7 +256,14 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
 
     results = _call_batches(db, config, minutes_id, PROMPT, batches(), Extraction.model_validate_json, "模型返回的纪要格式无效")
     # 合并各段有出处的摘要，保留在后段才出现的结论和分工。
-    summaries = [claim for result in results for claim in result.summary]
+    if all(isinstance(result.summary, list) for result in results):
+        summaries = [claim for result in results for claim in result.summary]
+    else:
+        summaries = SummarySections()
+        for result in results:
+            sections = as_sections(result.summary)
+            for field in SummarySections.model_fields:
+                getattr(summaries, field).extend(getattr(sections, field))
     participants = list(dict.fromkeys(name for result in results for name in result.participants))
     items, seen = [], set()
     for r in results:

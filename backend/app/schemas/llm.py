@@ -32,7 +32,15 @@ class Candidate(Claim):
     confidence: int = Field(default=90, ge=0, le=100)
 
 
+class SummarySections(Structured):
+    """模型逐栏给出自然语言和逐字依据，程序负责定位与渲染。"""
+    discussion: list[Claim] = Field(default_factory=list)
+    conclusions: list[Claim] = Field(default_factory=list)
+    actions: list[Claim] = Field(default_factory=list)
+    other: list[Claim] = Field(default_factory=list)
+
+
 class Extraction(Structured):
     participants: list[Annotated[str, Field(max_length=128)]] = Field(default_factory=list)
-    summary: list[Claim]
+    summary: SummarySections | list[Claim]
     items: list[Candidate]

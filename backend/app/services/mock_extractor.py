@@ -4,10 +4,11 @@ from dataclasses import replace
 from datetime import date
 
 from app.schemas.api import MetadataExtractOut
-from app.schemas.llm import Candidate, Claim, Extraction, Quote
-from .transcript import HEADER, PREFIX, is_header, sentence_spans
-from .verifier import (CLOCK, DECISION, DUE_PHRASE, NAME, OFFER, VAGUE, accepts_offer, assignment_clauses,
-                       clock_value, deferred, joint_assignments, joint_task, offered_task, pending_question)
+from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
+from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
+from .transcript import (DECISION, HEADER, NAME, OFFER, PREFIX, assignment_clauses, deferred, is_header,
+                         joint_assignments, joint_task, pending_question, sentence_spans)
+from .verifier import accepts_offer, offered_task
 
 ACTION = re.compile(r"负责|跟进|行动项|待办|需要|请|提交|整理|完成|准备|协调|对接|更新|制作|撰写|发布|安排|交付|收集|发给|交给|确认一下|先出|联系|\b(?:will|must|needs? to|assigned to|action item|please|to do|prepare|submit|deliver)\b", re.I)
 NO_ACTION = re.compile(r"(?:没有|暂无|无)(?:新增|安排|布置|任何|新的)*(?:待办|行动项|任务)|(?:不需要|不用|无需)|已(?:经)?(?:完成|提交|发布|整理)|(?:完成|提交|发布|整理|交付)了|\b(?:no action|no tasks?|already|completed|do not need)\b", re.I)
@@ -94,7 +95,7 @@ def mock_metadata(text, segments):
 
 
 def mock_extract(segments):
-    overview, items = {}, []
+    overview, items = SummarySections(), []
     participants = list(dict.fromkeys(s.speaker for s in segments if is_person_label(s.speaker)))
     # 模拟抽取按句识别任务，所有引文仍使用数据库中整条发言的段号。
     sentences = [replace(s, text=s.text[a:b]) for s in segments if not is_header(s.text)
@@ -122,10 +123,8 @@ def mock_extract(segments):
         if not body.strip():
             body = s.text
         excerpt = body[:240]
-        key = "本次会议主要讨论内容"
-        if key not in overview or (DISCUSSION.search(body) and not DISCUSSION.search(overview[key].evidence[0].quote)):
-            overview[key] = Claim(content=key + "：" + excerpt,
-                                  evidence=[Quote(quote=excerpt, segment_index=s.segment_index)])
+        if DISCUSSION.search(body) and not overview.discussion:
+            overview.discussion.append(Claim(content=excerpt, evidence=[Quote(quote=excerpt, segment_index=s.segment_index)]))
         for clause in assignment_clauses(body, CLAUSE_BREAK):
             clause = clause.strip()
             if not clause:
@@ -139,7 +138,7 @@ def mock_extract(segments):
             if paired:
                 offer = replies[index]
                 main = offered_task(offer.text)
-                clause = main[OFFER.search(main).end():].strip() or clause
+                clause = OFFER.sub("", PREFIX.sub("", main), count=1).strip() or clause
                 evidence.insert(0, Quote(quote=offer.text, segment_index=offer.segment_index))
                 owner, owner_state, task = offer.speaker, "explicit", True
             if deferred(clause) or re.match(r"^(?:谁来|由谁)负责", clause):
@@ -172,9 +171,5 @@ def mock_extract(segments):
             items.append(Candidate(content=clause, item_type=kind, owner=owner, owner_status=owner_state,
                                    due_date_raw=raw, due_date_status=due_state,
                                    evidence=evidence, confidence=72 if kind == "question" else 94))
-            label = {"question": "其他重要信息", "conclusion": "核心结论概况", "action_item": "主要待办概况"}[kind]
-            overview.setdefault(label, Claim(content=label + "：" + clause, evidence=evidence))
-    if not overview:
-        first = segments[0]
-        overview["原文"] = Claim(content=first.text, evidence=[Quote(quote=first.text, segment_index=first.segment_index)])
-    return Extraction(participants=participants, summary=list(overview.values()), items=items)
+    # 结论与分工直接使用核对后的条目组装，避免模拟输出重复统计或拼写人名。
+    return Extraction(participants=participants, summary=overview, items=items)

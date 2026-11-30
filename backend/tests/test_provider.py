@@ -222,3 +222,23 @@ def test_invalid_guidance_leaves_saved_revision_and_mock_regeneration_is_stable(
     assert data(client.get(f"{BASE}/{mid}/minutes")) == first
     second = data(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance="请添加虚构的负责人"))
     assert second["summary"] == first["summary"] and second["action_items"][0]["owner"] == "王悦"
+
+
+@pytest.mark.parametrize("legacy_second_batch", [False, True])
+def test_structured_summary_across_provider_batches(client, config, monkeypatch, legacy_second_batch):
+    mid = create(client, "盘点现有库存。\n租金仍待确认。")["id"]
+    monkeypatch.setattr(llm_client, "CHUNK_CHARS", 8)
+    overview = {"content": "核对库存现状", "evidence": [{"quote": "盘点现有库存。", "segment_index": 0}]}
+    risk = {"content": "租金待确认", "evidence": [{"quote": "租金仍待确认。", "segment_index": 1}]}
+    second = [{**risk, "content": "其他重要信息：" + risk["content"]}] if legacy_second_batch else {"other": [risk]}
+    calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": summary, "items": []}))
+                                           for summary in ({"discussion": [overview]}, second)])
+    result = data(gen(client, mid))
+    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.5"
+    assert "本次会议主要讨论：核对库存现状。" in result["summary"]
+    assert "其他重要信息：租金待确认。" in result["summary"]
+    assert [(r["segment_index"], r["anchor_texts"]) for r in result["summary_source_refs"]] == [
+        (0, ["核对库存现状"]), (1, ["租金待确认"])]
+    schema = llm_client.CloudExtraction.model_json_schema()
+    assert schema["properties"]["summary"] == {"$ref": "#/$defs/SummarySections"}
+    assert set(schema["$defs"]["SummarySections"]["properties"]) == {"discussion", "conclusions", "actions", "other"}
