@@ -177,8 +177,9 @@ JOINT_LIST = re.compile(
     rf"(?P<names>{JOINT_PERSON}(?:\s*{JOINT_SEPARATOR}\s*{JOINT_PERSON})+)\s*"
     rf"(?:{JOINT_MODE}|(?:来)?(?={JOINT_VERB})|(?i:will|to|own|must)\b)")
 JOINT_PARTNER = re.compile(
-    rf"(?:并)?(?:和|与|跟|同|拉上|叫上|联合)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*"
-    rf"(?:{JOINT_MODE}|(?={JOINT_VERB}))")
+    rf"(?:并)?(?:和|与|跟|同)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*{JOINT_MODE}")
+JOINT_INVITE = re.compile(
+    rf"(?:并)?(?:拉上|叫上|联合)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*(?:{JOINT_MODE}|(?={JOINT_VERB}))")
 DENIED_ROLE = re.compile(
     rf"(?:不要|不必|不用|无需|不能|不得|不再|别|不(?=由))(?:再)?(?:叫上|拉上|安排|请|让|与|和|跟|由)\s*"
     rf"(?P<names>{JOINT_PERSON}(?:\s*{OWNER_SEPARATOR}\s*{JOINT_PERSON})*)"
@@ -194,7 +195,7 @@ def split_owners(text):
 
 def joint_assignments(text):
     """只取协作句式中的执行人，普通并列宾语、收件人和否定指派不参与认领。"""
-    matches = sorted((m for pattern in (JOINT_LIST, JOINT_PARTNER, EN_PARTNER) for m in pattern.finditer(text)),
+    matches = sorted((m for pattern in (JOINT_LIST, JOINT_PARTNER, JOINT_INVITE, EN_PARTNER) for m in pattern.finditer(text)),
                      key=lambda m: (m.start(), -m.end()))
     end = 0
     for m in matches:
@@ -203,7 +204,7 @@ def joint_assignments(text):
         lead = re.split(r"[，,。；;.!?]", text[:m.start()])[-1]
         if re.search(r"不要|不用|不再|不必|无需|不能|不得|\b(?:not|never)\b", lead, re.I):
             continue
-        if m.re is JOINT_PARTNER and re.search(RECIPIENT + JOINT_PERSON + r"$", lead):
+        if m.re in (JOINT_PARTNER, JOINT_INVITE) and re.search(RECIPIENT + JOINT_PERSON + r"$", lead):
             continue
         if m.re is EN_PARTNER and re.search(r"\b(?:shar(?:e|ing)|send|provide|inform|notify)\b", lead, re.I):
             continue
@@ -254,19 +255,19 @@ def deferred(text, accepted=False):
 
 
 def pending_question(text):
-    """以候选概括表述未决事务，保留否定与“待场地确定后”等先决条件。"""
+    """以候选概括表述未决事务，保留否定与“待场地确定后”等先决条件，不拼接括号尾缀。"""
     text = " ".join(PREFIX.sub("", text[a:b], count=1) for a, b in sentence_spans(text)).strip()
     text = re.sub(r"^(?:对|嗯|好的?)[，,]\s*", "", text)
     text = re.sub(r"^(?:(?:我(?:们)?|[\u3400-\u9fff]{2,3})?(?:提议|建议)|我(?:这边)?可以(?:先|一起)?)\s*", "是否", text)
-    text = re.sub(r"(?<![不未没待])(?<!没有)(?<![不未没][作做])(?<!没有[作做])"
-                  r"(?:(?:会议|大家|我们)?(?:已经?|一致|正式)?(?:决定|敲定|拍板|确定)"
-                  r"|(?:会议|大家|我们|已经?|一致|正式)通过|通过(?=了|[。；，]|$))了?"
-                  r"(?!性|后|前|时(?!间)|才|再)", "", text).strip(" ，,")
+    if not re.search(r"(?:留待|待|等)[^，,。；;]{1,24}(?:决定|敲定|拍板|确定)", text):
+        text = re.sub(r"(?<![不未没待再后])(?<!没有)(?<![不未没][作做])(?<!没有[作做])"
+                      r"(?:(?:会议|大家|我们)?(?:已经?|一致|正式)?(?:决定|敲定|拍板|确定)"
+                      r"|(?:会议|大家|我们|已经?|一致|正式)通过|通过(?=了|[。；，]|$))了?"
+                      r"(?!性|后|前|时(?!间)|才|再)", "", text).strip(" ，,")
+    text = re.sub(r"\s*[（(]\s*(?:待确认|未确定|暂未确定|待定)\s*[）)]\s*[。；;]?$", "", text).strip(" ，,")
     if not text.strip("。！？;； "):
         return "相关事项待确认"
-    if DEFER.search(text) or re.search(r"未定|待确认|是否|暂不定|再讨论|谁来|待.+后|再安排|[作做]决定|[？?]", text):
-        return text
-    return text.rstrip("。；; ") + "（待确认）"
+    return text
 
 
 def excluded_actor(name, context):

@@ -21,7 +21,30 @@ def test_pending_question_preserves_negative_decision(phrase):
 
 @pytest.mark.parametrize("decision", ["决定", "确定", "拍板", "敲定"])
 def test_pending_question_removes_affirmative_decision(decision):
-    assert pending_question(f"会议一致{decision}调整预算。") == "调整预算（待确认）"
+    assert pending_question(f"会议一致{decision}调整预算。") == "调整预算。"
+
+
+def test_pending_question_omits_redundant_parenthetical_status():
+    assert pending_question("今天不决定抽奖事项，先把活动本身准备好") == "今天不决定抽奖事项，先把活动本身准备好"
+    assert pending_question("目前不决定录像，宣传中不承诺提供回放（未确定）") == "目前不决定录像，宣传中不承诺提供回放"
+    assert pending_question("是否采用外包方案（待确认）") == "是否采用外包方案"
+    assert pending_question("待下周一拿到两家报价单后再决定。") == "待下周一拿到两家报价单后再决定。"
+    assert pending_question("待听取各社团团长意见后确定。") == "待听取各社团团长意见后确定。"
+    assert pending_question("均留待征求团长意见后于下周定稿会确定。") == "均留待征求团长意见后于下周定稿会确定。"
+
+
+def test_compound_object_nouns_not_mistaken_for_joint_owners():
+    from app.services.transcript import joint_assignments
+    assert list(joint_assignments("许涛可以先把评审打分表的公式和汇总模板核对一遍。")) == []
+    assert list(joint_assignments("张凯负责决赛现场网络压测和直播推流测试。")) == []
+    assert [ns for _, ns in joint_assignments("李航负责准备转接头，并和赵宁一起测试设备。")] == [["赵宁"]]
+    assert [ns for _, ns in joint_assignments("周明拉上林夏核对清单。")] == [["林夏"]]
+
+
+def test_spaced_chinese_month_day_matches_unspaced_claim():
+    from app.services.datetime_parser import numbers_supported
+    assert numbers_supported("决赛定于12月14日举行", "决赛时间定在 12 月 14 日全天")
+    assert not numbers_supported("决赛定于12月15日举行", "决赛时间定在 12 月 14 日全天")
 
 
 def test_pending_questions_need_both_similar_topics_and_common_sources():

@@ -2,7 +2,7 @@
 import re
 from datetime import date, timedelta
 
-DATE_EXPR = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}月\d{1,2}[日号]|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|今天|明后天|明天|后天|尽快|近期|下周再看|稍后|时间待定|日期待定|day after tomorrow|tomorrow|today|(?:next |this )?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|asap|soon", re.I)
+DATE_EXPR = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|今天|明后天|明天|后天|尽快|近期|下周再看|稍后|时间待定|日期待定|day after tomorrow|tomorrow|today|(?:next |this )?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|asap|soon", re.I)
 CLOCK = r"(?:(凌晨|早上|上午|中午|下午|傍晚|晚上)?([0-9零〇一二两三四五六七八九十]{1,3})[点时](半|[0-9零〇一二三四五六七八九十]{1,3}分)?|([0-9]{1,2}):([0-9]{2}))"
 # 供分句器嵌入的表达式只匹配整段日期，不暴露钟点解析用的捕获组。
 DUE_PHRASE = re.compile(r"(?:" + DATE_EXPR.pattern + r")(?:\s*" + re.sub(r"\((?!\?)", "(?:", CLOCK) + r")?(?:之?前)?", re.I)
@@ -11,8 +11,9 @@ DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 
 
 def _calendar_day(value, meeting_date):
-    if meeting_date and re.fullmatch(r"\d{1,2}月\d{1,2}[日号]", value):
-        value = f"{meeting_date.year}年" + value.replace("号", "日")
+    md = re.fullmatch(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", value)
+    if meeting_date and md:
+        value = f"{meeting_date.year}年{md[1]}月{md[2]}日"
     full = re.fullmatch(r"(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?", value)
     if full:
         try:
@@ -121,7 +122,7 @@ def has_deadline(raw, quote, meeting_date):
 
 def numbers_supported(claim, context):
     pattern = r"\d+(?:\.\d+)?|" + QUANTITIES
-    month_day = r"(\d{1,2})月(\d{1,2})[日号]"
+    month_day = r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"
     return (set(re.findall(pattern, claim)) <= set(re.findall(pattern, context))
             and set(re.findall(month_day, claim)) <= set(re.findall(month_day, context)))
 

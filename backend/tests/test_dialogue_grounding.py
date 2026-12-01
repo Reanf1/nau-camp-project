@@ -196,7 +196,7 @@ def test_downgraded_question_keeps_concise_issue_and_separate_verbatim_source(cl
     minutes = data(gen(client, create(client, raw)["id"]))
     question, = minutes["pending_items"]
     assert question["item_type"] == "question" and not minutes["conclusions"]
-    assert question["content"] in ("设备测试时间及负责人（待确认）", "设备测试时间及负责人待场地确定后再安排。")
+    assert question["content"] in ("设备测试时间及负责人。", "设备测试时间及负责人待场地确定后再安排。")
     assert question["source_refs"][0]["quote"] == raw
 
 
