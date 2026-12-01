@@ -127,7 +127,10 @@ export interface Audit {
 
 export type ExportFormat = 'docx' | 'xlsx' | 'md'
 export type WritableItem = Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
-  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs' | 'confirmation_source'> & { confirm?: boolean }
+  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs'> & {
+    confirmation_source: 'manual_confirmed' | 'unconfirmed'
+    confirm?: boolean
+  }
 export type ItemPatch = ({ id: number } & Partial<WritableItem>) |
   (Pick<WritableItem, 'item_type' | 'content'> & Partial<WritableItem>)
 

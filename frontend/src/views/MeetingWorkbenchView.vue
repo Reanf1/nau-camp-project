@@ -347,7 +347,7 @@ async function exportFile(format: ExportFormat) {
   <AppDialog v-if="audit === 'draft'" drawer title="本次修改记录" @cancel="audit = null">
     <div class="draft-review">
       <AuditChangeList v-if="currentChanges.length" :groups="currentChanges" />
-      <p v-else class="meta">当前还没有未保存的修改</p>
+      <p v-else class="meta">{{ dirty ? '摘要正文和卡片内容与上次保存时相同' : '当前还没有未保存的修改' }}</p>
     </div>
     <p v-if="dirty && error" class="notice error" role="alert">{{ error }}</p>
     <div v-if="dirty" class="dialog-actions"><button class="primary" :disabled="busy" @click="save">{{ operation === 'save' ? '保存中…' : '保存修改' }}</button></div>

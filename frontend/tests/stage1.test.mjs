@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { codepoints, highlightSegment, segmentRef, summaryFragments } from '../src/utils/codepoint.ts'
-import { actionFieldText, buildSubmission, confirmDraftEntry, discardNewItem, draftFrom, emptyMessage, firstEmpty, groupedRows, newItem, serverTarget, summarySource, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
+import { actionFieldText, beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, newItem, serverTarget, summarySource, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
 
 import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
 import { exportFilename } from '../src/utils/exportFilename.ts'
-import { auditChanges, draftChanges } from '../src/utils/auditChanges.ts'
+import { auditChanges, draftChanges, historyEntries } from '../src/utils/auditChanges.ts'
 import { userErrorText } from '../src/utils/errorText.ts'
 import { calendarDate, calendarDays, currentMeetingTime, hours, localMinute, meetingTime, parseMeetingDate, parseMeetingHour, serverFieldErrors, validateMeeting } from '../src/utils/meetingForm.ts'
 
@@ -224,11 +224,29 @@ test('本地确认合并正文、负责人、期限及其他草稿；校验失�
   assert.equal(base.pending_items[1].owner, null)
 })
 
-test('新卡取消直接移出草稿，已经入库的卡片不会被这个操作移除', () => {
+test('初次填写点取消仅丢弃该新卡，再次编辑点取消还原正文、行动字段和出处', () => {
   const base = fixture(), draft = draftFrom(base)
-  draft.rows.push(newItem('action_item', -1))
-  assert.equal(discardNewItem(draft, -1), true)
-  assert.equal(discardNewItem(draft, 42), false)
+  const row = newItem('action_item', -1, true), other = newItem('question', -2), fresh = new Set([-1, -2])
+  draft.rows.push(row, other)
+  const cancelFirst = beginItemEdit(draft, other, fresh)
+  assert.equal(confirmDraftEntry(draft, other.id, fresh), false)
+  cancelFirst()
+  assert.equal(draft.rows.includes(other), false)
+  assert.deepEqual([...fresh], [-1])
+  Object.assign(row, { content: '核对预算', owner: '李航', due_time_display: '周五', source_refs: [source] })
+  assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
+  const cancelAgain = beginItemEdit(draft, row, fresh)
+  Object.assign(row, { content: '', owner: '王悦', due_time_display: null, status: 'done' })
+  row.source_refs.pop()
+  cancelAgain()
+  assert.ok(draft.rows.includes(row))
+  assert.deepEqual([row.content, row.owner, row.due_time_display, row.status, row.source_refs, row.confirmation_source],
+    ['核对预算', '李航', '周五', 'open', [source], 'unconfirmed'])
+  const savedRow = draft.rows.find(item => item.id === 42)
+  const cancelSaved = beginItemEdit(draft, savedRow, fresh)
+  savedRow.content = '已改'
+  cancelSaved()
+  draft.rows = draft.rows.filter(item => item !== row)
   assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
 })
 
@@ -248,7 +266,7 @@ test('主题修改按主题、整点和参会人逐字段对比，忽略未改�
   assert.deepEqual(audit('update_meeting', before, after), [{ title: '会议信息', items: [
     '会议主题：例会 → 筹备例会', '会议时间：2026-11-30 15:00 → 2026-11-30 14:00', '参会人：未提及 → 李航',
   ] }])
-  assert.deepEqual(audit('update_meeting', before, { ...before, updated_at: '另一天' }), [{ title: '会议信息', items: ['会议信息与之前相同'] }])
+  assert.deepEqual(audit('update_meeting', before, { ...before, updated_at: '另一天' }), [])
 })
 
 test('同一卡片的确认、字段与出处合在一组，两种人工确认都省略自动满分及清空提醒', () => {
@@ -305,14 +323,45 @@ test('替换原文、重新生成和删除记录直接说明发生的操作', ()
 
 test('新卡确认留在草稿，新议题继续待确认，最终提交省略临时 ID', () => {
   for (const [kind, group] of [['conclusion', 'conclusions'], ['action_item', 'action_items'], ['question', 'pending_items']]) {
-    const base = fixture(), draft = draftFrom(base), row = newItem(kind, -1)
+    const base = fixture(), draft = draftFrom(base), row = newItem(kind, -1), fresh = new Set([row.id])
     draft.rows.push(row)
-    assert.equal(confirmDraftEntry(draft, -1), false)
+    assert.equal(confirmDraftEntry(draft, -1, fresh), false)
+    assert.ok(fresh.has(row.id))
     row.content = '发出会议通知'
-    assert.equal(confirmDraftEntry(draft, -1), true)
+    assert.equal(confirmDraftEntry(draft, -1, fresh), true)
+    assert.equal(fresh.has(row.id), false)
     assert.equal(groupedRows(draft).find(g => g.key === group).rows.includes(row), true)
     const { items } = buildSubmission(base, draft).patch
     assert.deepEqual(items, [{ item_type: kind, content: row.content, owner: null, due_time_display: null, status: 'open', source_refs: [] }])
+  }
+})
+
+test('新增两类待确认卡先留在待确认区，二次确认转正并按最终类型一次保存', () => {
+  for (const [kind, formalGroup] of [['question', 'conclusions'], ['action_item', 'action_items']]) {
+    const base = fixture(), draft = draftFrom(base), row = newItem(kind, -1, true), fresh = new Set([row.id])
+    draft.rows.push(row)
+    assert.deepEqual(groupedRows(draft)[2].add, ['question', 'action_item'])
+    row.content = '核对预算'
+    if (kind === 'action_item') Object.assign(row, { owner: ' 李航 ', due_time_display: ' 周五 ', status: 'done' })
+    assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
+    assert.equal(row.confirmation_source, 'unconfirmed')
+    assert.ok(groupedRows(draft)[2].rows.includes(row))
+    const pendingPatch = buildSubmission(base, draft).patch.items[0]
+    if (kind === 'action_item') {
+      assert.deepEqual(pendingPatch, { item_type: kind, content: row.content, owner: '李航', due_time_display: '周五',
+        status: 'done', source_refs: [], confirmation_source: 'unconfirmed' })
+    } else {
+      assert.equal(pendingPatch.item_type, 'question')
+    }
+    assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
+    assert.ok(groupedRows(draft).find(group => group.key === formalGroup).rows.includes(row))
+    assert.equal(row.confirmation_source, 'manual_confirmed')
+    assert.equal(row.confidence, 100)
+    const formal = buildSubmission(base, draft).patch.items
+    assert.equal(formal.length, 1)
+    assert.equal(formal[0].item_type, kind === 'question' ? 'conclusion' : 'action_item')
+    assert.equal(Object.hasOwn(formal[0], 'id'), false)
+    assert.equal(Object.hasOwn(formal[0], 'confirmation_source'), false)
   }
 })
 
@@ -357,8 +406,35 @@ test('六行摘要只对比变动栏目，插入、删除及统计变化不会�
   const changes = audit('edit', { summary: before.join('\n') }, { summary: after.join('\n') })
   assert.deepEqual(changes, [{ title: '会议摘要', items: [
     '会议主题：原主题 → 新主题', '新增：地点：一号厅',
-    '核心结论：（共 1 项）草案 → （共 2 项）定稿', '删除：其他重要信息：旧备注',
+    '核心结论：草案 → 定稿', '删除：其他重要信息：旧备注',
   ] }])
+})
+
+test('自动更新两个栏目的计数不记为摘要修改，正文或自定义栏目里的数字仍展示', () => {
+  const base = fixture()
+  base.summary = '核心结论（共 2 项）：相同正文\n行动待办（共 3 项，另有 7 项待确认）：核实物料（共 4 项）'
+  const draft = draftFrom(base)
+  draft.summary = '核心结论（共 3 项）：相同正文\n行动待办（共 4 项，另有 6 项待确认）：核实物料（共 4 项）'
+  assert.deepEqual(draftChanges(base, draft), [])
+  const after = { ...base, summary: draft.summary }
+  assert.deepEqual(audit('edit', base, after), [])
+  after.action_items = [{ ...base.action_items[0], owner: '李航' }]
+  assert.deepEqual(audit('edit', base, after), [{ title: '行动项 1', items: ['负责人：王悦 → 李航'] }])
+  draft.summary = draft.summary.replace('物料（共 4 项）', '物料（共 5 项）')
+  assert.deepEqual(draftChanges(base, draft), [{ title: '会议摘要', items: ['行动待办：核实物料（共 4 项） → 核实物料（共 5 项）'] }])
+  const custom = audit('edit', { summary: '预算（共 2 项）：材料' }, { summary: '预算（共 3 项）：材料' })
+  assert.equal(custom[0].items.length, 1)
+})
+
+test('按每次保存的时间倒序展示并独立计数，同一时刻的记录也不合并', () => {
+  const first = { id: 1, action: 'update_meeting', created_at: '2026-12-01T16:00:00+08:00', before_json: { title: '例会' }, after_json: { title: '例会' } }
+  const second = { ...first, id: 2, created_at: '2026-12-02T10:00:00+08:00', after_json: { title: '项目例会', participants: ['王悦'] } }
+  const third = { ...second, id: 3, action: 'edit', before_json: { summary: '讨论会' }, after_json: { summary: '已决定' } }
+  const logs = [second, first, third]
+  const entries = historyEntries(logs)
+  assert.deepEqual(entries.map(({ log, count }) => [log.id, count]), [[3, 1], [2, 2], [1, 0]])
+  assert.deepEqual(entries[0].changes, [{ title: '会议摘要', items: ['正文：讨论会 → 已决定'] }])
+  assert.deepEqual(logs.map(log => log.id), [2, 1, 3])
 })
 
 test('自定义摘要在相邻未改行间比对，重复行按出现次数处理', () => {

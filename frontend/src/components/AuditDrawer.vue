@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { getAuditLogs } from '../api/stage1'
 import { errorText } from '../api/client'
 import type { Audit } from '../types/stage1'
-import { auditChanges } from '../utils/auditChanges'
+import { historyEntries } from '../utils/auditChanges'
 import { localMinute } from '../utils/meetingForm'
 import AppDialog from './AppDialog.vue'
 import AuditChangeList from './AuditChangeList.vue'
@@ -12,7 +12,7 @@ const props = defineProps<{ meetingId: number }>()
 defineEmits<{ close: [] }>()
 const logs = ref<Audit[]>([]), loading = ref(true), error = ref('')
 const names = { update_meeting: '编辑主题', delete: '删除会议', replace_document: '替换原文', regenerate_overwrite: '重新生成纪要', edit: '编辑纪要' }
-const entries = computed(() => logs.value.map(log => ({ log, changes: auditChanges(log) })))
+const entries = computed(() => historyEntries(logs.value))
 let sequence = 0
 async function load() {
   const turn = ++sequence
@@ -32,10 +32,16 @@ defineExpose({ load })
     <p v-if="loading" role="status">正在读取记录…</p>
     <p v-else-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重试</button></p>
     <p v-else-if="!logs.length" class="meta">暂无修改记录</p>
-    <article v-for="{ log, changes } in entries" :key="log.id" class="audit-entry">
-      <h3>{{ names[log.action] }}</h3><time class="meta">{{ localMinute(log.created_at) }}</time>
-      <p v-if="!changes.length" class="meta">摘要和卡片内容与之前相同</p>
-      <AuditChangeList v-else :groups="changes" />
-    </article>
+    <div v-else class="audit-history">
+      <article v-for="{ log, changes, count } in entries" :key="log.id" class="audit-entry">
+        <header class="audit-heading">
+          <h3 class="tag">{{ names[log.action] }}</h3>
+          <time class="meta" :datetime="log.created_at">{{ localMinute(log.created_at) }}</time>
+          <span class="meta">{{ count }} 项变更</span>
+        </header>
+        <AuditChangeList v-if="count" :groups="changes" />
+        <p v-else class="meta">{{ log.action === 'update_meeting' ? '会议信息与之前相同' : '摘要正文和卡片内容与之前相同' }}</p>
+      </article>
+    </div>
   </AppDialog>
 </template>

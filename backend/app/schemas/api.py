@@ -169,7 +169,7 @@ class ItemEdit(Input):
     due_date_status: Presence | None = None
     due_time_display: str | None = Field(None, max_length=128)
     confirm: bool = False
-    confirmation_source: Literal["manual_confirmed"] | None = None
+    confirmation_source: Literal["manual_confirmed", "unconfirmed"] | None = None
     status: str | None = Field(None, min_length=1, max_length=32)
     source_refs: list[Ref] | None = None
 

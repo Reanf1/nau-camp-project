@@ -248,9 +248,9 @@ def test_summary_deduplicates_across_sections_and_links_subclauses(client, monke
     item, = minutes["action_items"]
     changed = data(client.patch(f"/api/v1/minutes/{minutes['id']}", json={"revision_no":minutes["revision_no"],
                         "items":[{"id":item["id"], "content":"落实场地"}]}))
-    updated, = changed["summary_source_refs"]
-    assert updated["anchor_texts"] == ["讨论筹备安排", time, "赵宁落实场地", "场地有变动风险"]
-    assert all(a in changed["summary"] for a in updated["anchor_texts"])
+    assert changed["action_items"][0]["content"] == "落实场地"
+    assert changed["summary"] == minutes["summary"]
+    assert changed["summary_source_refs"] == minutes["summary_source_refs"]
     assert data(client.get(f"{BASE}/{mid}/minutes")) == changed
 
 

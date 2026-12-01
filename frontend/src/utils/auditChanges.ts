@@ -18,6 +18,10 @@ function summaryLines(text: string) {
 }
 
 function summaryChanges(before: string, after: string): string[] {
+  // 只忽略系统栏目标题里的统计，用户在正文和自定义栏目中写的数量仍参与比较。
+  const counts = /^([ \t]*(?:核心结论|行动待办))[ \t]*[（(]\s*共\s*\d+\s*项(?:\s*[，,]\s*另有\s*\d+\s*项\s*待确认)?\s*[）)](?=[ \t]*[：:])/gmu
+  before = before.replace(counts, '$1')
+  after = after.replace(counts, '$1')
   if (before === after) return []
   const old = summaryLines(before), next = summaryLines(after)
   type Line = typeof old[number]
@@ -115,7 +119,7 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
     compare(items, '会议主题', value(before.title), value(after.title))
     compare(items, '会议时间', time(before), time(after))
     compare(items, '参会人', people(before.participants), people(after.participants))
-    return [{ title: '会议信息', items: items.length ? items : ['会议信息与之前相同'] }]
+    return items.length ? [{ title: '会议信息', items }] : []
   }
   const changes: AuditChangeGroup[] = []
   const summary = summaryChanges(String(before.summary ?? ''), String(after.summary ?? ''))
@@ -157,6 +161,15 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
   }
   for (const { label, row } of previous.values()) changes.push({ title: label, items: ['删除卡片：' + value(row.content)] })
   return changes
+}
+
+// 每次保存单独计数；同一时刻的多次记录以记录编号较大的在前。
+export function historyEntries(logs: Audit[]) {
+  return [...logs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)
+    .map(log => {
+      const changes = auditChanges(log)
+      return { log, changes, count: changes.reduce((sum, group) => sum + group.items.length, 0) }
+    })
 }
 
 // 本次修改和已落库记录使用同一套逐行、逐卡对比，临时 ID 可区分正文相同的新卡。

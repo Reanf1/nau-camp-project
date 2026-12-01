@@ -1,5 +1,6 @@
 """会议、原文版本和审计的事务边界。"""
 from dataclasses import asdict
+import re
 
 from sqlalchemy import or_, select
 
@@ -7,8 +8,8 @@ from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.db.base import utcnow
 from app.models import AuditLog, Meeting, MeetingDocument, MeetingSegment, Minutes
-from app.schemas.api import AuditOut, DocumentOut, MeetingOut
-from .transcript import Slice, prepare
+from app.schemas.api import AuditOut, DocumentOut, MeetingOut, Segment
+from .transcript import NON_SPEAKER, Slice, prepare
 
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
 
@@ -50,8 +51,16 @@ def audit(session, kind, bid, action, before, after):
 
 
 def segment_rows(session, doc_id):
-    return session.scalars(select(MeetingSegment).where(MeetingSegment.document_id == doc_id)
-                           .order_by(MeetingSegment.segment_index)).all()
+    rows = session.scalars(select(MeetingSegment).where(MeetingSegment.document_id == doc_id)
+                           .order_by(MeetingSegment.segment_index))
+    segments = []
+    for row in rows:
+        segment = Segment.model_validate(row)
+        # 旧稿已保存的段号和坐标仍被引用，只在读取时纠正误存的说话人。
+        if segment.speaker and re.fullmatch(NON_SPEAKER, segment.speaker):
+            segment.speaker = segments[-1].speaker if segments else None
+        segments.append(segment)
+    return segments
 
 
 def snapshot(session, doc):

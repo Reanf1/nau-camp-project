@@ -15,7 +15,7 @@ from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, distinc
 from .mock_extractor import is_person_label
 from .datetime_parser import resolve_date
 from .grounder import Grounder, merge_refs, merge_summary_refs
-from .summary_builder import render_summary
+from .summary_builder import action_subject
 from .verifier import verify
 
 
@@ -202,38 +202,41 @@ def _update_item(item, edit, grounder, meeting_date, index):
         item.confidence = 100
         item.evidence_status = "verified" if item.source_refs else "manual"
         item.review_hint = None
-    elif item.item_type == "question":
+    elif item.item_type == "question" or (edit.id is None and edit.confirmation_source == "unconfirmed"):
         item.confirmation_source = "unconfirmed"
     elif item.confirmation_source != "unconfirmed":
         item.confirmation_source = "manual_confirmed"
     item.is_manually_edited = True
 
 
-def _refresh_summary(before, after, grounder, participants):
-    """仅重写系统摘要中受条目编辑影响的栏目，保留其余栏目的文字和出处。"""
-    fields = ("id", "content", "owner", "owner_status", "source_refs")
-    changed = {group for group in ("conclusions", "action_items")
-               if [tuple(i[k] for k in fields) for i in before[group]] != [tuple(i[k] for k in fields) for i in after[group]]}
-    if not changed and len(before["pending_items"]) == len(after["pending_items"]):
-        return after["summary"], after["summary_source_refs"]
-    lines = before["summary"].splitlines()
-    if len(lines) < 5 or not lines[0].startswith("会议主题：") or not lines[1].startswith("会议时间："):
-        return after["summary"], after["summary_source_refs"]
-    sections = {key: {} for key in ("discussion", "conclusion", "action", "other")}
-    for line in lines[2:]:
-        match = re.fullmatch(r"(本次会议主要讨论|核心结论|行动待办|其他重要信息)(?:（共 [^）]+）)?：(.*)", line)
-        if not match:
-            return after["summary"], after["summary_source_refs"]
-        key = {"本次会议主要讨论": "discussion", "核心结论": "conclusion", "行动待办": "action", "其他重要信息": "other"}[match[1]]
-        group = {"conclusion": "conclusions", "action": "action_items"}.get(key)
-        if group and (not after[group] or group in changed):
-            continue
-        for clause in match[2].rstrip("。").split("；"):
-            sections[key][clause] = [r for r in after["summary_source_refs"] if clause in (r["anchor_texts"] or [])]
-    summary, refs = render_summary(sections, after["conclusions"], after["action_items"],
-                                   after["pending_items"], lines[:2], grounder, participants)
-    # 旧版本的合法出处没有锚点，仍可用于原文侧定位。
-    return summary, refs + [r for r in after["summary_source_refs"] if not r["anchor_texts"]]
+def _refresh_summary(before, after, participants):
+    """只改系统摘要统计；栏目从空变为有内容或清空时才更新正文及其锚点。"""
+    summary, refs = before["summary"], before["summary_source_refs"]
+    lines = summary.split("\n")
+    if (len(lines) < 5 or not lines[0].startswith("会议主题：") or not lines[1].startswith("会议时间：")
+            or not lines[2].startswith("本次会议主要讨论：")
+            or not re.match(r"^核心结论（共 \d+ 项）：", lines[3])
+            or not re.match(r"^行动待办（共 \d+ 项，另有 \d+ 项待确认）：", lines[4])):
+        return summary, refs
+
+    refs = list(refs)
+    for index, group, empty in ((3, "conclusions", "暂无已确认结论。"), (4, "action_items", "暂无已确认行动项。")):
+        items = after[group]
+        _, _, body = lines[index].partition("：")
+        if items and body == empty:
+            entries = {}
+            for item in items[:4]:
+                text = action_subject(item["content"], item, participants) if group == "action_items" else item["content"]
+                anchor = text.rstrip("。；;") or text
+                entries.setdefault(anchor, []).extend(item["source_refs"])
+            body = "；".join(entries) + "。"
+            refs.extend({**r, "anchor_texts": [anchor]} for anchor, sources in entries.items() for r in sources)
+        elif before[group] and not items:
+            body = empty
+        heading = (f"核心结论（共 {len(items)} 项）" if group == "conclusions" else
+                   f"行动待办（共 {len(items)} 项，另有 {len(after['pending_items'])} 项待确认）")
+        lines[index] = heading + "：" + body
+    return "\n".join(lines), refs
 
 
 def edit(db, rid, body):
@@ -291,12 +294,13 @@ def edit(db, rid, body):
         refs = row.summary_source_refs
         if (body.items or body.delete_item_ids) and "summary" not in body.model_fields_set:
             updated = _view(session, row).model_dump(mode="json")
-            row.summary, refs = _refresh_summary(before, updated, grounder, meeting.participants)
+            row.summary, refs = _refresh_summary(before, updated, meeting.participants)
         if "summary_source_refs" in body.model_fields_set:
             if body.summary_source_refs is None:
                 raise AppError(422, 42212, "摘要出处须为数组")
             refs = grounder.validate_manual(body.summary_source_refs, row.summary)
-        row.summary_source_refs = merge_summary_refs(refs, row.summary, grounder)
+        if row.summary != before["summary"] or "summary_source_refs" in body.model_fields_set:
+            row.summary_source_refs = merge_summary_refs(refs, row.summary, grounder)
         session.flush()
         after = _view(session, row)
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))

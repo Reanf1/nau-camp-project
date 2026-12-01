@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { Kind, Ref as Source } from '../types/stage1'
-import { actionFieldText, confirmDraftEntry, confirmationNames, discardNewItem, groupedRows, itemLabel, newItem, summarySource, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { summaryFragments } from '../utils/codepoint'
 import { ask } from '../utils/decisions'
 import SourceChips from './SourceChips.vue'
@@ -15,12 +15,12 @@ const emit = defineEmits<{
 const root = ref<HTMLFieldSetElement>()
 // 每张卡保留进入编辑时的快照；取消一张卡不影响其他尚未保存的修改。
 const undo = reactive(new Map<Target, () => void>())
+const fresh = reactive(new Set<number>())
 const groups = computed(() => groupedRows(draft.value))
 const preview = ref<Source | null>(null)
 const highlightedSummary = computed(() => summarySource(props.active, preview.value))
 const fragments = computed(() => summaryFragments(draft.value.summary, highlightedSummary.value?.anchor_texts))
-const addLabels = { conclusion: '添加结论', action_item: '添加行动项', question: '添加议题' }
-watch(() => draft.value, () => { undo.clear(); preview.value = null })
+watch(() => draft.value, () => { undo.clear(); fresh.clear(); preview.value = null })
 
 function rowFor(key: Target) { return draft.value.rows.find(row => row.id === key) }
 function enter(key: Target) {
@@ -31,9 +31,7 @@ function enter(key: Target) {
   } else {
     const row = rowFor(key)
     if (!row) return
-    const { content, owner, due_time_display, status } = row
-    const before = { content, owner, due_time_display, status, source_refs: [...row.source_refs] }
-    undo.set(key, () => Object.assign(rowFor(key)!, before))
+    undo.set(key, beginItemEdit(draft.value, row, fresh))
   }
 }
 async function locate(key: Target) {
@@ -44,10 +42,11 @@ async function locate(key: Target) {
   input?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 defineExpose({ locate })
-function add(kind: Kind) {
+function add(kind: Kind, pending: boolean) {
   let key = -1
   while (rowFor(key)) key--
-  draft.value.rows.push(newItem(kind, key))
+  draft.value.rows.push(newItem(kind, key, pending))
+  fresh.add(key)
   void locate(key)
 }
 function reset(key: Target) {
@@ -57,11 +56,11 @@ function reset(key: Target) {
   emit('resetLink', key)
 }
 function confirm(key: Target) {
-  if (!confirmDraftEntry(draft.value, key)) { emit('invalid', key); return }
+  if (!confirmDraftEntry(draft.value, key, fresh)) { emit('invalid', key); return }
   reset(key)
 }
 function cancel(key: Target) {
-  if (typeof key !== 'number' || !discardNewItem(draft.value, key)) undo.get(key)?.()
+  undo.get(key)?.()
   reset(key)
 }
 async function remove(row: DraftItem) {
@@ -109,7 +108,9 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
     </section>
     <section v-for="group in groups" :key="group.key" class="editor-section" :class="{ 'review-section': group.key === 'pending_items' }">
       <div class="section-head"><h2>{{ group.title }} <span class="count">{{ group.rows.length }}</span></h2>
-        <button class="quiet" @click="add(group.add)">＋ {{ addLabels[group.add] }}</button>
+        <div class="entry-actions">
+          <button v-for="kind in group.add" :key="kind" class="quiet" @click="add(kind, group.key === 'pending_items')">＋ 添加{{ group.key === 'pending_items' ? '待确认' : '' }}{{ kindNames[kind] }}</button>
+        </div>
       </div>
       <p v-if="!group.rows.length" class="meta">暂无{{ group.title === '行动项清单' ? '行动项' : group.title }}</p>
       <article v-for="(row, index) in group.rows" :key="row.id" class="entry" :class="{ 'active-entry': active?.target === row.id }">
@@ -122,11 +123,11 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           </div>
           <div class="entry-actions">
             <template v-if="undo.has(row.id)">
-              <button v-if="row.id > 0" class="quiet delete" @click="remove(row)">删除</button>
+              <button v-if="!fresh.has(row.id)" class="quiet delete" @click="remove(row)">删除</button>
               <button class="quiet" @click="cancel(row.id)">取消</button>
             </template>
             <button v-else class="quiet" @click="locate(row.id)">编辑</button>
-            <button v-if="undo.has(row.id) || (row.id > 0 && row.confirmation_source !== 'manual_confirmed')" @click="confirm(row.id)">确认</button>
+            <button v-if="undo.has(row.id) || row.confirmation_source !== 'manual_confirmed'" @click="confirm(row.id)">确认</button>
           </div>
         </div>
         <template v-if="undo.has(row.id)">
@@ -139,7 +140,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           </div>
         </template>
         <template v-else>
-          <p class="read-content"><mark v-if="active?.target === row.id">{{ row.content }}</mark><template v-else>{{ row.content }}</template></p>
+          <p class="read-content">{{ row.content }}</p>
           <dl v-if="row.item_type === 'action_item'" class="action-meta">
             <div><dt>负责人</dt><dd>{{ actionFieldText(row.owner, row.owner_status) }}</dd></div>
             <div><dt>截止时间</dt><dd>{{ actionFieldText(row.due_time_display, row.due_date_status) }}</dd></div>

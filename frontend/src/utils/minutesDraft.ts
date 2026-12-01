@@ -12,11 +12,11 @@ export const confirmationNames: Record<Confirmation, string> = {
 
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const fields = ['content', 'owner', 'due_time_display', 'status', 'source_refs'] as const
-const kinds = { conclusion: '结论', question: '议题', action_item: '行动项' }
+export const kindNames = { conclusion: '结论', question: '议题', action_item: '行动项' }
 export const sections = [
-  { key: 'conclusions', title: '已确定结论', add: 'conclusion' },
-  { key: 'action_items', title: '行动项清单', add: 'action_item' },
-  { key: 'pending_items', title: '待确认事项', add: 'question' },
+  { key: 'conclusions', title: '已确定结论', add: ['conclusion'] },
+  { key: 'action_items', title: '行动项清单', add: ['action_item'] },
+  { key: 'pending_items', title: '待确认事项', add: ['question', 'action_item'] },
 ] as const
 
 function allItems(minutes: Minutes) {
@@ -47,20 +47,23 @@ export function draftFrom(minutes: Minutes): MinutesDraft {
   }))
 }
 
-export function newItem(kind: Kind, localId: number): DraftItem {
+export function newItem(kind: Kind, localId: number, pending = kind === 'question'): DraftItem {
   return {
     id: localId, item_type: kind, content: '', owner: null, owner_status: 'unmentioned',
     due_time_display: null, due_date_status: 'unmentioned', status: 'open',
-    confidence: 100, confirmation_source: kind === 'question' ? 'unconfirmed' : 'manual_confirmed',
+    confidence: 100, confirmation_source: pending ? 'unconfirmed' : 'manual_confirmed',
     source_refs: [], evidence_status: 'manual', review_hint: null, ordinal: Number.MAX_SAFE_INTEGER,
   }
 }
 
-// 临时条目使用负数 ID，只在浏览器草稿中存在。
-export function discardNewItem(draft: MinutesDraft, id: number) {
-  if (id >= 0) return false
-  draft.rows = draft.rows.filter(row => row.id !== id)
-  return true
+// 记录这次编辑的取消操作。首次填写可以丢弃整张卡，之后只撤销本次编辑。
+export function beginItemEdit(draft: MinutesDraft, row: DraftItem, fresh: Set<number>) {
+  if (fresh.has(row.id)) return () => {
+    fresh.delete(row.id)
+    draft.rows = draft.rows.filter(item => item.id !== row.id)
+  }
+  const before = { ...row, source_refs: [...row.source_refs] }
+  return () => Object.assign(row, before)
 }
 
 export function actionFieldText(text: string | null, status: Presence) {
@@ -68,7 +71,7 @@ export function actionFieldText(text: string | null, status: Presence) {
 }
 
 export const itemLabel = (row: DraftItem) =>
-  (row.confirmation_source === 'unconfirmed' ? '待确认' : '') + kinds[row.item_type]
+  (row.confirmation_source === 'unconfirmed' ? '待确认' : '') + kindNames[row.item_type]
 
 export function groupedRows(draft: MinutesDraft) {
   const groups: Record<typeof sections[number]['key'], DraftItem[]> = { conclusions: [], action_items: [], pending_items: [] }
@@ -98,20 +101,19 @@ export function firstEmpty(draft: MinutesDraft): Target | undefined {
   }
 }
 
-// 确认只改变本地草稿，既有议题的正式分组和后端人工确认规则一致。
-export function confirmDraftEntry(draft: MinutesDraft, key: Target) {
+// 首次确认接纳刚填写的卡片，保留用户所选栏目；再次确认才把待确认事项转正。
+export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<number>) {
   if (key === 'summary') return Boolean(draft.summary.trim())
   const row = draft.rows.find(item => item.id === key)
   if (!row?.content.trim()) return false
   row.owner = row.owner?.trim() || null
   row.due_time_display = row.due_time_display?.trim() || null
-  if (row.id > 0) {
-    if (row.item_type === 'question') row.item_type = 'conclusion'
-    row.confirmation_source = 'manual_confirmed'
-    row.confidence = 100
-    row.review_hint = null
-    row.evidence_status = row.source_refs.length ? 'verified' : 'manual'
-  }
+  if (fresh?.delete(row.id)) return true
+  if (row.item_type === 'question') row.item_type = 'conclusion'
+  row.confirmation_source = 'manual_confirmed'
+  row.confidence = 100
+  row.review_hint = null
+  row.evidence_status = row.source_refs.length ? 'verified' : 'manual'
   return true
 }
 
@@ -130,7 +132,11 @@ function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
     !equal(key === 'source_refs' ? uniqueSentenceRefs(original.source_refs) : original[key], values[key]))
   if (!keys.length && !confirm) return
   const changes = Object.fromEntries(keys.map(key => [key, values[key]]))
-  if (!original) return { item_type: row.item_type, content: row.content, ...changes }
+  if (!original) {
+    const item: ItemPatch = { item_type: row.item_type, content: row.content, ...changes }
+    if (row.item_type === 'action_item' && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
+    return item
+  }
   return confirm ? { id: row.id, ...changes, confirm: true } : { id: row.id, ...changes }
 }
 

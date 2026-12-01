@@ -6,9 +6,9 @@ from datetime import date
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
 from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
-from .transcript import (DECISION, HEADER, NAME, OFFER, PREFIX, assignment_clauses, deferred, is_header,
-                         joint_assignments, joint_task, pending_question, sentence_spans)
-from .verifier import accepts_offer, offered_task
+from .transcript import (COLON_LABEL, DECISION, HEADER, NAME, NAMED_ASSIGNMENT, OFFER, PREFIX, assignment_clauses, deferred, is_header,
+                         joint_assignments, joint_task, pending_question, previous_turn, sentence_spans)
+from .verifier import ASSENT, accepts_offer, addresses_listener, offered_task
 
 ACTION = re.compile(r"负责|跟进|行动项|待办|需要|请|提交|整理|完成|准备|协调|对接|更新|制作|撰写|发布|安排|交付|收集|发给|交给|确认一下|先出|联系|\b(?:will|must|needs? to|assigned to|action item|please|to do|prepare|submit|deliver)\b", re.I)
 NO_ACTION = re.compile(r"(?:没有|暂无|无)(?:新增|安排|布置|任何|新的)*(?:待办|行动项|任务)|(?:不需要|不用|无需)|已(?:经)?(?:完成|提交|发布|整理)|(?:完成|提交|发布|整理|交付)了|\b(?:no action|no tasks?|already|completed|do not need)\b", re.I)
@@ -65,7 +65,7 @@ def mock_metadata(text, segments):
     title, day, hour = None, None, None
     names = []
     for line in text.splitlines():
-        prefix = PREFIX.match(line)
+        prefix = COLON_LABEL.match(line)
         label = prefix["speaker"] if prefix else ""
         value = line[prefix.end():].strip() if prefix else line
         if re.fullmatch(r"(?:会议)?(?:主题|名称|标题)|第.+(?:场|次)会议", label):
@@ -98,11 +98,24 @@ def mock_extract(segments):
     overview, items = SummarySections(), []
     participants = list(dict.fromkeys(s.speaker for s in segments if is_person_label(s.speaker)))
     # 模拟抽取按句识别任务，所有引文仍使用数据库中整条发言的段号。
-    sentences = [replace(s, text=s.text[a:b]) for s in segments if not is_header(s.text)
-                 for a, b in sentence_spans(s.text)]
+    turns = {s.segment_index: s for s in segments}
+    sentences = []
+    for s in segments:
+        if is_header(s.text):
+            continue
+        spans = list(sentence_spans(s.text))
+        for i, (a, b) in enumerate(spans):
+            text = s.text[a:b]
+            # 同轮“你把……”后紧接时间开头的交付要求，两句共用连续、可定位的出处。
+            deadline = DUE_PHRASE.match(text)
+            if (i and deadline and ACTION.search(text) and not NAMED_ASSIGNMENT.search(text[deadline.end():])
+                    and addresses_listener(s.text[slice(*spans[i-1])])):
+                sentences[-1] = replace(s, text=s.text[spans[i-1][0]:b])
+            else:
+                sentences.append(replace(s, text=text))
     accepted, replies = set(), {}
     for j, reply in enumerate(sentences):
-        if not reply.speaker or not re.search(r"你|做出来", reply.text):
+        if not reply.speaker or not (re.search(r"你|做出来", reply.text) or ASSENT.match(PREFIX.sub("", reply.text))):
             continue
         for i in range(j-1, -1, -1):
             offer = sentences[i]
@@ -111,7 +124,7 @@ def mock_extract(segments):
                 break
             if (0 < distance and is_person_label(offer.speaker) and reply.speaker != offer.speaker
                     and offered_task(offer.text)
-                    and accepts_offer(reply.text, offer.text, offer.speaker)):
+                    and accepts_offer(reply.text, offer.text, offer.speaker, adjacent=distance == 1)):
                 accepted.add(i)
                 replies[j] = offer
                 break
@@ -133,8 +146,12 @@ def mock_extract(segments):
             task = (ACTION.search(clause) or any(joint_assignments(clause))) and not NO_ACTION.search(clause)
             if DISCUSSION.search(clause) and not ASSIGNED.search(clause):
                 task = False
+            direct = addresses_listener(clause)
+            if direct and not NO_ACTION.search(clause):
+                task = True
             evidence = [Quote(quote=clause, segment_index=s.segment_index)]
-            paired = index in replies and accepts_offer(clause, replies[index].text, replies[index].speaker)
+            paired = index in replies and accepts_offer(clause, replies[index].text, replies[index].speaker,
+                                                        adjacent=s.segment_index == replies[index].segment_index + 1)
             if paired:
                 offer = replies[index]
                 main = offered_task(offer.text)
@@ -154,6 +171,10 @@ def mock_extract(segments):
                 kind = "action_item"
                 if not owner:
                     owner, owner_state = extract_owner(clause, s.speaker)
+                    if direct and owner_state == "unmentioned":
+                        previous = previous_turn(turns, s.segment_index)
+                        if previous and previous.speaker and previous.speaker != s.speaker:
+                            owner, owner_state = previous.speaker, "explicit"
                 due = DUE_PHRASE.search(body if paired else clause)
                 if not due and paired:
                     due = DUE_PHRASE.search(clause)

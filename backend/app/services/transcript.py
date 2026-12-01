@@ -5,7 +5,12 @@ from dataclasses import dataclass
 
 from app.core.errors import AppError
 
-PREFIX = re.compile(r"^(?!\d+\s*[:：])(?P<speaker>[\w·-]{1,32}(?: [A-Za-z\d_-]{1,24})?)\s*[:：](?!/)\s*")
+COLON_LABEL = re.compile(r"^(?!\d+\s*[:：])(?P<speaker>[\w·-]{1,32}(?: [A-Za-z\d_-]{1,24})?)\s*[:：](?!/)\s*")
+# 冒号可引出说明或元数据。只有可能的署名才参与发言轮次和“你”的承接。
+HAN = r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
+LEAD_IN = r"注意|记住|提醒|比如|例如|补充|情况|问题|原因|结论|说明|重点|关键|方案|建议|不过|但是|另外|顺便|其实|首先|其次|最后|总结|举例|意思是|具体来说"
+NON_SPEAKER = rf"(?:{HAN}{{5,}}|(?:{LEAD_IN}){HAN}*|(?:请|再|小|新|一个|有个|一点|几点|我的|这个)(?:{LEAD_IN}))"
+PREFIX = re.compile(rf"^(?!{NON_SPEAKER}\s*[:：])" + COLON_LABEL.pattern.removeprefix("^"))
 HEADER = re.compile(r"第.+(?:场|次|轮)会议.*|会议.*|(?:活动)?(?:时间|日期|形式|地点|背景|主题|议程|标题|参会人[员]?|记录人|备注|讨论内容|摘要|部门)|主持人名单")
 SENTENCE = re.compile(r".+?(?:[。！？!?；;]+[”’」』\"]*|(?<!\d)\.(?=\s|$)|\.(?=\s+[A-Z]|$)|$)", re.M)
 
@@ -21,8 +26,16 @@ class Slice:
 
 
 def is_header(text):
-    prefix = PREFIX.match(text)
+    prefix = COLON_LABEL.match(text)
     return bool(prefix and HEADER.fullmatch(prefix["speaker"]))
+
+
+def previous_turn(segments, index):
+    """只有标题可以跨过；中间有匿名发言时也不能继续猜测“你”的指向。"""
+    while (segment := segments.get(index - 1)) is not None:
+        if not is_header(segment.text):
+            return segment
+        index -= 1
 
 
 def sentence_spans(text):
@@ -88,34 +101,60 @@ def shares_text(left, right, size=2):
 
 
 # 否定的作用域是被否决的具体动作。口语询问以及“批不下来”等原因描述不属于禁令。
-DENIAL = re.compile(r"不同意|未(?:通过|同意|批准)|不得|禁止|否决|取消|不要|不用|不再|"
-                    r"不能|不可|不(?!下来|上来|定|确定|仅|但|过|论|管|妨|是)|\b(?:not|never)\s+", re.I)
+DENIAL = re.compile(r"不同意(?!见)|未(?:通过|同意|批准)|不得|禁止|否决|取消|不要|不用|不再(?!调整)|"
+                    r"不能|不可|不(?!再调整|变|同|止|少|低于|超过|限于|下来|上来|定|确定|仅|但|过|论|管|妨|是)|"
+                    r"\b(?:not|never)\s+", re.I)
+# 这些表述能佐证否定改写，但单纯描述现状并不等于禁止执行某项任务。
+UNCHANGED = re.compile(r"(?:没有|并未|未|无|不再)(?:调整|改变|变动|变化)|保持不变|不变|维持原状|照旧")
+WEAK_NEGATIVE = re.compile(r"没有|不是|并未|未(?!来|必)|无(?!论|疑)")
 CLAUSE = re.compile(r"[，,。；;！？!?\n]+")
 
 
 def loses_negation(claim, context):
     def parts(text):
         text = re.sub(r"(.)不\1", r"是否\1", text).replace("有没有", "是否有")
+        text = text.replace("当成", "当作").replace("已经", "已").replace("的", "")
+        previous = ""
         for part in CLAUSE.split(text):
+            part = PREFIX.sub("", part).strip()
+            if not part:
+                continue
+            state = UNCHANGED.search(part)
             if m := DENIAL.search(part):
                 target = (part[m.end():] or part[:m.start()]).strip(" 。了")
                 if target in ("做", "进行", "执行"):
                     target = re.sub(r"^(?:不过|但是|但)", "", part[:m.start()]) or target
-                # “不做抽奖”和“决定增加抽奖”可按共同的否决对象核对。
-                obj = re.sub(r"^(?:采用|做|开放|购买|承诺|举办)", "", target)
-                yield obj or target, True
-            elif part:
-                yield part, False
+                obj = re.sub(r"^(?:采用|做|开放|购买|承诺|举办|提供)", "", target)
+                yield obj or target, "negative"
+            elif state:
+                # “日程没有调整”不能支撑“经费不变”；省略主语时承接上一个子句。
+                topic = (part[:state.start()] + part[state.end():]).strip() or previous
+                yield topic, "unchanged"
+            elif m := WEAK_NEGATIVE.search(part):
+                yield part[m.end():] or part[:m.start()], "negative"
+            else:
+                yield part, "positive"
+            previous = part
 
     source = list(parts(context))
-    for wording, negative in parts(claim):
-        if negative:
-            if not any(sign and target and (target in wording or wording in target)
-                       for target, sign in source):
+    targets = [target for target, kind in source if kind == "negative" and target]
+    affirmative = [target for target, kind in source if kind == "positive"]
+    stable = [topic for topic, kind in source if kind == "unchanged"]
+    for wording, kind in parts(claim):
+        if kind == "unchanged":
+            if not any(not t or not wording or t == wording or shares_text(t, wording) for t in stable):
                 return True
-        elif any(sign and target and (target in wording or wording in target) for target, sign in source):
-            if not any(not sign and wording in target for target, sign in source):
+        elif kind == "negative":
+            if any(target in wording or wording in target for target in targets):
+                continue
+            # 同一对象已有明确肯定原话时，不借用另一个对象的否定。
+            if any(wording in t for t in affirmative) or not any(shares_text(wording, t) for t in targets):
                 return True
+        elif (re.search(r"调整|变更|改变|发生变化|上调|下调", wording) and any(shares_text(t, wording) for t in stable)
+              and not any(wording in t for t in affirmative)):
+            return True
+        elif any(t in wording or wording in t for t in targets) and not any(wording in t for t in affirmative):
+            return True
     return False
 
 

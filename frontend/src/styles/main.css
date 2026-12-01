@@ -214,13 +214,13 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .draft-status.changed i { background: #be8e23; }
 .work-grid { display: grid; grid-template-columns: minmax(0, 58fr) minmax(0, 42fr); gap: 1.1rem; align-items: start; }
 .editor-section, .transcript-pane { min-width: 0; padding: clamp(1rem, 2vw, 1.55rem); }
-.editor-section + .editor-section, .entry + .entry, .audit-entry { border-top: 1px solid var(--line); }
+.editor-section + .editor-section, .entry + .entry { border-top: 1px solid var(--line); }
 .editor-section > textarea, .editor-section > .meta { margin-top: .7rem; }
 .entry {
   margin-top: .7rem; padding: .85rem; background: #fffefa; border: 1px solid var(--line); border-radius: 4px;
 }
-.active-entry, .summary-fallback { outline: 2px solid #c69632; outline-offset: -2px; background: var(--source-wash); }
-.active-entry textarea { background: var(--source-highlight); }
+.active-entry, .summary-fallback { outline: 2px solid #c69632; outline-offset: -2px; }
+.summary-fallback:not(:has(> textarea)) { background: var(--source-wash); }
 .entry-actions { display: flex; align-items: center; gap: .2rem; flex-wrap: wrap; margin-left: auto; }
 .entry-actions button { min-height: 2rem; }
 .read-content { margin: .75rem 0 .35rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.85; }
@@ -237,6 +237,7 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .meeting-fields > label { margin-top: .8rem; }
 .meeting-fields .field-error { display: block; margin-top: .25rem; }
 [aria-invalid="true"] { border: 2px solid #a53b32; background: #fff6f2; }
+.editor textarea[aria-invalid="true"] { background: #fffefa; }
 :is(input, textarea, select, button)[aria-invalid="true"]:focus {
   outline: none; border-color: #a53b32; box-shadow: 0 0 0 2px rgb(165 59 50 / 18%);
 }
@@ -267,7 +268,13 @@ button.source-chip[aria-pressed="true"], button.source-chip[aria-pressed="true"]
 .picking .segment { cursor: pointer; }
 .picking .segment:hover, .picking .segment:focus { background: #e6eddf; }
 mark { background: var(--source-highlight); color: #382b0e; }
-.audit-entry { padding: 1rem 0; }
+.audit-history { display: grid; gap: .85rem; }
+.audit-entry { padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .4rem; background: #fffefa; }
+.audit-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .7rem; }
+.audit-heading .tag { font-weight: 650; }
+.audit-heading time { font-variant-numeric: tabular-nums; }
+.audit-heading > span { margin-left: auto; }
+.audit-entry > .meta { margin-top: .5rem; }
 .audit-groups { display: grid; gap: .8rem; margin: .65rem 0; overflow-wrap: anywhere; }
 .audit-groups dt { font-weight: 650; }
 .audit-groups dd { margin: .2rem 0 0; }

@@ -41,6 +41,13 @@ def chinese_number(value):
     value = value.replace("两", "二").replace("〇", "零")
     if value.isascii() and value.isdigit():
         return int(value)
+    if "千" in value or "百" in value:
+        # 有明确数位才换算；“一千二”之类省略单位的口语保留原话。
+        match = re.fullmatch(r"(?:([一二三四五六七八九])千)?(?:零?([一二三四五六七八九])百)?"
+                             r"(?:零?([一二三四五六七八九])十)?(?:零?([一二三四五六七八九]))?", value)
+        if match and not re.search(r"[百千][一二三四五六七八九]$", value):
+            return sum(digits.index(ch) * unit for ch, unit in zip(match.groups(), (1000, 100, 10, 1)) if ch)
+        return None
     if "十" in value:
         tens, _, units = value.partition("十")
         if tens in ("", *digits) and units in ("", *digits):
@@ -90,7 +97,9 @@ def comparable(text, meeting_date=None):
         number = chinese_number(match[0])
         return str(number) if number is not None else match[0]
 
-    text = re.sub(QUANTITIES, normalize_quantity, text)
+    # “上限设成六十，满员后……”省略了量词，仍需与模型给出的 60 严格比较。
+    bare_quantity = r"[零〇一二两三四五六七八九]*[十百千][零〇一二两三四五六七八九十百千]*(?=[，,。；;！!?？\s]|是|仅|为|$)"
+    text = re.sub(QUANTITIES + "|" + bare_quantity, normalize_quantity, text)
     text = re.sub(r"[这本]周(?=[一二三四五六日天])", "周", text)
     if meeting_date:
         text = re.sub(fr"(?<!\d){meeting_date.year}年", "", text)
