@@ -26,7 +26,7 @@ MISSING = {"tbd": "待确认", "unmentioned": "未提及"}
 STATUS = {"open": "未完成", "done": "已完成"}
 HEADINGS = ("一、会议摘要", "二、已确定结论", "三、行动项清单", "四、待确认事项")
 SUMMARY_HEADING = re.compile(r"^(本次会议主要讨论|核心结论(?:概况)?|行动待办|其他重要信息)(?:[（(][^）)]*[）)])?\s*[：:]\s*(.*)")
-ACTION_HEADERS = ("序号", "任务内容", "负责人", "截止时间", "状态", "置信度", "确认方式", "来源句号", "原文依据摘录")
+ACTION_HEADERS = ("序号", "任务内容", "负责人", "截止时间", "状态", "置信度", "确认方式", "来源段号", "原文依据摘录")
 FOREST, MINT, LINE = "073E32", "E2F0EA", "CBDAD2"
 FONT = "微软雅黑"
 
@@ -63,7 +63,7 @@ def summary_sections(summary):
 
 def location(refs):
     numbers = sorted({r.segment_index + 1 for r in refs})
-    return "第 " + "、".join(map(str, numbers)) + " 句" if numbers else "无"
+    return "第 " + "、".join(map(str, numbers)) + " 段" if numbers else "无"
 
 
 def assignment(item):
@@ -312,7 +312,7 @@ def spreadsheet(meeting, minutes, meta, summary):
     sheet("摘要", ("字段", "内容"), (22, 86), overview)
     rows = [(n, i.content, f"{i.confidence}%", CONFIRMATION[i.confirmation_source], location(i.source_refs),
              excerpt(i.source_refs)) for n, i in enumerate(minutes.conclusions, 1)]
-    sheet("已确定结论", ("序号", "结论内容", "置信度", "确认方式", "来源句号", "原文依据摘录"),
+    sheet("已确定结论", ("序号", "结论内容", "置信度", "确认方式", "来源段号", "原文依据摘录"),
           (8, 46, 12, 14, 16, 54), rows)
     rows = [(n, i.content, *assignment(i), f"{i.confidence}%", CONFIRMATION[i.confirmation_source],
              location(i.source_refs), excerpt(i.source_refs)) for n, i in enumerate(minutes.action_items, 1)]
@@ -320,7 +320,7 @@ def spreadsheet(meeting, minutes, meta, summary):
     rows = [(n, KINDS[i.item_type], i.content, *(assignment(i) if i.item_type == "action_item" else ("", "", "")),
              f"{i.confidence}%", location(i.source_refs), excerpt(i.source_refs))
             for n, i in enumerate(minutes.pending_items, 1)]
-    sheet("待确认事项", ("序号", "类型", "事项内容", "负责人", "截止时间", "状态", "置信度", "来源句号", "原文依据摘录"),
+    sheet("待确认事项", ("序号", "类型", "事项内容", "负责人", "截止时间", "状态", "置信度", "来源段号", "原文依据摘录"),
           (8, 16, 46, 12, 22, 12, 12, 16, 54), rows)
     stream = BytesIO()
     book.save(stream)

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { Kind, Ref as Source } from '../types/stage1'
-import { actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, syncSummaryHeaders, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { summaryFragments } from '../utils/codepoint'
 import { ask } from '../utils/decisions'
 import SourceChips from './SourceChips.vue'
 
 const draft = defineModel<MinutesDraft>({ required: true })
-const props = defineProps<{ busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target }>()
+const props = defineProps<{ savedSummary: string; busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target }>()
 const emit = defineEmits<{
   show: [link: ActiveSource]; bind: [key: Target]; resetLink: [key: Target]
   corrected: [key: Target]; invalid: [key: Target]
@@ -26,8 +26,8 @@ function rowFor(key: Target) { return draft.value.rows.find(row => row.id === ke
 function enter(key: Target) {
   if (undo.has(key)) return
   if (key === 'summary') {
-    const text = draft.value.summary, refs = [...draft.value.summary_source_refs]
-    undo.set(key, () => { draft.value.summary = text; draft.value.summary_source_refs = refs })
+    const text = draft.value.summary, refs = [...draft.value.summary_source_refs], saved = props.savedSummary
+    undo.set(key, () => { draft.value.summary = syncSummaryHeaders(text, saved, props.savedSummary); draft.value.summary_source_refs = refs })
   } else {
     const row = rowFor(key)
     if (!row) return
@@ -55,8 +55,8 @@ function reset(key: Target) {
   emit('corrected', key)
   emit('resetLink', key)
 }
-function confirm(key: Target) {
-  if (!confirmDraftEntry(draft.value, key, fresh)) { emit('invalid', key); return }
+function confirm(key: Target, keepPending = false) {
+  if (!confirmDraftEntry(draft.value, key, fresh, keepPending)) { emit('invalid', key); return }
   reset(key)
 }
 function cancel(key: Target) {
@@ -125,6 +125,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
             <template v-if="undo.has(row.id)">
               <button v-if="!fresh.has(row.id)" class="quiet delete" @click="remove(row)">删除</button>
               <button class="quiet" @click="cancel(row.id)">取消</button>
+              <button v-if="!fresh.has(row.id) && row.confirmation_source === 'unconfirmed'" @click="confirm(row.id, true)">保留待确认</button>
             </template>
             <button v-else class="quiet" @click="locate(row.id)">编辑</button>
             <button v-if="undo.has(row.id) || row.confirmation_source !== 'manual_confirmed'" @click="confirm(row.id)">确认</button>

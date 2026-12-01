@@ -17,7 +17,7 @@ const display = computed(() => meetingTime({ meeting_date: date.value, meeting_h
 function position() {
   if (!open.value || !field.value || !panel.value) return
   const box = field.value.getBoundingClientRect(), popup = panel.value
-  popup.style.maxHeight = Math.max(180, window.innerHeight - box.bottom - 12) + 'px'
+  popup.style.maxHeight = Math.max(0, window.innerHeight - box.bottom - 12) + 'px'
   popup.style.left = Math.max(8, Math.min(box.left, window.innerWidth - popup.offsetWidth - 8)) + 'px'
   popup.style.top = (box.bottom + 4) + 'px'
 }
@@ -114,24 +114,26 @@ onBeforeUnmount(stopTracking)
         <input ref="hourInput" v-model="hourText" aria-label="会议整点" placeholder="选择整点"
           @focus="tab = 'hour'" @click="tab = 'hour'" @input="hint = ''" @keydown.enter.prevent="confirm" />
       </div>
-      <template v-if="tab === 'date'">
-        <div class="month-nav">
-          <button type="button" aria-label="上一年" @click="navigate(-12)">«</button>
-          <button type="button" aria-label="上一月" @click="navigate(-1)">‹</button>
-          <strong aria-live="polite">{{ month.getFullYear() }} 年 {{ month.getMonth() + 1 }} 月</strong>
-          <button type="button" aria-label="下一月" @click="navigate(1)">›</button>
-          <button type="button" aria-label="下一年" @click="navigate(12)">»</button>
+      <div class="picker-body">
+        <template v-if="tab === 'date'">
+          <div class="month-nav">
+            <button type="button" aria-label="上一年" @click="navigate(-12)">«</button>
+            <button type="button" aria-label="上一月" @click="navigate(-1)">‹</button>
+            <strong aria-live="polite">{{ month.getFullYear() }} 年 {{ month.getMonth() + 1 }} 月</strong>
+            <button type="button" aria-label="下一月" @click="navigate(1)">›</button>
+            <button type="button" aria-label="下一年" @click="navigate(12)">»</button>
+          </div>
+          <div class="calendar-grid">
+            <span v-for="weekday in '日一二三四五六'" :key="weekday">{{ weekday }}</span>
+            <button v-for="day in days" :key="day.value" type="button" :class="{ adjacent: !day.inMonth }"
+              :aria-label="day.value" :aria-pressed="dateText === day.value" :disabled="!parseMeetingDate(day.value)"
+              @click="pickDate(day.value)">{{ day.day }}</button>
+          </div>
+        </template>
+        <div v-else class="hours-grid">
+          <button v-for="value in hours" :key="value" type="button" :aria-pressed="value === parseMeetingHour(hourText)"
+            @click="hourText = value; hint = ''">{{ value }}</button>
         </div>
-        <div class="calendar-grid">
-          <span v-for="weekday in '日一二三四五六'" :key="weekday">{{ weekday }}</span>
-          <button v-for="day in days" :key="day.value" type="button" :class="{ adjacent: !day.inMonth }"
-            :aria-label="day.value" :aria-pressed="dateText === day.value" :disabled="!parseMeetingDate(day.value)"
-            @click="pickDate(day.value)">{{ day.day }}</button>
-        </div>
-      </template>
-      <div v-else class="hours-grid">
-        <button v-for="value in hours" :key="value" type="button" :aria-pressed="value === parseMeetingHour(hourText)"
-          @click="hourText = value; hint = ''">{{ value }}</button>
       </div>
       <p v-if="hint" class="field-error" role="alert">{{ hint }}</p>
       <div class="picker-actions"><button type="button" class="quiet" @click="now">此刻</button>
@@ -145,8 +147,11 @@ onBeforeUnmount(stopTracking)
 .hour-field { display: flex; align-items: center; position: relative; }
 .hour-trigger { width: 100%; min-height: 2.55rem; justify-content: flex-start; gap: .6rem; padding-right: 2.5rem; background: #fffefa; }
 .hour-clear { position: absolute; right: .35rem; min-height: 1.9rem; width: 1.9rem; padding: 0; background: transparent; border: 0; }
-.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow-y: auto; overscroll-behavior-y: contain;
+.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow: hidden;
   padding: .7rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--ink); background: var(--paper); box-shadow: 0 6px 22px #173d3329; }
+.hour-panel:popover-open { display: flex; flex-direction: column; height: 24.5rem; }
+.picker-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.picker-inputs, .picker-actions, .hour-panel .field-error { flex: none; }
 .picker-inputs { display: grid; grid-template-columns: 1.2fr 1fr; gap: .55rem; }
 .picker-inputs input { min-height: 2rem; padding: .35rem .55rem; font-size: .85rem; }
 .month-nav, .picker-actions { display: flex; align-items: center; gap: .15rem; }

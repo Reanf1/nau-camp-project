@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { parse } from 'vue/compiler-sfc'
 import { codepoints, highlightSegment, segmentRef, summaryFragments } from '../src/utils/codepoint.ts'
-import { actionFieldText, beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, newItem, serverTarget, summarySource, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
+import { actionFieldText, beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, meetingSummary, newItem, serverTarget, summarySource, syncSummaryHeaders, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
 
 import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
 import { exportFilename } from '../src/utils/exportFilename.ts'
@@ -172,6 +174,67 @@ test('此刻按会议时区取当前整点，导入时间用查看者时区保�
 
 const source = { document_id: 3, segment_index: 0, char_start: 5, char_end: 8, quote: '甲与乙', match_level: 'exact' }
 
+test('保留待确认校验空白，保留编辑字段和出处，保存时不会请求转正', () => {
+  const base = fixture(), draft = draftFrom(base), row = draft.rows.find(item => item.id === 12), fresh = new Set()
+  row.content = '   '
+  assert.equal(confirmDraftEntry(draft, row.id, fresh, true), false)
+  Object.assign(row, { content: '核实预算', owner: ' 李航 ', due_time_display: ' 周五 ', status: 'done', source_refs: [source] })
+  assert.equal(confirmDraftEntry(draft, row.id, fresh, true), true)
+  assert.ok(groupedRows(draft)[2].rows.includes(row))
+  assert.deepEqual([row.confirmation_source, row.confidence, row.review_hint], ['unconfirmed', 83, '建议优先检查'])
+  assert.deepEqual(buildSubmission(base, draft).patch.items, [
+    { id: 12, content: '核实预算', owner: '李航', due_time_display: '周五', status: 'done', source_refs: [source] },
+  ])
+  assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
+  assert.equal(buildSubmission(base, draft).patch.items[0].confirm, true)
+  const local = newItem('action_item', -1, true)
+  draft.rows.push(local)
+  fresh.add(local.id)
+  local.content = '本地待确认事项'
+  confirmDraftEntry(draft, local.id, fresh)
+  local.content = '只改文案'
+  confirmDraftEntry(draft, local.id, fresh, true)
+  assert.equal(buildSubmission(base, draft).patch.items[1].confirmation_source, 'unconfirmed')
+})
+
+test('更新会议主题和整点只替换匹配的头两行，保留草稿、换行符和正文中的旧主题', () => {
+  const next = { title: '例会 $&', meeting_date: '2026-12-03', meeting_hour: '00:00' }
+  const header = '会议主题：筹备会\r\n会议时间：2026-12-01 08:00'
+  const newHeader = '会议主题：例会 $&\r\n会议时间：2026-12-03 00:00'
+  const body = '\r\n正文：筹备会\r\n会议主题：筹备会\r\n'
+  const base = { ...fixture(), summary: header + body }, draft = draftFrom(base)
+  const previous = base.summary
+  base.summary = meetingSummary(base.summary, next)
+  draft.summary = syncSummaryHeaders(draft.summary, previous, base.summary)
+  assert.equal(draft.summary, newHeader + body)
+  assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
+  for (const [edited, expected] of [
+    ['会议主题：手写主题\r\n会议时间：2026-12-01 08:00', '会议主题：手写主题\r\n会议时间：2026-12-03 00:00'],
+    ['会议主题：筹备会\r\n会议时间：另行通知', '会议主题：例会 $&\r\n会议时间：另行通知'],
+    ['完全手写的摘要', '完全手写的摘要'],
+  ]) {
+    draft.summary = syncSummaryHeaders(edited + body, previous, base.summary)
+    assert.equal(buildSubmission(base, draft).patch.summary, expected + body)
+  }
+  assert.equal(meetingSummary('会议主题：独立的手写标题\n预算另议', next), '会议主题：独立的手写标题\n预算另议')
+  assert.equal(meetingSummary('会议主题：过期标题\n会议时间：上周\n备注', next), newHeader.replace('\r\n', '\n') + '\n备注')
+})
+
+test('弹窗操作区和日期面板的上下栏都在中间滚动区之外', () => {
+  // 验证组件结构，实际像素布局在浏览器协同复验时检查。
+  const template = name => parse(readFileSync(new URL('../src/components/' + name + '.vue', import.meta.url), 'utf8')).descriptor.template.ast
+  const elements = node => (node.children ?? []).filter(child => child.tag)
+  const walk = node => [node, ...elements(node).flatMap(walk)]
+  const cssClass = node => node.props?.find(prop => prop.name === 'class')?.value?.content
+  const nodes = walk(template('AppDialog'))
+  const split = nodes.find(node => elements(node).some(child => cssClass(child) === 'dialog-body'))
+  assert.deepEqual(elements(split).map(cssClass), ['dialog-body', 'dialog-actions'])
+  const footer = walk(template('MeetingDialog')).find(node => node.props?.some(prop => prop.name === 'slot' && prop.arg?.content === 'actions'))
+  assert.equal(walk(footer).filter(node => node.tag === 'button').length, 5)
+  const panel = walk(template('DateTimeHourPicker')).find(node => cssClass(node) === 'hour-panel')
+  assert.deepEqual(elements(panel).map(cssClass), ['picker-inputs', 'picker-body', 'field-error', 'picker-actions'])
+})
+
 test('摘要和卡片按原文版本及句号去重，保留精确切片和摘要锚点，旧稿不会误报修改', () => {
   const refs = [
     { ...source, anchor_texts: ['甲', '甲'] }, { ...source, anchor_texts: ['乙', '甲', ' '] },
@@ -260,6 +323,41 @@ test('错误提示不带业务码、排查编号或英文异常，保留有意�
 
 const audit = (action, before_json, after_json) => auditChanges({ action, before_json, after_json })
 
+test('栏目首次填充和最后一项清空都只记一次系统同步，预览和历史一致', () => {
+  const summary = '会议主题：例会\n会议时间：2026-12-01 08:00\n本次会议主要讨论：预算\n核心结论（共 0 项）：暂无已确认结论。\n行动待办（共 0 项，另有 0 项待确认）：暂无已确认行动项。'
+  const empty = { ...fixture(), summary, conclusions: [], action_items: [], pending_items: [],
+    summary_source_refs: [{ ...source, anchor_texts: ['预算'] }] }
+  const actionRef = { ...source, segment_index: 1 }
+  const filled = { ...empty,
+    summary: summary.replace('0 项）：暂无已确认结论。', '1 项）：采用草案。').replace('0 项，另有 0 项待确认）：暂无已确认行动项。', '1 项，另有 0 项待确认）：李航通知参会。'),
+    conclusions: [{ ...newItem('conclusion', 40), content: '采用草案。', source_refs: [source] }],
+    action_items: [{ ...newItem('action_item', 41), content: '我通知参会。', owner: '李航', owner_status: 'explicit', source_refs: [actionRef] }],
+    summary_source_refs: [{ ...source, anchor_texts: ['预算', '采用草案'] }, { ...actionRef, anchor_texts: ['李航通知参会'] }],
+  }
+  const notes = { title: '会议摘要', items: ['系统自动同步核心结论摘要', '系统自动同步行动待办摘要'] }
+  for (const [before, after] of [[empty, filled], [filled, empty]]) {
+    const draft = draftFrom(before)
+    draft.rows = draftFrom(after).rows
+    const history = audit('edit', before, after)
+    assert.deepEqual(history[0], notes)
+    assert.deepEqual(draftChanges(before, draft), history)
+  }
+  // 用户另加一段、手改同段定位，或主动解绑已有出处，都要保留这一笔。
+  const extra = { ...source, segment_index: 5, match_level: 'manual' }
+  assert.deepEqual(audit('edit', empty, { ...filled, summary_source_refs: [...filled.summary_source_refs, extra] })[0].items,
+    [...notes.items, '新增出处：第 6 段'])
+  assert.deepEqual(audit('edit', filled, { ...empty, summary_source_refs: [] })[0].items,
+    [...notes.items, '移除出处：第 1 段'])
+  assert.deepEqual(audit('edit', empty, { ...filled, summary_source_refs: [{ ...filled.summary_source_refs[0], char_end: 12 }] })[0].items,
+    [...notes.items, '调整出处定位：第 1 段'])
+  for (const manual of [filled.summary.replace('采用草案。', '已手动改写。'), filled.summary.replace('讨论：预算', '讨论：年会预算')]) {
+    const items = audit('edit', empty, { ...filled, summary: manual })[0].items
+    assert.ok(items.some(note => note.includes(' → ')))
+    assert.ok(items.includes('新增出处：第 2 段'))
+    assert.ok(items.every(note => !note.includes('系统自动同步')))
+  }
+})
+
 test('主题修改按主题、整点和参会人逐字段对比，忽略未改的字段及保存时间', () => {
   const before = { title: '例会', meeting_date: '2026-11-30', meeting_hour: '15:00', participants: [] }
   const after = { ...before, title: '筹备例会', meeting_hour: '14:00', participants: ['李航'] }
@@ -283,11 +381,11 @@ test('同一卡片的确认、字段与出处合在一组，两种人工确认�
   after.conclusions.push({ ...newItem('conclusion', 90), content: '定在周一' })
   after.pending_items.shift()
   assert.deepEqual(audit('edit', before, after), [
-    { title: '会议摘要', items: ['正文：筹备会 → 新摘要', '新增出处：第 1 句'] },
+    { title: '会议摘要', items: ['正文：筹备会 → 新摘要', '新增出处：第 1 段'] },
     { title: '已确定结论 1', items: ['转为人工确认'] },
     { title: '已确定结论 2', items: ['新增卡片：定在周一'] },
     { title: '行动项 2', items: ['从待确认行动项移入行动项清单，并转为人工确认', '负责人：未提及 → 李航',
-      '截止时间：未提及 → 2026-12-04 12:00', '新增出处：第 1 句'] },
+      '截止时间：未提及 → 2026-12-04 12:00', '新增出处：第 1 段'] },
     { title: '待确认议题 1', items: ['删除卡片：讨论预算'] },
   ])
 })
@@ -300,18 +398,18 @@ test('没有发生人工确认时，单独变更的置信度及核对提醒继�
   ])
 })
 
-test('出处按文档和句号增量对比，新增、移除、换句和调整定位只列相关句号', () => {
+test('出处按文档和段号增量对比，新增、移除、换句和调整定位只列相关段号', () => {
   const ref = n => ({ ...source, segment_index: n - 1, quote: '这段完整引文不应出现在修改记录里。'.repeat(30) })
   const refs = (before, after) => audit('edit', { summary_source_refs: before }, { summary_source_refs: after })
   const summary = (...items) => [{ title: '会议摘要', items }]
   const [a, b, c, d] = [5, 6, 8, 10].map(ref)
-  assert.deepEqual(refs([d], [c, d, a, c]), summary('新增出处：第 5、8 句'))
-  assert.deepEqual(refs([d, b], [d]), summary('移除出处：第 6 句'))
-  assert.deepEqual(refs([d, b], [d, a]), summary('出处变更：新增第 5 句，移除第 6 句'))
-  assert.deepEqual(refs([b, d], [d, { ...b, char_end: 12 }]), summary('调整出处定位：第 6 句'))
-  assert.deepEqual(refs([b], [{ ...b, document_id: 9 }]), summary('出处变更：新增第 6 句，移除第 6 句（来自不同原文）'))
+  assert.deepEqual(refs([d], [c, d, a, c]), summary('新增出处：第 5、8 段'))
+  assert.deepEqual(refs([d, b], [d]), summary('移除出处：第 6 段'))
+  assert.deepEqual(refs([d, b], [d, a]), summary('出处变更：新增第 5 段，移除第 6 段'))
+  assert.deepEqual(refs([b, d], [d, { ...b, char_end: 12 }]), summary('调整出处定位：第 6 段'))
+  assert.deepEqual(refs([b], [{ ...b, document_id: 9 }]), summary('出处变更：新增第 6 段，移除第 6 段（来自不同原文）'))
   assert.deepEqual(refs([a, b], [b, b, a]), [])
-  assert.deepEqual(refs([a], [{ ...a, anchor_texts: ['新子句'] }]), summary('调整对应的摘要子句：第 5 句'))
+  assert.deepEqual(refs([a], [{ ...a, anchor_texts: ['新子句'] }]), summary('调整对应的摘要子句：第 5 段'))
   assert.deepEqual(refs([{ ...a, anchor_texts: ['甲', '乙'] }], [{ ...a, anchor_texts: ['乙', '甲'] }]), [])
 })
 
@@ -377,7 +475,7 @@ test('本次修改按摘要行和卡片列出草稿中的增删、确认和字�
   draft.rows = draft.rows.filter(row => row.id !== 41)
   draft.rows.push({ ...newItem('conclusion', -1), content: '现场报名' })
   assert.deepEqual(draftChanges(base, draft), [
-    { title: '会议摘要', items: ['会议主题：筹备会 → 动员会', '新增出处：第 1 句'] },
+    { title: '会议摘要', items: ['会议主题：筹备会 → 动员会', '新增出处：第 1 段'] },
     { title: '已确定结论 1', items: ['新增卡片：现场报名'] },
     { title: '行动项 2', items: ['从待确认行动项移入行动项清单，并转为人工确认', '负责人：未提及 → 赵宁'] },
     { title: '已确定结论 1', items: ['删除卡片：采用草案'] },

@@ -90,12 +90,24 @@ def test_metadata_edit_audit_and_participant_extraction(client):
     assert "本次会议主要讨论：" in saved["summary"] and "行动待办（共 1 项，另有 0 项待确认）：" in saved["summary"]
     before = data(client.get(url))
     assert before["participants"] == ["李航", "陈晨"]
+    audit_count = len(data(client.get(url + "/audit-logs")))
     after = data(client.patch(url, json={"title":"  校内活动  ", "meeting_date":"2027-01-01",
                                          "meeting_hour":"00:00", "participants":["王悦", "王悦"]}))
     assert (after["title"], after["participants"]) == ("校内活动", ["王悦"])
     log = data(client.get(url+"/audit-logs"))[0]
     assert (log["biz_type"], log["biz_id"], log["action"]) == ("meeting", mid, "update_meeting")
     assert (log["before_json"], log["after_json"]) == (before, after)
+    assert len(data(client.get(url + "/audit-logs"))) == audit_count + 1
+    refreshed = data(client.get(url + "/minutes"))
+    assert refreshed["summary"].split("\n", 2) == [
+        "会议主题：校内活动", "会议时间：2027-01-01 00:00", saved["summary"].split("\n", 2)[2]]
+    assert refreshed["summary_source_refs"] == saved["summary_source_refs"]
+    assert refreshed["revision_no"] == saved["revision_no"]
+    # 原本打开的草稿仍可按旧版本号保存。
+    custom = "人工摘要\n会议时间：另行通知"
+    data(client.patch(f"/api/v1/minutes/{saved['id']}", json={"revision_no": saved["revision_no"], "summary": custom}))
+    data(client.patch(url, json={"title": "新标题"}))
+    assert data(client.get(url + "/minutes"))["summary"] == custom
     for patch in ({"title":" "}, {"meeting_date":None}, {"meeting_hour":"4:00"}, {"participants":None}):
         err(client.patch(url, json=patch), 422, 42200)
     out = data(gen(client, mid, mode="regenerate", confirm_overwrite=True))
@@ -103,6 +115,19 @@ def test_metadata_edit_audit_and_participant_extraction(client):
     assert data(client.get(url))["participants"] == ["王悦"]
     data(client.delete(url))
     err(client.patch(url, json={"meeting_hour":"23:00"}), 404, 40401)
+
+
+@pytest.mark.parametrize("summary,patch", [
+    ("会议主题：人工标题\n讨论记录", {"meeting_hour": "09:00"}),
+    ("会议主题：人工标题\n会议时间：手写时间\n讨论记录", {"title": METADATA["title"], "participants": ["王悦"]}),
+])
+def test_meeting_edit_preserves_summary_without_matching_headers_or_actual_change(client, summary, patch):
+    mid = create(client, "下周议程待定。")["id"]
+    saved = data(gen(client, mid))
+    edited = data(client.patch(f"/api/v1/minutes/{saved['id']}", json={
+        "revision_no": saved["revision_no"], "summary": summary}))
+    data(client.patch(f"{BASE}/{mid}", json=patch))
+    assert data(client.get(f"{BASE}/{mid}/minutes")) == edited
 
 
 def test_spoken_assignments_and_decisions(client):
@@ -255,7 +280,7 @@ def test_p1_08_09_edit_exports_restart(client, config):
     assert book.sheetnames == ["摘要","已确定结论","行动项","待确认事项"]
     rows = list(book["行动项"].values)
     assert rows[0] == ACTION_HEADERS and len(rows) == 2
-    assert rows[1][2:4] == ("未提及","未提及") and rows[1][7] == "第 1 句"
+    assert rows[1][2:4] == ("未提及","未提及") and rows[1][7] == "第 1 段"
     assert rows[1][8] == a["source_refs"][0]["quote"]
     assert book["待确认事项"]["C2"].value == "人工议题"
 
@@ -336,7 +361,7 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     saved = data(client.patch(url, json={"revision_no":1, "items":[{"item_type":"action_item",
                       "content":"联系场地", "owner":"李航", "due_time_display":"2026-12-04"}]}))
     task, manual = saved["action_items"]
-    expected_headers = ("序号","任务内容","负责人","截止时间","状态","置信度","确认方式","来源句号","原文依据摘录")
+    expected_headers = ("序号","任务内容","负责人","截止时间","状态","置信度","确认方式","来源段号","原文依据摘录")
     expected_values = [task["content"], "赵宁", "2026-12-02 17:00", "未完成", "94%", "AI确认"]
     manual_values = [manual["content"], "李航", "2026-12-04", "未完成", "100%", "人工确认"]
     def download(fmt):
@@ -352,7 +377,7 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     assert md.startswith("# 活动筹备会\n") and "- 会议时间：2026-12-01 09:00" in md
     assert "| 序号 | 任务内容 | 负责人 | 截止时间 | 状态 | 确认与出处 |" in md
     assert " | ".join(expected_values[:4]) in md and " | ".join(manual_values[:4]) in md
-    assert "AI确认 · 置信度 94% · 第 1 句" in md and "人工确认 · 置信度 100%" in md
+    assert "AI确认 · 置信度 94% · 第 1 段" in md and "人工确认 · 置信度 100%" in md
     assert "## 四、待确认事项" in md and "【待确认议题】" in md and "置信度 72%" in md and "> 原文依据：「" in md
     assert md.count("会议时间：") == 1 and all(t not in md for t in ("<br>", "原文 #", "纪要版本"))
 
@@ -364,7 +389,7 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     for row, values in zip(actions.rows[1:], [expected_values, manual_values]):
         assert cells(row)[1:4] == values[:3]
         assert all(value in cells(row)[4] for value in values[3:])
-    assert "第 1 句" in cells(actions.rows[1])[4]
+    assert "第 1 段" in cells(actions.rows[1])[4]
     assert not actions.autofit
     assert actions.rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
     shade = actions.cell(0, 0)._tc.tcPr.find(qn("w:shd"))
@@ -378,21 +403,21 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     assert [fonts.get(qn("w:" + name)) for name in ("ascii","hAnsi","eastAsia")] == ["微软雅黑"] * 3
     assert str(word.styles["Title"].font.color.rgb) == "073E32"
     assert any(p.text.startswith("原文依据：「") and p.paragraph_format.left_indent > Cm(0) for p in word.paragraphs)
-    assert any("待确认 · 置信度 72% · 出处：第 2 句" in p.text for p in word.paragraphs)
+    assert any("待确认 · 置信度 72% · 出处：第 2 段" in p.text for p in word.paragraphs)
 
     book = load_workbook(BytesIO(download("xlsx")))
     summary = dict(list(book["摘要"].values)[1:])
     assert summary["会议时间"] == "2026-12-01 09:00"
     assert {"本次会议主要讨论", "核心结论", "行动待办", "其他重要信息", "参考出处", "原文依据摘录"} <= summary.keys()
     assert "纪要版本" not in summary and "摘要" not in summary
-    assert list(book["已确定结论"].values)[0] == ("序号","结论内容","置信度","确认方式","来源句号","原文依据摘录")
+    assert list(book["已确定结论"].values)[0] == ("序号","结论内容","置信度","确认方式","来源段号","原文依据摘录")
     pending = list(book["待确认事项"].values)
-    assert pending[0] == ("序号","类型","事项内容","负责人","截止时间","状态","置信度","来源句号","原文依据摘录")
-    assert pending[1][1] == "待确认议题" and pending[1][3:8] == (None, None, None, "72%", "第 2 句")
+    assert pending[0] == ("序号","类型","事项内容","负责人","截止时间","状态","置信度","来源段号","原文依据摘录")
+    assert pending[1][1] == "待确认议题" and pending[1][3:8] == (None, None, None, "72%", "第 2 段")
     header, first, second = book["行动项"].values
     assert header == expected_headers
     assert list(first[1:7]) == expected_values and list(second[1:7]) == manual_values
-    assert first[7:] == ("第 1 句", task["source_refs"][0]["quote"])
+    assert first[7:] == ("第 1 段", task["source_refs"][0]["quote"])
     for sheet in book:
         assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == sheet.dimensions
         assert sheet["A1"].font.bold and sheet["A1"].fill.fgColor.rgb.endswith("E2F0EA")
@@ -576,20 +601,20 @@ def test_exports_keep_missing_states_multiline_and_human_references(client):
 
     md = download("md").decode()
     assert r"| 核对 A \| B 整理材料 | 待确认 | 待确认 | 已完成 |" in md
-    assert "参考出处：第 1、2 句" in md and "【待确认行动项】另行整理材料" in md
+    assert "参考出处：第 1、2 段" in md and "【待确认行动项】另行整理材料" in md
     assert "负责人：未提及 · 截止时间：未提及 · 状态：未完成" in md
     assert "旧标题" not in md and "旧时间" not in md and "<br>" not in md
     word = Document(BytesIO(download("docx")))
     assert any("已保存模型" == c.text for r in word.tables[0].rows for c in r.cells)
     visible = [p.text for p in word.paragraphs]
-    assert "参考出处：第 1、2 句" in visible and any("第一行\n第二行" in p for p in visible)
+    assert "参考出处：第 1、2 段" in visible and any("第一行\n第二行" in p for p in visible)
     assert any("【待确认行动项】另行整理材料" in p for p in visible)
     last = [c.text for c in word.tables[1].rows[-1].cells]
-    assert last[2:4] == ["待确认","待确认"] and last[4].startswith("已完成\n") and last[4].endswith("第 1、2 句")
+    assert last[2:4] == ["待确认","待确认"] and last[4].startswith("已完成\n") and last[4].endswith("第 1、2 段")
     book = load_workbook(BytesIO(download("xlsx")))
     overview = {r[0].value:r[1] for r in book["摘要"]}
     assert overview["本次会议主要讨论"].value == "第一行\n第二行"
-    assert overview["参考出处"].value == "第 1、2 句"
+    assert overview["参考出处"].value == "第 1、2 段"
     sheet = book["摘要"]
     assert sheet.row_dimensions[overview["本次会议主要讨论"].row].height > sheet.row_dimensions[overview["会议时间"].row].height
     assert list(book["行动项"].values)[-1][2:5] == ("待确认","待确认","已完成")

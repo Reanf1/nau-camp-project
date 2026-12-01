@@ -115,7 +115,7 @@ defineExpose({ dirty, busy, save: () => submit('close') })
     </fieldset>
     <p v-if="notice" role="status" class="notice success">{{ notice }}</p>
     <p v-if="failure" role="alert" class="notice error">{{ failure }}</p>
-    <div class="dialog-actions">
+    <template #actions>
       <button :disabled="busy" @click="close">取消</button>
       <button v-if="initial" class="primary" :disabled="busy" @click="submit('close')">保存会议信息</button>
       <template v-else>
@@ -123,6 +123,6 @@ defineExpose({ dirty, busy, save: () => submit('close') })
         <button :disabled="busy || source.reading" @click="submit('open')">仅创建会议</button>
         <button class="primary" :disabled="busy || source.reading" @click="submit('generate')">{{ saving ? '正在创建…' : '创建并生成纪要' }}</button>
       </template>
-    </div>
+    </template>
   </AppDialog>
 </template>

@@ -305,6 +305,41 @@ def action_evidence(c, refs, grounder, people, meeting_date):
     return grounded, dict(owner=owner, owner_status=status, **deadline)
 
 
+def _merge_pending_questions(items, grounder):
+    """先比对未经扩展的引文，再比较议题本身；同段中的不同议题分别保留。"""
+    kept, questions = [], []
+    for item in items:
+        refs = item["source_refs"]
+        if item["item_type"] != "question" or item["confirmation_source"] != "unconfirmed" or not refs:
+            kept.append(item)
+            continue
+        core = folded(comparable(DEFER.sub("", item["content"])))[0]
+        for marker in ("暂不确定", "待确认", "未定", "是否"):
+            core = core.replace(marker, "")
+        if not core:
+            kept.append(item)
+            continue
+        pairs = set(zip(core, core[1:]))
+        segments = {r["segment_index"] for r in refs}
+        for first, first_core, first_pairs, first_segments in questions:
+            if segments != first_segments and not any(grounder.overlaps(first["source_refs"], r) for r in refs):
+                continue
+            if core != first_core:
+                # 连续二字词的 Dice 相似度，避免“待确认”等共有尾词主导判断。
+                if not pairs or 2 * len(pairs & first_pairs) < .75 * (len(pairs) + len(first_pairs)):
+                    continue
+                if not (numbers_supported(core, first_core) and numbers_supported(first_core, core)):
+                    continue
+            first["source_refs"].extend(refs)
+            first["review_hint"] = first["review_hint"] or item["review_hint"]
+            first_segments.update(segments)
+            break
+        else:
+            questions.append((item, core, pairs, segments))
+            kept.append(item)
+    return kept
+
+
 def verify(result, grounder, meeting_date, metadata=None):
     items = []
     people = {s.speaker for s in grounder.segments.values() if s.speaker}
@@ -334,6 +369,9 @@ def verify(result, grounder, meeting_date, metadata=None):
         items.append(dict(item_type=kind, content=content, source_refs=refs, **fields, confidence=confidence,
                           confirmation_source="ai_confirmed" if kind != "question" and confidence >= 85 else "unconfirmed",
                           evidence_status="verified" if grounded else "needs_review", review_hint="建议优先检查" if hint else None))
+    # 一条多处引文的候选可能连接此前分开的两张卡片，合并后再检查交集。
+    while len(merged := _merge_pending_questions(items, grounder)) < len(items):
+        items = merged
     summary, refs = build_summary(result.summary, items, grounder, meeting_date, metadata, people)
     for item in items:
         item["source_refs"] = merge_refs(item["source_refs"], grounder)

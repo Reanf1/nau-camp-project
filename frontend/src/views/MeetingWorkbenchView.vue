@@ -20,7 +20,7 @@ import { ask, askDraft } from '../utils/decisions'
 import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { useDraftGuard } from '../utils/draftGuard'
-import { buildSubmission, draftFrom, emptyMessage, firstEmpty, serverTarget, sourceKey, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
@@ -251,6 +251,12 @@ function pick(source: Source) {
   void show({ target: key, index, source: refs[index] })
 }
 function meetingSaved(value: Meeting) {
+  const previous = meeting.value
+  if (previous && minutes.value?.status === 'saved' && (previous.title !== value.title || meetingTime(previous) !== meetingTime(value))) {
+    const before = minutes.value.summary
+    minutes.value.summary = meetingSummary(before, value)
+    if (draft.value) draft.value.summary = syncSummaryHeaders(draft.value.summary, before, minutes.value.summary)
+  }
   meeting.value = value
   editInfo.value = false
 }
@@ -313,7 +319,7 @@ async function exportFile(format: ExportFormat) {
     <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
     <p v-if="message" class="notice success" role="status">{{ message }}</p>
     <div class="work-grid" :class="{ 'with-save-bar': dirty }">
-      <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :invalid="invalid"
+      <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :saved-summary="minutes.summary" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :invalid="invalid"
         @show="show" @bind="bind" @reset-link="resetLink" @corrected="corrected" @invalid="flagEmpty" />
       <section v-else class="paper empty">
         <div class="document-symbol" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -334,15 +340,15 @@ async function exportFile(format: ExportFormat) {
     <label class="guidance-field">补充提示（选填）
       <textarea v-model="guidance" maxlength="1000" rows="3" placeholder="例如：重点突出预算限制、把海报和报名表拆成独立行动项、留意每位负责人和截止时间…"></textarea>
     </label>
-    <div class="dialog-actions"><button @click="closeRegenerate">取消</button>
-      <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></div>
+    <template #actions><button @click="closeRegenerate">取消</button>
+      <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></template>
   </AppDialog>
   <AppDialog v-if="docEditor" title="编辑原文" @cancel="closeDocument">
     <fieldset :disabled="busy"><TranscriptInput ref="docInput" v-model="docSource" /></fieldset>
     <p v-if="saved || requireConfirm" class="notice amber">保存新版原文后，当前纪要的出处仍指向原版本，可再点击「重新生成」更新纪要。</p>
     <p v-if="docError" class="notice error" role="alert">{{ docError }}</p>
-    <div class="dialog-actions"><button :disabled="busy" @click="closeDocument">取消</button>
-      <button class="primary" :disabled="busy || docSource.reading || !docDirty" @click="saveDocument">保存新版原文</button></div>
+    <template #actions><button :disabled="busy" @click="closeDocument">取消</button>
+      <button class="primary" :disabled="busy || docSource.reading || !docDirty" @click="saveDocument">保存新版原文</button></template>
   </AppDialog>
   <AppDialog v-if="audit === 'draft'" drawer title="本次修改记录" @cancel="audit = null">
     <div class="draft-review">

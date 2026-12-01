@@ -172,11 +172,14 @@ nav a.router-link-active::after, nav a.selected::after {
 .notice.success { background: #dfeadb; color: #2e5536; }
 button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; border: 0; }
 .app-dialog {
-  width: min(37rem, calc(100% - 2rem)); max-height: calc(100dvh - 3rem);
+  width: min(37rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem);
   padding: 1.5rem; border: 1px solid var(--line); border-top: 4px solid var(--ink);
   border-radius: 6px; color: #173d33; background: var(--paper); box-shadow: 0 18px 80px #092e292e;
 }
 .app-dialog.compact { width: min(32rem, calc(100% - 2rem)); }
+.app-dialog[open]:not(.drawer) { display: flex; flex-direction: column; overflow: hidden; }
+.app-dialog > .dialog-head, .app-dialog > .dialog-actions { flex: none; }
+.dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px; margin: -2px; }
 .app-dialog.drawer { margin: 0 0 0 auto; width: min(30rem, 100%); height: 100dvh; max-height: 100dvh; border-radius: 0; }
 .app-dialog.drawer[open]:has(.draft-review) { display: flex; flex-direction: column; }
 .draft-review { flex: 1; overflow-y: auto; }

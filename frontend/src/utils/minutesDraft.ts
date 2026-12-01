@@ -1,4 +1,5 @@
-import type { Confirmation, Item, ItemPatch, Kind, Minutes, MinutesPatch, Presence, Ref } from '../types/stage1'
+import type { Confirmation, Item, ItemPatch, Kind, MeetingFields, Minutes, MinutesPatch, Presence, Ref } from '../types/stage1'
+import { meetingTime } from './meetingForm.ts'
 
 export type Target = 'summary' | number
 export type DraftItem = Pick<Item, 'id' | 'item_type' | 'content' | 'owner' | 'owner_status' | 'due_time_display' | 'due_date_status' | 'status' |
@@ -45,6 +46,22 @@ export function draftFrom(minutes: Minutes): MinutesDraft {
     summary: minutes.summary, summary_source_refs: uniqueSentenceRefs(minutes.summary_source_refs),
     rows: allItems(minutes).map(row => ({ ...row, source_refs: uniqueSentenceRefs(row.source_refs) })),
   }))
+}
+
+type MeetingHeader = Pick<MeetingFields, 'title' | 'meeting_date' | 'meeting_hour'>
+export function meetingSummary(summary: string, meeting: MeetingHeader) {
+  // 和服务端同步相同的一对系统标题，旧稿里的过期值也能更新。
+  return summary.replace(/^会议主题：[^\r\n]*(\r?\n)会议时间：[^\r\n]*/u,
+    (_, newline) => '会议主题：' + meeting.title + newline + '会议时间：' + meetingTime(meeting))
+}
+export function syncSummaryHeaders(summary: string, before: string, after: string) {
+  // 只合入已保存快照中变化的头两行，保留正在编辑的标题、正文以及原换行符。
+  if (before === after) return summary
+  const lines = summary.split(/(\r?\n)/)
+  const old = before.split(/\r?\n/, 2), next = after.split(/\r?\n/, 2)
+  if (lines[0] === old[0]) lines[0] = next[0]
+  if (lines[2] !== undefined && lines[2] === old[1]) lines[2] = next[1]
+  return lines.join('')
 }
 
 export function newItem(kind: Kind, localId: number, pending = kind === 'question'): DraftItem {
@@ -102,13 +119,13 @@ export function firstEmpty(draft: MinutesDraft): Target | undefined {
 }
 
 // 首次确认接纳刚填写的卡片，保留用户所选栏目；再次确认才把待确认事项转正。
-export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<number>) {
+export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<number>, keepPending = false) {
   if (key === 'summary') return Boolean(draft.summary.trim())
   const row = draft.rows.find(item => item.id === key)
   if (!row?.content.trim()) return false
   row.owner = row.owner?.trim() || null
   row.due_time_display = row.due_time_display?.trim() || null
-  if (fresh?.delete(row.id)) return true
+  if (fresh?.delete(row.id) || (keepPending && row.confirmation_source === 'unconfirmed')) return true
   if (row.item_type === 'question') row.item_type = 'conclusion'
   row.confirmation_source = 'manual_confirmed'
   row.confidence = 100

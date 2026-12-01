@@ -258,12 +258,13 @@ def pending_question(text):
     text = " ".join(PREFIX.sub("", text[a:b], count=1) for a, b in sentence_spans(text)).strip()
     text = re.sub(r"^(?:对|嗯|好的?)[，,]\s*", "", text)
     text = re.sub(r"^(?:(?:我(?:们)?|[\u3400-\u9fff]{2,3})?(?:提议|建议)|我(?:这边)?可以(?:先|一起)?)\s*", "是否", text)
-    text = re.sub(r"(?<![不未没待])(?<!没有)(?:(?:会议|大家|我们)?(?:已经?|一致|正式)?(?:决定|敲定|拍板|确定)"
+    text = re.sub(r"(?<![不未没待])(?<!没有)(?<![不未没][作做])(?<!没有[作做])"
+                  r"(?:(?:会议|大家|我们)?(?:已经?|一致|正式)?(?:决定|敲定|拍板|确定)"
                   r"|(?:会议|大家|我们|已经?|一致|正式)通过|通过(?=了|[。；，]|$))了?"
                   r"(?!性|后|前|时(?!间)|才|再)", "", text).strip(" ，,")
     if not text.strip("。！？;； "):
         return "相关事项待确认"
-    if DEFER.search(text) or re.search(r"未定|待确认|是否|暂不定|再讨论|谁来|待.+后|再安排|[？?]", text):
+    if DEFER.search(text) or re.search(r"未定|待确认|是否|暂不定|再讨论|谁来|待.+后|再安排|[作做]决定|[？?]", text):
         return text
     return text.rstrip("。；; ") + "（待确认）"
 

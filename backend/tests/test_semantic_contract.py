@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
-from app.services.transcript import prepare
+from app.services.transcript import pending_question, prepare
 from app.services.verifier import Grounder, deadline_values, verify
 
 
@@ -12,6 +12,39 @@ def check(source, item, day, summary=None):
     text, _, segments = prepare(source, 4000)
     result = Extraction(items=[item], summary=[] if summary is None else summary)
     return verify(result, Grounder(1, text, segments), day)
+
+
+@pytest.mark.parametrize("phrase", ["不作决定", "不做决定", "未作决定", "没作决定", "没做决定", "没有作决定"])
+def test_pending_question_preserves_negative_decision(phrase):
+    assert pending_question(f"陈晨：对预算调整{phrase}。") == f"对预算调整{phrase}。"
+
+
+@pytest.mark.parametrize("decision", ["决定", "确定", "拍板", "敲定"])
+def test_pending_question_removes_affirmative_decision(decision):
+    assert pending_question(f"会议一致{decision}调整预算。") == "调整预算（待确认）"
+
+
+def test_pending_questions_need_both_similar_topics_and_common_sources():
+    budget = "人均补贴 100 元和 150 元两个方案都待确认。"
+    text, _, spans = prepare(f"张丽：替补嘉宾未定。替补嘉宾下周再确认。摄影人选未定。{budget}\n李明：替补嘉宾继续跟进。", 1000)
+
+    def question(content, quote):
+        return Candidate(item_type="question", content=content, evidence=[Quote(quote=quote)],
+                         owner=None, owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+
+    candidates = [
+        question("替补嘉宾待确认", "替补嘉宾未定。"),
+        question("替补嘉宾尚未确定", "替补嘉宾下周再确认。"),
+        question("摄影人选待确认", "摄影人选未定。"),
+        question("替补嘉宾待确认", "替补嘉宾继续跟进。"),
+        question("是否采用人均补贴 100 元方案", budget),
+        question("是否采用人均补贴 150 元方案", budget),
+    ]
+    summary, _, items = verify(Extraction(summary={}, items=candidates), Grounder(1, text, spans), None)
+    assert [i["content"] for i in items] == [candidates[i].content for i in (0, 2, 3, 4, 5)]
+    assert "另有 5 项待确认" in summary
+    ref, = items[0]["source_refs"]
+    assert ref["quote"] == text[ref["char_start"]:ref["char_end"]] == "替补嘉宾未定。替补嘉宾下周再确认。"
 
 
 @pytest.mark.parametrize("raw,day,expected", [

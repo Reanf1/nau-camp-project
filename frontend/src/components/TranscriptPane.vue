@@ -70,8 +70,8 @@ defineExpose({ display, startPicking, clearHighlight })
       <button v-if="boundId && boundId !== latest.id" :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">原纪要对应原文</button>
       <button v-if="isHistory" aria-pressed="true" :disabled="picking">历史原文</button>
     </div>
-    <p class="meta">导入时间 · {{ localMinute(shown.created_at) }} · 句数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
-    <div v-if="picking" class="notice amber" role="status">点击一句原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
+    <p class="meta">导入时间 · {{ localMinute(shown.created_at) }} · 段数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
+    <div v-if="picking" class="notice amber" role="status">点击一段原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
     <p v-if="error" role="alert" class="notice error">{{ error }}</p>
     <p v-if="loading" class="meta" role="status">正在读取原文版本…</p>
     <div ref="list" class="segment-list" :class="{ picking }">

@@ -116,7 +116,14 @@ def edit(db, mid, body):
             clear_lock(row)
         session.flush()
         after = MeetingOut.model_validate(meeting)
-        audit(session, "meeting", mid, "update_meeting", before, after.model_dump(mode="json"))
+        updated = after.model_dump(mode="json")
+        if row and row.status == "saved" and row.summary and any(
+                before[key] != updated[key] for key in ("title", "meeting_date", "meeting_hour")):
+            # 只同步系统格式的两行，保留用户正文、换行与纪要修订号。
+            row.summary = re.sub(r"\A会议主题：[^\r\n]*(\r?\n)会议时间：[^\r\n]*",
+                                 lambda m: f"会议主题：{after.title}{m[1]}会议时间：{after.meeting_date} {after.meeting_hour}",
+                                 row.summary, count=1)
+        audit(session, "meeting", mid, "update_meeting", before, updated)
         return after
 
 

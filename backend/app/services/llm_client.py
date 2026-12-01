@@ -21,7 +21,7 @@ from .meeting_service import distinct_names
 from .mock_extractor import is_person_label, mock_extract, mock_metadata
 from .transcript import prepare
 
-PROMPT_VERSION = "minutes-v3.5"
+PROMPT_VERSION = "minutes-v3.5.1"
 CHUNK_CHARS = 12000
 
 
@@ -39,6 +39,7 @@ items 数组是完整的纪要条目清单，必须独立收录本场会议全�
 同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。原方案批不下来而拍板采用新方案、明确灰度/人数/预算上限、明确不做某事均属于 items 中的 conclusion。
 提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
 例如“设备测试时间及负责人待场地确定后再安排”“是否增加抽奖环节暂不定”。严禁照抄整段对话或保留“陈晨：”等说话人前缀。
+同一个未决/待确认事项只输出一条，不要把同一件事按不同措辞拆成多条待确认条目，可把多处相关原话一并放进 evidence。
 将单独布置的任务拆成 action_item，分别核对负责人和期限。
 同一行动项明确由多人共同负责或协作时，owner 用中文顿号列出全部有原文依据的执行人，例如“王悦、赵宁”。收件人、联系对象和仅被提及者不属于负责人。
 没提填 unmentioned，明确说待定填 tbd，人名与日期原话均可为空。不要用发言人名单猜负责人。
@@ -269,7 +270,8 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
     for r in results:
         for item in r.items:
             key = (item.item_type, item.content, item.owner, item.owner_status, item.due_date_raw, item.due_date_status)
-            if key not in seen:
+            # 议题须定位引文后再去重，否则同文候选会提前丢失出处。
+            if item.item_type == "question" or key not in seen:
                 items.append(item)
                 seen.add(key)
     return Extraction(participants=participants, summary=summaries, items=items)
