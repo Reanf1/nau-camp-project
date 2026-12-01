@@ -1,7 +1,7 @@
 # 产品需求文档（PRD）：可回查原文的会议纪要与多源决策工作台
 
-> **文档版本**：v3.4（阶段一交互、核对与导出精修：新建会议快速「提取信息」免思考模式、日期与具体小时一体化弹出选择器、洁净表单聚焦与校验提示、「编辑主题」与 `← 返回` 统一命名、工作台顶栏与「本次修改记录 / 历史修改记录」拆分、右栏原文「导入时间/句数/字数」、摘要与条目出处按句合并及悬停预览/可切换暖黄双向高亮、卡片草稿确认与「删除|取消|确认」操作流、可选补充提示重生成、跨轮分工与句首时间推理修复、以及高可读三格式规范命名导出）
-> **最后更新**：2026-11-30  
+> **文档版本**：v3.6（阶段一完整交付版：全项目正则精简与确定性底线核对、新建会议快速「提取信息」免思考模式与日期整点一体化弹窗、修改事项后琥珀色「摘要待同步」提示与「重新生成 ▾（重新生成摘要 / 重新生成事项 / 重新生成全部）」分项重生成、待确认卡片「保留待确认」与转正流程、卡片外框高亮防编辑态黄色嵌套、按次独立分组的历史修改记录、全链路「段」口径统一及 Word/Excel/Markdown 三格式可读导出）
+> **最后更新**：2026-12-01
 > **代码主目录**：`nau-camp-project/`（独立 GitHub 仓库 `Reanf1/nau-camp-project`，`main` 分支）  
 > **工程参考**：`docs/材料/environment.html`、`backend/app/README.md`、`db/README.md`、`frontend/README.md`、`scripts/README.md`、`backend/tests/README.md`
 
@@ -56,7 +56,7 @@
 
 | 一级入口 | 页面地址 | 主要功能 | 所属阶段 |
 | --- | --- | --- | --- |
-| **会议** | `/meetings`<br>`/meetings/new`<br>`/meetings/:id` | **会议列表**：按标题搜索、重新打开、二次确认删除（阶段二起可按关联项目筛选）。<br>**新建会议**：主题/日期/参会人均选填，原文必填（阶段二起支持上传短音频并预设候选项目）。<br>**左右分栏纪要页**：生成/重新生成、编辑原文、点出处高亮原文、待核对区、人工修改保存、修改记录、导出 Word/Excel/Markdown（阶段二起增加「归属到项目并同步」入口） | **阶段一** |
+| **会议** | `/meetings`<br>`/meetings/:id` | **会议列表**：按标题搜索、新建会议弹窗（主题、会议时间精确到小时及原文必填，参会人选填并支持一键「提取信息」快速回填；阶段二起支持上传短音频并预设候选项目）、编辑主题、重新打开、二次确认删除（阶段二起可按关联项目筛选）。<br>**左右分栏纪要页**：生成/分项重新生成（摘要 / 事项 / 全部）、编辑原文与历史版本切换、点出处高亮原文、待确认事项区、人工修改与草稿确认、修改后摘要待同步提示、本次/历史修改记录、导出 Word/Excel/Markdown（阶段二起增加「归属到项目并同步」入口） | **阶段一（已完成）** |
 | **项目** | `/projects`<br>`/projects/:id` | **项目列表与新建项目**。<br>**项目详情页**：左侧看**关联会议时间线**，右侧看**当前概况与关键事实/数字/风险**、**项目任务清单**、**人工补录/更正入口**以及**变化历史**；从项目里点新建会议会自动把该项目设为候选归属 | **阶段二** |
 | **决策主题** | `/topics`<br>`/topics/:id` | **主题列表与新建主题**。<br>**主题详情页**：左侧管理 **3–5 份有效材料**（一键导入已有纪要，或粘贴/上传 `.txt`/`.md`/`.docx`/`.xlsx`/`.pdf`）；右侧支持打字或按住说话提问、提交前改字、处理进度提示、五段式结果、原文证据抽屉和语音朗读 | **阶段三** |
 
@@ -299,11 +299,11 @@ erDiagram
 | | `GET /v1/time` | 保留现有服务器时间接口 |
 | | `GET /v1/system/capabilities` | 返回 `llm`、`asr`、`tts` 各自模式、可用状态、流式支持以及文本/音频/文档上限 |
 | **项目（阶段二）** | `GET/POST /v1/projects`<br>`GET /v1/projects/{project_id}` | 项目列表、新建项目、项目详情（含 `state_revision`、关联会议时间线、当前事实/数字/风险概况与任务统计） |
-| **会议（阶段一/二）** | `GET/POST /v1/meetings`<br>`GET/PATCH/DELETE /v1/meetings/{meeting_id}` | 会议列表（`?project_id=` 查 `meeting_project` 关联、`?q=` 搜标题，默认不含已删）；新建会议（主题、`meeting_date`、`meeting_hour` 和原文必填，参会人选填由模型回填，可带 `candidate_project_id`）；详情；**编辑会议（修改主题、日期、小时、参会人并记审计日志）**；二次确认软删除 |
-| | `POST /v1/meetings/{meeting_id}/documents`<br>`GET /v1/meetings/{meeting_id}/document`<br>`GET /v1/meetings/{meeting_id}/documents/{document_id}` | 提交/修改原文（已有纪要需 `confirm_overwrite=true`，生成中返 `40902`，改完使未完结项目批次过期）；查当前生效原文和分句；按 `document_id` 只读回查历史版本（已删会议带 `is_deleted`） |
-| | `GET /v1/meetings/{meeting_id}/audit-logs` | 查询会议及纪要的人工修改、重生成和改归属记录 |
-| **纪要（阶段一）** | `POST /v1/meetings/{meeting_id}/minutes:generate`<br>`GET /v1/meetings/{meeting_id}/minutes` | 生成或重生成纪要（`{ mode?: "ensure"\|"regenerate", confirm_overwrite?: boolean }`：`ensure` 只复用 `saved`，首次失败或超时可直接重试；`regenerate` 没确认返 `40908`，成功清 `needs_regenerate`、旧归属置 `superseded` 推高 `allocation_revision` 并使未完结批次过期，失败保旧稿与原标记）；查纪要详情 |
-| | `PATCH /v1/minutes/{minutes_id}` | 保存人工修改：必带 `revision_no`（生成中 `40902`）；支持改摘要和按 ID 增改删条目，没传保持不变、传 `null` 清空非必填项并同步状态；冲突返 `40901`；删条目同步把归属置 `superseded` 推高 `allocation_revision`，并使未完结项目批次标 `stale` |
+| **会议（阶段一/二）** | `GET/POST /v1/meetings`<br>`POST /v1/meetings/extract-metadata`<br>`GET/PATCH/DELETE /v1/meetings/{meeting_id}` | 会议列表（`?project_id=` 查 `meeting_project` 关联、`?q=` 搜标题，默认不含已删）；新建会议（主题、`meeting_date`、`meeting_hour` 和原文必填，参会人选填由模型回填，支持 JSON 或 `.txt` 上传）；**快速提取元信息**（免思考模式提取主题、日期、整点与参会人）；详情；**编辑主题（修改主题、日期、小时、参会人并同步系统摘要头两行、记审计日志）**；二次确认软删除 |
+| | `POST /v1/meetings/{meeting_id}/documents`<br>`GET /v1/meetings/{meeting_id}/document`<br>`GET /v1/meetings/{meeting_id}/documents/{document_id}` | 提交/修改原文（已有纪要需 `confirm_overwrite=true`，生成中返 `40902`，改完使未完结项目批次过期）；查当前生效原文和分段；按 `document_id` 只读回查历史版本（已删会议带 `is_deleted`） |
+| | `GET /v1/meetings/{meeting_id}/audit-logs` | 查询会议及纪要的人工修改、分项重生成、替换原文和编辑主题记录 |
+| **纪要（阶段一）** | `POST /v1/meetings/{meeting_id}/minutes:generate`<br>`GET /v1/meetings/{meeting_id}/minutes` | 生成或分项重生成纪要（`{ mode?: "ensure"\|"regenerate", scope?: "all"\|"summary"\|"items", confirm_overwrite?: boolean, guidance?: string }`：`ensure` 只复用 `saved`；`regenerate` 没确认返 `40908`，支持 `summary` 结合当前已保存事项重写摘要、`items` 基于最新原文重写结论/行动项/待确认并置 `summary_needs_regenerate=true`、`all` 全部重写并清双提示，失败保旧稿与原标记）；查纪要详情（含 `needs_regenerate` 与 `summary_needs_regenerate`） |
+| | `PATCH /v1/minutes/{minutes_id}` | 保存人工修改：必带 `revision_no`（生成中 `40902`）；支持改摘要和按 ID 增改删/确认条目（支持新增待确认行动项 `confirmation_source="unconfirmed"`）；仅改卡片不自动重写摘要，改为置 `summary_needs_regenerate=true` 提示按需重生成摘要；冲突返 `40901` |
 | | `GET /v1/minutes/{minutes_id}/export?format=docx\|xlsx\|md` | 导出已保存最新纪要为 Word、Excel 或 Markdown |
 | **语音（阶段二/三）** | `POST /v1/meetings/{meeting_id}/audio`<br>`POST /v1/topics/{topic_id}/question-audio` | 上传会议短音频或语音提问音频（带小写 UUID `request_id`）并自动调云端语音转文字 |
 | | `GET /v1/speech/jobs/{job_id}`<br>`GET /v1/speech/jobs/{job_id}/audio`<br>`POST /v1/speech/jobs/{job_id}:transcribe` | 查转写结果（含可选句级时间点）、播放已传音频、转写失败重试（写回时必核对 `attempt_id` 与未超时） |
