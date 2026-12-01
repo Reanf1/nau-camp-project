@@ -108,16 +108,20 @@ def comparable(text, meeting_date=None):
 
 
 def has_deadline(raw, quote, meeting_date):
-    value = comparable(raw, meeting_date).casefold()
+    # 日历值不因“12 月 18 日”中的排版空格而改变。
+    def normalized(text):
+        return "".join(comparable(text, meeting_date).casefold().split())
+
+    value = normalized(raw)
     for match in DUE_PHRASE.finditer(quote):
         token = match[0]
-        normalized = comparable(token, meeting_date).casefold()
-        day = comparable(DATE_EXPR.match(token)[0], meeting_date).casefold()
-        if value in (normalized, normalized.removesuffix("前").removesuffix("之"), day):
+        token_value = normalized(token)
+        day = normalized(DATE_EXPR.match(token)[0])
+        if value in (token_value, token_value.removesuffix("前").removesuffix("之"), day):
             # 裸星期与“本周”只有在实际指向同一天时方可互换。
             if deadline_values(raw, meeting_date)[0] == deadline_values(token, meeting_date)[0]:
                 return True
-    return not DUE_PHRASE.fullmatch(value) and value in comparable(quote, meeting_date).casefold()
+    return not DUE_PHRASE.fullmatch(value) and value in normalized(quote)
 
 
 def numbers_supported(claim, context):

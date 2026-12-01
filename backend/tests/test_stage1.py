@@ -323,6 +323,7 @@ def test_upgrade_registered_legacy_database(tmp_path):
             meeting_date DATE, participants JSON NOT NULL, allocation_revision INTEGER DEFAULT 0,
             model_name VARCHAR(128), deleted BOOL DEFAULT 0, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+        con.execute("ALTER TABLE minutes DROP COLUMN summary_needs_regenerate")
         for field in ("due_time_display","confidence","confirmation_source"):
             con.execute(f"ALTER TABLE minutes_item DROP COLUMN {field}")
         con.execute("INSERT INTO schema_migration(version,checksum) VALUES (?,?)", (VERSION,PRE_REFINEMENT_CHECKSUM))

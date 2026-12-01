@@ -5,7 +5,7 @@ import pytest
 
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
 from app.services import llm_client
-from app.services.transcript import DENIAL, prepare
+from app.services.transcript import prepare
 from app.services.verifier import Grounder, verify
 from conftest import BASE, create, data, gen
 
@@ -58,7 +58,7 @@ def test_direct_address_and_delivery_without_prior_offer(task, evidence):
     ("吴芳：库存已经盘点。\n林敏：我也看过。", "你先核对清单。", False),
     ("林敏：库存已经盘点。", "你先核对清单。", False),
     ("吴芳：库存已经盘点。", "你觉得清单还需要核对吗？", False),
-    ("吴芳：库存已经盘点。", "张平，你先核对清单。", False),
+    ("张平：清单在这。\n吴芳：库存已经盘点。", "张平，你先核对清单。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。不过现在改由张平负责核对清单。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。不过改让陈平核对清单。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。不过今天先不定。", False),
@@ -115,7 +115,8 @@ def test_negation_paraphrases_keep_the_object_and_polarity(source, content, ok):
 
 @pytest.mark.parametrize("text", ["不变", "不同", "不仅", "不止", "不少", "不低于", "不超过", "不限于", "不再调整"])
 def test_static_wording_is_not_a_prohibition(text):
-    assert not DENIAL.search(text)
+    claim = f"规则{text}。"
+    assert checked(claim, claim, claim)["evidence_status"] == "verified"
 
 
 def test_add_pending_action_confirm_and_audit(client, monkeypatch):
@@ -143,7 +144,7 @@ def test_add_pending_action_confirm_and_audit(client, monkeypatch):
     save(items=[{"id": current["conclusions"][0]["id"], "content": "核实新场地"},
                 {"item_type": "action_item", "content": "检查入口", "confirmation_source": "unconfirmed"},
                 {"item_type": "action_item", "content": "核对地点", "source_refs": refs, "confirmation_source": "unconfirmed"}])
-    assert current["summary"] == original["summary"].replace("另有 0 项待确认", "另有 2 项待确认")
+    assert current["summary_needs_regenerate"] and current["summary"] == original["summary"]
     assert current["summary_source_refs"] == original["summary_source_refs"]
     assert not current["action_items"]
     manual, sourced = current["pending_items"]
@@ -151,13 +152,13 @@ def test_add_pending_action_confirm_and_audit(client, monkeypatch):
         ("unconfirmed", 100, "manual"), ("unconfirmed", 100, "verified")]
 
     save(items=[{"id": sourced["id"], "confirm": True}])
-    assert "行动待办（共 1 项，另有 1 项待确认）：核对地点。" in current["summary"]
+    assert current["summary_needs_regenerate"] and current["summary"] == original["summary"]
     saved, = current["action_items"]
     assert (saved["id"], saved["confirmation_source"], saved["confidence"]) == (sourced["id"], "manual_confirmed", 100)
-    assert any("核对地点" in r["anchor_texts"] for r in current["summary_source_refs"])
+    assert current["summary_source_refs"] == original["summary_source_refs"]
     old_summary, old_refs = current["summary"], current["summary_source_refs"]
     save(items=[{"id": sourced["id"], "content": "复查新入口"}, {"id": manual["id"], "confirm": True}])
-    assert current["summary"] == old_summary.replace("共 1 项，另有 1 项待确认", "共 2 项，另有 0 项待确认")
+    assert current["summary"] == old_summary
     assert current["summary_source_refs"] == old_refs
     save(delete_item_ids=[sourced["id"], manual["id"]])
     assert current["summary"] == original["summary"]
@@ -221,7 +222,7 @@ def test_existing_document_reads_corrected_speakers_without_renumbering(client, 
                           evidence=[Quote(quote=directive, segment_index=2)])])
     monkeypatch.setattr(llm_client, "extract", model)
     item, = data(gen(client, mid))["action_items"]
-    assert item["owner"] == "赵宁" and item["source_refs"][0]["segment_index"] == 2
+    assert item["owner"] == "赵宁" and [r["segment_index"] for r in item["source_refs"]] == [1, 2]
 
 
 def test_offline_generation_keeps_listener_with_delivery(client):
@@ -230,4 +231,4 @@ def test_offline_generation_keeps_listener_with_delivery(client):
     task, = data(gen(client, mid))["action_items"]
     assert (task["owner"], task["due_time_display"], task["confirmation_source"]) == (
         "赵宁", "2026-12-11 18:00", "ai_confirmed")
-    assert task["source_refs"][0]["quote"] == directive
+    assert task["source_refs"][-1]["quote"] == directive

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { createSSRApp } from 'vue'
 import { parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { codepoints, highlightSegment, segmentRef, summaryFragments } from '../src/utils/codepoint.ts'
 import { actionFieldText, beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, meetingSummary, newItem, serverTarget, summarySource, syncSummaryHeaders, toggleSource, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
 
 import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
 import { exportFilename } from '../src/utils/exportFilename.ts'
+import { answer, decision, useSavedMinutes } from '../src/utils/decisions.ts'
+import { applyRegeneratedSection, draftStatus, regenerateOptions } from '../src/utils/workbench.ts'
 import { auditChanges, draftChanges, historyEntries } from '../src/utils/auditChanges.ts'
 import { userErrorText } from '../src/utils/errorText.ts'
 import { calendarDate, calendarDays, currentMeetingTime, hours, localMinute, meetingTime, parseMeetingDate, parseMeetingHour, serverFieldErrors, validateMeeting } from '../src/utils/meetingForm.ts'
@@ -60,7 +64,7 @@ test('含前缀整句和局部引文按码点裁到正文，绑定仍取完整�
 })
 
 test('旧文档的标题不显示发言人标签，标题文字仍可整句高亮', () => {
-  for (const title of ['第一场会议', '会议形式', '会议时间']) {
+  for (const title of ['第一场会议', '第三轮会议记录', '会议形式', '会议时间', '活动参会人员', '参会人']) {
     const text = title + '：筹备讨论。'
     const points = codepoints(text)
     const segment = { speaker: title, segment_index: 0, char_start: 0, char_end: points.length }
@@ -71,7 +75,7 @@ test('旧文档的标题不显示发言人标签，标题文字仍可整句高�
 
 function fixture() {
   return {
-    revision_no: 4, summary: '筹备会', summary_source_refs: [],
+    revision_no: 4, needs_regenerate: false, summary_needs_regenerate: false, summary: '筹备会', summary_source_refs: [],
     conclusions: [{ ...newItem('conclusion', 41), content: '采用草案' }],
     action_items: [{ ...newItem('action_item', 42), content: '发送草案', owner: '王悦', due_time_display: '2026-12-03 20:00' }],
     pending_items: [
@@ -81,6 +85,100 @@ function fixture() {
     ],
   }
 }
+
+// 在 Node 中渲染工作台的实际模板片段，菜单浮层用具名插槽展开。
+const workbench = parse(readFileSync(new URL('../src/views/MeetingWorkbenchView.vue', import.meta.url), 'utf8')).descriptor.template.ast
+const descendants = node => [node, ...(node.children ?? []).filter(child => child.tag).flatMap(descendants)]
+const workbenchNodes = descendants(workbench)
+const directive = (node, name, arg) => node.props?.find(p => p.name === name && p.arg?.content === arg)?.exp?.content
+function renderWorkbench(nodes, state) {
+  return renderToString(createSSRApp({
+    template: '<div>' + nodes.map(node => node.loc.source).join('') + '</div>',
+    components: {
+      ElDropdown: { template: '<div><slot/><slot name="dropdown"/></div>' },
+      ElDropdownMenu: { template: '<ul><slot/></ul>' },
+      ElDropdownItem: { props: ['command'], template: '<li :data-scope="command"><slot/></li>' },
+      AppDialog: { props: ['title'], template: '<section><h2>{{ title }}</h2><slot/><slot name="actions"/></section>' },
+    },
+    setup: () => state,
+  }))
+}
+
+test('已保存纪要提供摘要、事项、全部三个命令，生成中禁用菜单', async () => {
+  const menu = workbenchNodes.find(node => node.tag === 'el-dropdown' && directive(node, 'on', 'command') === 'openRegenerate')
+  const state = { saved: true, busy: false, operation: '', regenerateOptions, openRegenerate() {} }
+  const html = (await renderWorkbench([menu], state)).replaceAll('<!--[-->', '').replaceAll('<!--]-->', '')
+  assert.ok(html.includes('重新生成 ▾'))
+  assert.ok(html.includes('<li data-scope="summary">重新生成摘要</li><li data-scope="items">重新生成事项</li><li data-scope="all">重新生成全部</li>'), html)
+  assert.ok((await renderWorkbench([menu], { ...state, busy: true, operation: 'generate' })).includes('<button disabled>重新生成中…</button>'))
+  assert.ok(!(await renderWorkbench([menu], { ...state, saved: false })).includes('重新生成'))
+})
+
+test('三种确认弹窗写明覆盖范围，并保留可选的补充提示', async () => {
+  const dialog = workbenchNodes.find(node => node.tag === 'AppDialog' && directive(node, 'if') === 'regenerateOpen')
+  for (const [scope, title, description] of [
+    ['summary', '会议摘要', '下方所有事项卡片会完整保留'],
+    ['items', '全部事项', '会议摘要会完整保留'],
+    ['all', '全部纪要', '覆盖当前已保存纪要和未保存编辑'],
+  ]) {
+    const html = await renderWorkbench([dialog], { regenerateOpen: true, regenerateScope: scope, regenerateOptions,
+      submission: { patch: { summary: '草稿', delete_item_ids: [41] } }, guidance: '', busy: false,
+      closeRegenerate() {}, confirmRegenerate() {} })
+    assert.ok(html.includes('<h2>重新生成' + title + '？</h2>'))
+    assert.ok(html.includes(description))
+    assert.ok(html.includes('补充提示（选填）') && html.includes('<textarea'))
+    assert.equal(html.includes('当前未保存的摘要编辑也会被覆盖'), scope === 'summary')
+    assert.equal(html.includes('当前未保存的事项编辑也会被覆盖'), scope === 'items')
+    assert.equal(regenerateOptions[scope].success, '已重新生成' + title)
+  }
+})
+
+test('原文和摘要的提示条可同时显示，草稿状态优先于两种待更新状态', async () => {
+  const status = workbenchNodes.find(node => node.props?.some(p => p.value?.content === 'draft-status'))
+  const notices = workbenchNodes.filter(node => node.tag === 'p' && ['minutes?.needs_regenerate', 'minutes?.summary_needs_regenerate'].includes(directive(node, 'if')))
+  for (const [dirty, original, summary, label] of [
+    [false, false, false, '已保存'], [false, false, true, '事项已更新，摘要待同步'],
+    [false, true, true, '原文已更新，待重新生成'], [true, true, true, '有未保存修改'],
+  ]) {
+    const minutes = { needs_regenerate: original, summary_needs_regenerate: summary }
+    const html = await renderWorkbench([status, ...notices], { minutes, dirty, saved: true, draftStatus })
+    assert.ok(html.includes(label))
+    assert.equal(html.includes('changed'), dirty || original || summary)
+    assert.equal(html.includes('原文已改，待重新生成'), original)
+    assert.equal(html.includes('事项已更新，会议摘要尚未同步'), summary)
+  }
+})
+
+test('用已保存事项生成摘要时，先保存成功才可继续，也可保留草稿或返回编辑', async () => {
+  for (const [choice, saved, proceed] of [['accept', true, true], ['accept', false, false], ['discard', false, true], ['cancel', false, false]]) {
+    let saves = 0
+    const pending = useSavedMinutes('summary', true, async () => { saves++; return saved })
+    assert.deepEqual([decision.value.accept, decision.value.discard, decision.value.cancel],
+      ['先保存再继续', '基于上次已保存内容继续', '继续编辑'])
+    answer(choice)
+    assert.equal(await pending, proceed)
+    assert.equal(saves, choice === 'accept' ? 1 : 0)
+  }
+  assert.ok(await useSavedMinutes('summary', false, () => assert.fail('干净草稿无需保存')))
+  assert.equal(decision.value, null)
+})
+
+test('局部生成只替换所选草稿内容，后续保存只提交保留的编辑', () => {
+  const base = fixture(), draft = draftFrom(base)
+  draft.rows = draft.rows.filter(row => row.id !== 41)
+  const summary = { ...base, revision_no: 5, summary: '重写的摘要', summary_source_refs: [source] }
+  applyRegeneratedSection(draft, summary, 'summary')
+  assert.equal(draft.summary, summary.summary)
+  assert.deepEqual(draft.summary_source_refs, [source])
+  assert.deepEqual(buildSubmission(summary, draft).patch, { revision_no: 5, delete_item_ids: [41] })
+
+  draft.summary = '未保存的手写摘要'
+  draft.summary_source_refs = []
+  const items = { ...summary, revision_no: 6, action_items: [], summary_needs_regenerate: true }
+  applyRegeneratedSection(draft, items, 'items')
+  assert.deepEqual(draft.rows, draftFrom(items).rows)
+  assert.deepEqual(buildSubmission(items, draft).patch, { revision_no: 6, summary: '未保存的手写摘要', summary_source_refs: [] })
+})
 
 test('AI 确认和三类待确认卡只改草稿，保存时统一提交确认，议题归入正式结论', () => {
   const base = fixture()
@@ -323,38 +421,16 @@ test('错误提示不带业务码、排查编号或英文异常，保留有意�
 
 const audit = (action, before_json, after_json) => auditChanges({ action, before_json, after_json })
 
-test('栏目首次填充和最后一项清空都只记一次系统同步，预览和历史一致', () => {
-  const summary = '会议主题：例会\n会议时间：2026-12-01 08:00\n本次会议主要讨论：预算\n核心结论（共 0 项）：暂无已确认结论。\n行动待办（共 0 项，另有 0 项待确认）：暂无已确认行动项。'
-  const empty = { ...fixture(), summary, conclusions: [], action_items: [], pending_items: [],
-    summary_source_refs: [{ ...source, anchor_texts: ['预算'] }] }
-  const actionRef = { ...source, segment_index: 1 }
-  const filled = { ...empty,
-    summary: summary.replace('0 项）：暂无已确认结论。', '1 项）：采用草案。').replace('0 项，另有 0 项待确认）：暂无已确认行动项。', '1 项，另有 0 项待确认）：李航通知参会。'),
-    conclusions: [{ ...newItem('conclusion', 40), content: '采用草案。', source_refs: [source] }],
-    action_items: [{ ...newItem('action_item', 41), content: '我通知参会。', owner: '李航', owner_status: 'explicit', source_refs: [actionRef] }],
-    summary_source_refs: [{ ...source, anchor_texts: ['预算', '采用草案'] }, { ...actionRef, anchor_texts: ['李航通知参会'] }],
-  }
-  const notes = { title: '会议摘要', items: ['系统自动同步核心结论摘要', '系统自动同步行动待办摘要'] }
-  for (const [before, after] of [[empty, filled], [filled, empty]]) {
+test('增删事项只记录卡片变化，摘要待同步标记和原有出处不产生摘要记录', () => {
+  const empty = { ...fixture(), summary: '核心结论（共 0 项）：暂无已确认结论。', conclusions: [], summary_source_refs: [source] }
+  const filled = { ...empty, conclusions: [{ ...newItem('conclusion', 40), content: '采用草案', source_refs: [source] }],
+    summary_needs_regenerate: true }
+  for (const [before, after, change] of [[empty, filled, '新增卡片：采用草案'], [filled, empty, '删除卡片：采用草案']]) {
     const draft = draftFrom(before)
     draft.rows = draftFrom(after).rows
-    const history = audit('edit', before, after)
-    assert.deepEqual(history[0], notes)
-    assert.deepEqual(draftChanges(before, draft), history)
-  }
-  // 用户另加一段、手改同段定位，或主动解绑已有出处，都要保留这一笔。
-  const extra = { ...source, segment_index: 5, match_level: 'manual' }
-  assert.deepEqual(audit('edit', empty, { ...filled, summary_source_refs: [...filled.summary_source_refs, extra] })[0].items,
-    [...notes.items, '新增出处：第 6 段'])
-  assert.deepEqual(audit('edit', filled, { ...empty, summary_source_refs: [] })[0].items,
-    [...notes.items, '移除出处：第 1 段'])
-  assert.deepEqual(audit('edit', empty, { ...filled, summary_source_refs: [{ ...filled.summary_source_refs[0], char_end: 12 }] })[0].items,
-    [...notes.items, '调整出处定位：第 1 段'])
-  for (const manual of [filled.summary.replace('采用草案。', '已手动改写。'), filled.summary.replace('讨论：预算', '讨论：年会预算')]) {
-    const items = audit('edit', empty, { ...filled, summary: manual })[0].items
-    assert.ok(items.some(note => note.includes(' → ')))
-    assert.ok(items.includes('新增出处：第 2 段'))
-    assert.ok(items.every(note => !note.includes('系统自动同步')))
+    const expected = [{ title: '已确定结论 1', items: [change] }]
+    assert.deepEqual(draftChanges(before, draft), expected)
+    assert.deepEqual(audit('edit', before, after), expected)
   }
 })
 
@@ -415,6 +491,8 @@ test('出处按文档和段号增量对比，新增、移除、换句和调整�
 
 test('替换原文、重新生成和删除记录直接说明发生的操作', () => {
   assert.deepEqual(audit('replace_document', { version: 1 }, { version: 2 }), [{ title: '会议原文', items: ['已替换会议原文，之前导入的原文已保留'] }])
+  assert.deepEqual(audit('regenerate_summary', null, fixture()), [{ title: '会议摘要', items: ['结合当前事项重新生成了会议摘要'] }])
+  assert.deepEqual(audit('regenerate_items', fixture(), null), [{ title: '会议事项', items: ['基于最新原文重新生成了结论、行动项和待确认事项'] }])
   assert.deepEqual(audit('regenerate_overwrite', null, fixture()), [{ title: '会议纪要', items: ['已根据最新原文重新生成并保存纪要', '已确定结论 1 项，行动项 1 项，待确认事项 3 项'] }])
   assert.deepEqual(audit('delete', { deleted: false }, { deleted: true }), [{ title: '会议信息', items: ['会议已从会议列表中移除'] }])
 })
@@ -498,30 +576,24 @@ test('负责人和期限各自显示待确认或未提及，确认其他字段�
   assert.deepEqual(audit('edit', base, changed), [{ title: '行动项 1', items: ['负责人：待确认 → 未提及', '截止时间：未提及 → 待确认'] }])
 })
 
-test('六行摘要只对比变动栏目，插入、删除及统计变化不会带出其他原句', () => {
+test('六行摘要按实际栏目对比，插入或删除不会带出未变原句', () => {
   const before = ['会议主题：原主题', '会议时间：周三', '本次会议主要讨论：保持原样', '核心结论（共 1 项）：草案', '行动待办：发邮件', '其他重要信息：旧备注']
-  const after = ['会议主题：新主题', before[1], '地点：一号厅', before[2], '核心结论（共 2 项）：定稿', before[4]]
+  const after = ['会议主题：新主题', before[1], '地点：一号厅', before[2], '核心结论（共 1 项）：定稿', before[4]]
   const changes = audit('edit', { summary: before.join('\n') }, { summary: after.join('\n') })
   assert.deepEqual(changes, [{ title: '会议摘要', items: [
     '会议主题：原主题 → 新主题', '新增：地点：一号厅',
-    '核心结论：草案 → 定稿', '删除：其他重要信息：旧备注',
+    '核心结论（共 1 项）：草案 → 定稿', '删除：其他重要信息：旧备注',
   ] }])
 })
 
-test('自动更新两个栏目的计数不记为摘要修改，正文或自定义栏目里的数字仍展示', () => {
-  const base = fixture()
-  base.summary = '核心结论（共 2 项）：相同正文\n行动待办（共 3 项，另有 7 项待确认）：核实物料（共 4 项）'
+test('手改栏目计数和正文数字均显示实际差异，草稿与历史一致', () => {
+  const base = { ...fixture(), summary: '核心结论（共 2 项）：相同正文\n行动待办：核实物料（共 4 项）' }
   const draft = draftFrom(base)
-  draft.summary = '核心结论（共 3 项）：相同正文\n行动待办（共 4 项，另有 6 项待确认）：核实物料（共 4 项）'
-  assert.deepEqual(draftChanges(base, draft), [])
-  const after = { ...base, summary: draft.summary }
-  assert.deepEqual(audit('edit', base, after), [])
-  after.action_items = [{ ...base.action_items[0], owner: '李航' }]
-  assert.deepEqual(audit('edit', base, after), [{ title: '行动项 1', items: ['负责人：王悦 → 李航'] }])
-  draft.summary = draft.summary.replace('物料（共 4 项）', '物料（共 5 项）')
-  assert.deepEqual(draftChanges(base, draft), [{ title: '会议摘要', items: ['行动待办：核实物料（共 4 项） → 核实物料（共 5 项）'] }])
-  const custom = audit('edit', { summary: '预算（共 2 项）：材料' }, { summary: '预算（共 3 项）：材料' })
-  assert.equal(custom[0].items.length, 1)
+  draft.summary = '核心结论（共 3 项）：相同正文\n行动待办：核实物料（共 5 项）'
+  const expected = [{ title: '会议摘要', items: ['新增：核心结论（共 3 项）：相同正文',
+    '行动待办：核实物料（共 4 项） → 核实物料（共 5 项）', '删除：核心结论（共 2 项）：相同正文'] }]
+  assert.deepEqual(draftChanges(base, draft), expected)
+  assert.deepEqual(audit('edit', base, { ...base, summary: draft.summary }), expected)
 })
 
 test('按每次保存的时间倒序展示并独立计数，同一时刻的记录也不合并', () => {

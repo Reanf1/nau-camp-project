@@ -3,7 +3,7 @@ import re
 from datetime import date, datetime, timezone
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_serializer, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_serializer, field_validator, model_validator
 
 Kind = Literal["conclusion", "question", "action_item"]
 Presence = Literal["explicit", "tbd", "unmentioned"]
@@ -131,8 +131,15 @@ class DocumentCreate(TranscriptInput):
 
 class Generate(Input):
     mode: Literal["ensure", "regenerate"] = "ensure"
+    scope: Literal["all", "summary", "items"] = "all"
     confirm_overwrite: bool = False
     guidance: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def ensure_full_scope(self):
+        if self.mode == "ensure" and self.scope != "all":
+            raise ValueError("首次生成须选择全部内容")
+        return self
 
     @field_validator("guidance", mode="before")
     @classmethod
@@ -244,6 +251,7 @@ class MinutesOut(Timed):
     document_id: int | None
     status: Literal["pending", "generating", "saved", "failed"]
     needs_regenerate: bool
+    summary_needs_regenerate: bool
     last_generation_error: str | None
     summary: str
     summary_source_refs: list[Ref]

@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS minutes (
 	document_id INTEGER,
 	status VARCHAR(16) NOT NULL,
 	needs_regenerate BOOL NOT NULL DEFAULT '0',
+	summary_needs_regenerate BOOL NOT NULL DEFAULT '0',
 	generation_attempt_id VARCHAR(36),
 	target_document_id INTEGER,
 	source_content_hash VARCHAR(64),

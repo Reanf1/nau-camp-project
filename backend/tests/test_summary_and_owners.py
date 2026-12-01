@@ -17,12 +17,12 @@ def candidate(kind, content, quote, owner=None):
 
 @pytest.mark.parametrize("body,content,owner,expected", [
     ("李航，你负责准备转接头，并和赵宁一起测投影、声音和网络。下周二下午六点前完成。",
-     "李航负责准备转接头，并和赵宁一起测试投影、声音和网络，下周二下午六点前完成。", "李航", "李航、赵宁"),
-    ("由王悦、赵宁共同跟进物料交付。", "由王悦、赵宁共同跟进物料交付。", None, "王悦、赵宁"),
+     "李航负责准备转接头，并和赵宁一起测试投影、声音和网络，下周二下午六点前完成。", "李航、赵宁", "李航、赵宁"),
+    ("由王悦、赵宁共同跟进物料交付。", "由王悦、赵宁共同跟进物料交付。", "王悦、赵宁", "王悦、赵宁"),
     ("何敏与林涛一起核对账目。", "核对账目", "何敏/林涛", "何敏、林涛"),
     ("周凯、邱敏及孙杰共同整理样本清单。", "整理样本清单", "周凯、邱敏及孙杰", "周凯、邱敏、孙杰"),
     ("Alice and Bob will test audio equipment.", "test audio equipment", "Alice and Bob", "Alice、Bob"),
-    ("Alice will test audio equipment with Bob.", "Alice will test audio equipment with Bob.", "Alice", "Alice、Bob"),
+    ("Alice will test audio equipment with Bob.", "Alice will test audio equipment with Bob.", "Alice and Bob", "Alice、Bob"),
 ])
 def test_joint_assignees_have_individual_evidence(body, content, owner, expected):
     text, _, segments = prepare("主持：" + body, 1000)
@@ -123,7 +123,7 @@ def test_standalone_restriction_recovers_subject_from_verified_decision():
 @pytest.mark.parametrize("body,content,owner,expected", [
     ("周凯负责筹备验收，并通知林敏和刘清确认参会时间。", "周凯负责筹备验收，并通知林敏和刘清确认参会时间。", "周凯", "周凯"),
     ("Alice will share the audit report with Bob.", "share the audit report", "Alice and Bob", "Alice"),
-    ("先由王悦、赵宁共同检查设备。", "检查设备", "王悦", "王悦、赵宁"),
+    ("先由王悦、赵宁共同检查设备。", "检查设备", "王悦、赵宁", "王悦、赵宁"),
     ("请林涛负责核对订单，不要与陈平一起处理。", "核对订单", "林涛、陈平", "林涛"),
 ])
 def test_only_executors_of_this_task_are_included(body, content, owner, expected):
@@ -147,7 +147,7 @@ def test_full_assignment_with_followup_instruction_keeps_both_owners():
             "测试时尽量用和嘉宾相同接口的电脑，别只确认投影能亮就算通过。")
     text, _, spans = prepare("陈晨：" + body, 1000)
     task = candidate("action_item", "李航负责准备转接头，并和赵宁一起测试投影、声音和网络，下周二下午六点前完成，"
-                     "尽量用和嘉宾相同接口的电脑进行测试。", Quote(quote=body), "李航")
+                     "尽量用和嘉宾相同接口的电脑进行测试。", Quote(quote=body), "李航、赵宁")
     task.due_date_raw, task.due_date_status = "下周二下午六点前", "explicit"
     _, _, (item,) = verify(Extraction(summary=[], items=[task]), Grounder(1,text,spans), date(2026,12,1))
     assert (item["owner"], item["due_time_display"], item["confirmation_source"]) == (
@@ -195,14 +195,14 @@ def test_different_joint_assignment_in_the_same_quote_is_not_proof():
     assert item["owner"] == "周凯" and item["evidence_status"] == "needs_review"
 
 
-def test_inferred_owner_list_exceeding_storage_limit_is_reviewable():
+def test_only_reported_owners_are_checked_even_in_a_long_list():
     names = ["A" + "a" * 85, "B" + "b" * 85, "C" + "c" * 85]
     body = " and ".join(names) + " will prepare the budget."
     text, _, spans = prepare("主持：" + body, 1000)
     task = candidate("action_item", body, Quote(quote=body), names[0])
     _, _, (item,) = verify(Extraction(summary=[], items=[task]), Grounder(1,text,spans), None)
     assert item["content"] == body and item["source_refs"][0]["quote"] == body
-    assert (item["owner"], item["owner_status"], item["evidence_status"]) == (None, "tbd", "needs_review")
+    assert (item["owner"], item["owner_status"], item["evidence_status"]) == (names[0], "explicit", "verified")
 
 
 @pytest.mark.parametrize("quoted", ["不要叫上陈平负责整理清单。", "叫上陈平负责整理清单。"])

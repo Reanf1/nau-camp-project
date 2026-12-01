@@ -6,10 +6,16 @@ from datetime import date
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
 from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
-from .transcript import (COLON_LABEL, DECISION, HEADER, NAME, NAMED_ASSIGNMENT, OFFER, PREFIX, assignment_clauses, deferred, is_header,
-                         joint_assignments, joint_task, pending_question, previous_turn, sentence_spans)
-from .verifier import ASSENT, accepts_offer, addresses_listener, offered_task
+from .transcript import (COLON_LABEL, HEADER, PREFIX, deferred, is_header, pending_question, previous_turn,
+                         sentence_spans, split_owners)
 
+# 这些模式只为无模型的演示数据产生候选，线上核对不依赖离线分词。
+NAME = r"(?:[\u3400-\u9fff]{2,4}?|[A-Z][\w-]*(?: [A-Z][a-z]+)?)"
+OFFER = re.compile(r"我(?:这边)?(?:可以(?:先|一起)?|先|来|负责)")
+DECISION = re.compile(r"决定|确定|达成一致|同意|确认|通过|拍板|敲定|定为|就按|agreed|approved|decided|confirmed", re.I)
+JOINT = re.compile(r"(?:由|请|^)([\u3400-\u9fff]{2,3}(?:[、和与及跟][\u3400-\u9fff]{2,3})+?)(?=一起|共同|负责)"
+                   r"|(?:和|与|拉上)([\u3400-\u9fff]{2,3}?)(?=一起|共同|核对)"
+                   r"|([A-Z][a-z]+ and [A-Z][a-z]+)(?= will)")
 ACTION = re.compile(r"负责|跟进|行动项|待办|需要|请|提交|整理|完成|准备|协调|对接|更新|制作|撰写|发布|安排|交付|收集|发给|交给|确认一下|先出|联系|\b(?:will|must|needs? to|assigned to|action item|please|to do|prepare|submit|deliver)\b", re.I)
 NO_ACTION = re.compile(r"(?:没有|暂无|无)(?:新增|安排|布置|任何|新的)*(?:待办|行动项|任务)|(?:不需要|不用|无需)|已(?:经)?(?:完成|提交|发布|整理)|(?:完成|提交|发布|整理|交付)了|\b(?:no action|no tasks?|already|completed|do not need)\b", re.I)
 DISCUSSION = re.compile(r"同步|讨论|回顾|复盘|过一下|交流|谈到|分享|介绍|discuss(?:ed|ion)|reviewed|shared", re.I)
@@ -24,12 +30,15 @@ OWNER_TBD = re.compile(r"(?:负责人|责任人|人选|由谁|谁来)(?:还没�
 
 
 def extract_owner(body, speaker):
-    task, partners = joint_task(body)
-    lead, state = single_owner(task, speaker)
+    lead, state = single_owner(body, speaker)
     if state == "tbd":
         return None, state
-    if speaker and partners and re.match(r"我(?:会|将)?(?:和|与|跟|同)", body):
+    joint = JOINT.search(body)
+    partners = split_owners(next(p for p in joint.groups() if p)) if joint else []
+    if partners and body.startswith(("我和", "我与")):
         lead = speaker
+    if joint and joint.start() == 0 and partners:
+        lead = partners[0]
     names = list(dict.fromkeys(([lead] if lead else []) + partners))
     return ("、".join(names), "explicit") if names else (None, state)
 
@@ -108,23 +117,21 @@ def mock_extract(segments):
             text = s.text[a:b]
             # 同轮“你把……”后紧接时间开头的交付要求，两句共用连续、可定位的出处。
             deadline = DUE_PHRASE.match(text)
-            if (i and deadline and ACTION.search(text) and not NAMED_ASSIGNMENT.search(text[deadline.end():])
-                    and addresses_listener(s.text[slice(*spans[i-1])])):
+            if (i and deadline and ACTION.search(text) and "你" in s.text[slice(*spans[i-1])]):
                 sentences[-1] = replace(s, text=s.text[spans[i-1][0]:b])
             else:
                 sentences.append(replace(s, text=text))
     accepted, replies = set(), {}
     for j, reply in enumerate(sentences):
-        if not reply.speaker or not (re.search(r"你|做出来", reply.text) or ASSENT.match(PREFIX.sub("", reply.text))):
+        if not reply.speaker or not ("你" in reply.text or PREFIX.sub("", reply.text).startswith(("好", "行", "可以", "同意", "没问题"))):
             continue
         for i in range(j-1, -1, -1):
             offer = sentences[i]
             distance = reply.segment_index - offer.segment_index
-            if distance > 6:
+            if distance > 3:
                 break
             if (0 < distance and is_person_label(offer.speaker) and reply.speaker != offer.speaker
-                    and offered_task(offer.text)
-                    and accepts_offer(reply.text, offer.text, offer.speaker, adjacent=distance == 1)):
+                    and OFFER.search(offer.text) and not deferred(reply.text)):
                 accepted.add(i)
                 replies[j] = offer
                 break
@@ -138,27 +145,26 @@ def mock_extract(segments):
         excerpt = body[:240]
         if DISCUSSION.search(body) and not overview.discussion:
             overview.discussion.append(Claim(content=excerpt, evidence=[Quote(quote=excerpt, segment_index=s.segment_index)]))
-        for clause in assignment_clauses(body, CLAUSE_BREAK):
+        for clause in ([body] if JOINT.search(body) else CLAUSE_BREAK.split(body)):
             clause = clause.strip()
             if not clause:
                 continue
             owner, owner_state, raw, due_state = None, "unmentioned", None, "unmentioned"
-            task = (ACTION.search(clause) or any(joint_assignments(clause))) and not NO_ACTION.search(clause)
+            task = (ACTION.search(clause) or JOINT.search(clause)) and not NO_ACTION.search(clause)
             if DISCUSSION.search(clause) and not ASSIGNED.search(clause):
                 task = False
-            direct = addresses_listener(clause)
+            direct = "你" in clause and not clause.endswith(("？", "?"))
             if direct and not NO_ACTION.search(clause):
                 task = True
             evidence = [Quote(quote=clause, segment_index=s.segment_index)]
-            paired = index in replies and accepts_offer(clause, replies[index].text, replies[index].speaker,
-                                                        adjacent=s.segment_index == replies[index].segment_index + 1)
+            paired = index in replies
             if paired:
                 offer = replies[index]
-                main = offered_task(offer.text)
-                clause = OFFER.sub("", PREFIX.sub("", main), count=1).strip() or clause
+                offer_text = OFFER.sub("", PREFIX.sub("", offer.text), count=1).strip(" 。")
+                clause = offer_text or clause
                 evidence.insert(0, Quote(quote=offer.text, segment_index=offer.segment_index))
                 owner, owner_state, task = offer.speaker, "explicit", True
-            if deferred(clause) or re.match(r"^(?:谁来|由谁)负责", clause):
+            if deferred(clause) or any(w in clause for w in ("提议", "建议", "我可以")) or re.match(r"^(?:谁来|由谁)负责", clause):
                 kind = "question"
                 # “今天先不定测试时间”直接给出未决对象，可省去之前的对话铺垫。
                 delayed = re.search(r"(?:今天|目前|现在)(?:先)?不定([^，,。；;！？]+)[。；;！？]?$", clause)
@@ -188,9 +194,22 @@ def mock_extract(segments):
             else:
                 continue
             if kind == "question":
-                clause = pending_question(clause)
+                clause = pending_question(clause).replace("我提议", "是否").replace("我建议", "是否")
             items.append(Candidate(content=clause, item_type=kind, owner=owner, owner_status=owner_state,
                                    due_date_raw=raw, due_date_status=due_state,
                                    evidence=evidence, confidence=72 if kind == "question" else 94))
     # 结论与分工直接使用核对后的条目组装，避免模拟输出重复统计或拼写人名。
     return Extraction(participants=participants, summary=overview, items=items)
+
+
+def mock_summary(segments, cards):
+    """摘要模式只读取当前卡片。卡片没有出处时保留空数组。"""
+    sections = SummarySections()
+    for card in cards:
+        group = sections.other if card["confirmation_source"] == "unconfirmed" else (
+            sections.actions if card["item_type"] == "action_item" else sections.conclusions)
+        sources = [r["quote"] for r in card["source_refs"]] or [card["content"]]
+        evidence = [Quote(quote=q, segment_index=s.segment_index) for q in sources for s in segments if q in s.text]
+        if evidence or not card["source_refs"]:
+            group.append(Claim(content=card["summary_content"], evidence=evidence))
+    return sections

@@ -5,11 +5,14 @@ export const codepoints = (text: string): string[] => Array.from(text)
 export const slicePoints = (points: string[], start: number, end: number) => points.slice(start, end).join('')
 
 // 旧文档可能把元数据标题存为发言人；保留这些标题作为可引用的正文。
-const heading = /^(?:第.+(?:场|次|轮)会议(?:纪要|记录)?|(?:会议|活动)?(?:标题|主题|名称|日期|时间|地点|形式|议程|背景|参会人员?|摘要|备注))$/u
+const headings = new Set(['标题', '主题', '名称', '日期', '时间', '地点', '形式', '议程', '背景', '参会人', '参会人员', '摘要', '备注'])
+function isHeading(label: string) {
+  return headings.has(label.replace(/^(会议|活动)/u, '')) || /^第.+[场次轮]会议(?:纪要|记录)?$/u.test(label)
+}
 
 export function highlightSegment(points: string[], segment: Segment, source?: Ref | null) {
   const label = segment.speaker?.trim()
-  const speaker = label && !heading.test(label) ? label : null
+  const speaker = label && !isHeading(label) ? label : null
   const end = segment.char_end
   const text = slicePoints(points, segment.char_start, end)
   const prefix = speaker && /^([^:：]+)[:：]\s*/u.exec(text)

@@ -1,45 +1,51 @@
 """以会议行串行化短写事务；模型在两次事务之间运行，不持有连接。"""
 from collections import Counter
 from datetime import timedelta
-import re
 from uuid import uuid4
 
 from sqlalchemy import select, update
 
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import MeetingDocument, Minutes, MinutesItem
+from app.models import AuditLog, MeetingDocument, Minutes, MinutesItem
 from app.schemas.api import ItemOut, MinutesOut, Ref
 from . import llm_client
 from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
 from .mock_extractor import is_person_label
 from .datetime_parser import resolve_date
 from .grounder import Grounder, merge_refs, merge_summary_refs
-from .summary_builder import action_subject
-from .verifier import verify
+from .summary_builder import build_saved_summary, build_summary, saved_card_text
+from .verifier import verify_items
 
 
 def _view(session, row):
     groups = {"conclusions": [], "action_items": [], "pending_items": []}
     query = select(MinutesItem).where(MinutesItem.minutes_id == row.id, MinutesItem.deleted_at.is_(None))
     items = session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id)).all()
-    refs = row.summary_source_refs
-    grounder = None
-    if row.document_id and any(len({(r["document_id"], r["segment_index"]) for r in group}) < len(group)
-                               for group in [refs, *(item.source_refs for item in items)]):
-        # 仅旧稿有重复段号时额外加载一次该稿绑定的原文。
-        doc = session.get(MeetingDocument, row.document_id)
-        grounder = Grounder(doc.id, doc.normalized_text, ())
+    documents = {}
+
+    def display_refs(refs, summary=None):
+        # 旧稿可能含同段的多个区间，按各条引文绑定的文档补齐中间文字。
+        if len({(r["document_id"], r["segment_index"]) for r in refs}) == len(refs):
+            return merge_refs(refs, summary=summary)
+        result = []
+        for did in dict.fromkeys(r["document_id"] for r in refs):
+            if did not in documents:
+                doc = session.get(MeetingDocument, did)
+                documents[did] = Grounder(did, doc.normalized_text, ())
+            group = [r for r in refs if r["document_id"] == did]
+            result.extend(merge_refs(group, documents[did], summary=summary))
+        return result
+
     for item in items:
         group = "pending_items" if item.confirmation_source == "unconfirmed" else {
             "conclusion": "conclusions", "action_item": "action_items"}[item.item_type]
         view = ItemOut.model_validate(item)
-        if grounder:
-            view.source_refs = [Ref.model_validate(r) for r in merge_refs(item.source_refs, grounder)]
+        view.source_refs = [Ref.model_validate(r) for r in display_refs(item.source_refs)]
         groups[group].append(view)
     groups["pending_items"].sort(key=lambda item: (item.review_hint is None, item.confidence, item.ordinal))
     fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
-    fields["summary_source_refs"] = merge_summary_refs(refs, row.summary, grounder)
+    fields["summary_source_refs"] = display_refs(row.summary_source_refs, row.summary)
     if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
         fields["status"] = "saved" if row.document_id else "failed"
     return MinutesOut(**fields, **groups)
@@ -67,14 +73,44 @@ def _token(row):
     return tuple(getattr(row, key) for key in LOCK_FIELDS)
 
 
+def _summary_cards(session, rid):
+    query = select(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
+    rows = session.scalars(query.order_by(MinutesItem.ordinal, MinutesItem.id))
+    cards = [ItemOut.model_validate(i).model_dump(mode="json") for i in rows]
+    # 旧署名有时也在卡片正文中。只读取人工改过的行动项的历史字段，不把已删卡片送入模型。
+    previous = {c["id"]: [] for c in cards if c["item_type"] == "action_item" and c["is_manually_edited"]}
+    if previous:
+        edits = select(AuditLog.before_json).where(AuditLog.biz_id == rid, AuditLog.biz_type == "minutes",
+                                                  AuditLog.action == "edit", AuditLog.before_json.is_not(None))
+        for before in session.scalars(edits.order_by(AuditLog.id.desc())):
+            for group in ("action_items", "pending_items"):
+                for old in before.get(group, []):
+                    if old["id"] in previous:
+                        values = old.get("owner"), old.get("due_date_raw")
+                        if values not in previous[old["id"]]:
+                            previous[old["id"]].append(values)
+    for card in cards:
+        history = previous.get(card["id"], ())
+        card["summary_content"] = saved_card_text(card, history)
+        card["assignment_changed"] = any((card["owner"], card["due_date_raw"]) != pair for pair in history)
+    return cards
+
+
 def generate(db, config, mid, body):
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
         row = minutes_row(session, mid)
         require_unlocked(row)
         regenerate = body.mode == "regenerate"
+        scope = body.scope
+        if scope != "all" and (not row or row.document_id is None):
+            raise AppError(409, 40908, "请先生成完整纪要，再分项重新生成")
         if regenerate and not body.confirm_overwrite:
             raise AppError(409, 40908, "重新生成将覆盖旧稿，请先确认")
+        if row and not regenerate and row.document_id and (row.generation_attempt_id or "").startswith(("s-", "i-")):
+            # 分项生成中断时，ensure 复用旧稿，避免把局部覆盖扩大到全部内容。
+            row.status = "saved"
+            clear_lock(row)
         if row and row.status == "saved" and not regenerate:
             return _view(session, row)
         # 已获确认的重生成若中断，ensure 可在租约到期后接手同一版原文。
@@ -85,7 +121,7 @@ def generate(db, config, mid, body):
             session.add(row)
             session.flush()
         row.status = "generating"
-        row.generation_attempt_id = str(uuid4())
+        row.generation_attempt_id = {"summary": "s-", "items": "i-", "all": ""}[scope] + uuid4().hex
         row.target_document_id, row.source_content_hash, row.base_revision_no = doc.id, doc.content_hash, row.revision_no
         row.lease_expires_at = utcnow() + timedelta(seconds=180)
         token, rid, meeting_date = _token(row), row.id, meeting.meeting_date
@@ -98,8 +134,16 @@ def generate(db, config, mid, body):
             source = session.get(MeetingDocument, token[1])
             spans = snapshot(session, source)
             grounder = Grounder(source.id, source.normalized_text, spans)
-        result = llm_client.extract(db, config, rid, spans, metadata, body.guidance)
-        summary, refs, items = verify(result, grounder, meeting_date, metadata)
+            if scope == "summary":
+                cards = _summary_cards(session, rid)
+        if scope == "summary":
+            sections = llm_client.extract_summary(db, config, rid, spans, metadata, cards, body.guidance)
+            summary, refs = build_saved_summary(sections, cards, grounder, meeting_date, metadata)
+        else:
+            result = llm_client.extract(db, config, rid, spans, metadata, body.guidance)
+            items = verify_items(result.items, grounder, meeting_date, metadata)
+            if scope == "all":
+                summary, refs = build_summary(result.summary, items, grounder, meeting_date, metadata)
         with db.write() as session:
             meeting = meeting_row(session, mid, lock=True)
             row, current = minutes_row(session, mid), active_doc(session, mid)
@@ -110,20 +154,25 @@ def generate(db, config, mid, body):
             before = _view(session, row).model_dump(mode="json") if row.document_id else None
             if before:
                 before["status"] = "saved"
-            if overwrites:
-                session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
-                                .values(deleted_at=utcnow()))
-                meeting.allocation_revision += 1
-            ordinals = Counter()
-            for item in items:
-                kind = item["item_type"]
-                ordinals[kind] += 1
-                session.add(MinutesItem(minutes_id=rid, ordinal=ordinals[kind], **item))
-            row.document_id, row.summary, row.summary_source_refs = current.id, summary, refs
-            if not meeting.participants:
-                meeting.participants = [name for name in distinct_names(result.participants)
-                                        if is_person_label(name) and name in grounder.text]
-            row.status, row.needs_regenerate, row.last_generation_error = "saved", False, None
+            if scope != "summary":
+                if overwrites:
+                    session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
+                                    .values(deleted_at=utcnow()))
+                    meeting.allocation_revision += 1
+                ordinals = Counter()
+                for item in items:
+                    kind = item["item_type"]
+                    ordinals[kind] += 1
+                    item["source_refs"] = merge_refs(item["source_refs"], grounder)
+                    session.add(MinutesItem(minutes_id=rid, ordinal=ordinals[kind], **item))
+                row.document_id, row.needs_regenerate = current.id, False
+                if not meeting.participants:
+                    meeting.participants = [name for name in distinct_names(result.participants)
+                                            if is_person_label(name) and name in grounder.text]
+            if scope != "items":
+                row.summary, row.summary_source_refs = summary, refs
+            row.summary_needs_regenerate = scope == "items"
+            row.status, row.last_generation_error = "saved", None
             row.revision_no += 1
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
             row.prompt_version = llm_client.PROMPT_VERSION
@@ -131,7 +180,8 @@ def generate(db, config, mid, body):
             session.flush()
             after = _view(session, row)
             if overwrites:
-                audit(session, "minutes", rid, "regenerate_overwrite", before, after.model_dump(mode="json"))
+                action = "regenerate_overwrite" if scope == "all" else f"regenerate_{scope}"
+                audit(session, "minutes", rid, action, before, after.model_dump(mode="json"))
             return after
     except Exception as exc:
         with db.write() as session:
@@ -209,36 +259,6 @@ def _update_item(item, edit, grounder, meeting_date, index):
     item.is_manually_edited = True
 
 
-def _refresh_summary(before, after, participants):
-    """只改系统摘要统计；栏目从空变为有内容或清空时才更新正文及其锚点。"""
-    summary, refs = before["summary"], before["summary_source_refs"]
-    lines = summary.split("\n")
-    if (len(lines) < 5 or not lines[0].startswith("会议主题：") or not lines[1].startswith("会议时间：")
-            or not lines[2].startswith("本次会议主要讨论：")
-            or not re.match(r"^核心结论（共 \d+ 项）：", lines[3])
-            or not re.match(r"^行动待办（共 \d+ 项，另有 \d+ 项待确认）：", lines[4])):
-        return summary, refs
-
-    refs = list(refs)
-    for index, group, empty in ((3, "conclusions", "暂无已确认结论。"), (4, "action_items", "暂无已确认行动项。")):
-        items = after[group]
-        _, _, body = lines[index].partition("：")
-        if items and body == empty:
-            entries = {}
-            for item in items[:4]:
-                text = action_subject(item["content"], item, participants) if group == "action_items" else item["content"]
-                anchor = text.rstrip("。；;") or text
-                entries.setdefault(anchor, []).extend(item["source_refs"])
-            body = "；".join(entries) + "。"
-            refs.extend({**r, "anchor_texts": [anchor]} for anchor, sources in entries.items() for r in sources)
-        elif before[group] and not items:
-            body = empty
-        heading = (f"核心结论（共 {len(items)} 项）" if group == "conclusions" else
-                   f"行动待办（共 {len(items)} 项，另有 {len(after['pending_items'])} 项待确认）")
-        lines[index] = heading + "：" + body
-    return "\n".join(lines), refs
-
-
 def edit(db, rid, body):
     # 先查稳定的父键，再以与生成流程相同的顺序加锁；防止 MySQL 交叉锁等待。
     with db.read() as session:
@@ -292,13 +312,23 @@ def edit(db, rid, body):
         row.revision_no += 1
         session.flush()
         refs = row.summary_source_refs
-        if (body.items or body.delete_item_ids) and "summary" not in body.model_fields_set:
-            updated = _view(session, row).model_dump(mode="json")
-            row.summary, refs = _refresh_summary(before, updated, meeting.participants)
+        if "summary" in body.model_fields_set:
+            row.summary_needs_regenerate = False
+        elif body.items or body.delete_item_ids:
+            row.summary_needs_regenerate = True
         if "summary_source_refs" in body.model_fields_set:
             if body.summary_source_refs is None:
                 raise AppError(422, 42212, "摘要出处须为数组")
-            refs = grounder.validate_manual(body.summary_source_refs, row.summary)
+            # 摘要和卡片可独立生成，历史摘要引用继续绑定它自己的原文版本。
+            docs = {r["document_id"] for r in row.summary_source_refs} | {row.document_id, active_doc(session, mid).id}
+            refs = []
+            for did in dict.fromkeys(r.document_id for r in body.summary_source_refs):
+                source = session.get(MeetingDocument, did) if did in docs else None
+                if not source or source.meeting_id != mid:
+                    raise AppError(422, 42212, "摘要出处不属于该纪要的原文版本")
+                locator = grounder if did == doc.id else Grounder(did, source.normalized_text, snapshot(session, source))
+                group = [r for r in body.summary_source_refs if r.document_id == did]
+                refs.extend(merge_summary_refs(locator.validate_manual(group, row.summary), row.summary, locator))
         if row.summary != before["summary"] or "summary_source_refs" in body.model_fields_set:
             row.summary_source_refs = merge_summary_refs(refs, row.summary, grounder)
         session.flush()

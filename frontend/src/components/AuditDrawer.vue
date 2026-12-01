@@ -11,7 +11,10 @@ import AuditChangeList from './AuditChangeList.vue'
 const props = defineProps<{ meetingId: number }>()
 defineEmits<{ close: [] }>()
 const logs = ref<Audit[]>([]), loading = ref(true), error = ref('')
-const names = { update_meeting: '编辑主题', delete: '删除会议', replace_document: '替换原文', regenerate_overwrite: '重新生成纪要', edit: '编辑纪要' }
+const names: Record<Audit['action'], string> = {
+  update_meeting: '编辑主题', delete: '删除会议', replace_document: '替换原文', edit: '编辑纪要',
+  regenerate_summary: '重新生成摘要', regenerate_items: '重新生成事项', regenerate_overwrite: '重新生成全部',
+}
 const entries = computed(() => historyEntries(logs.value))
 let sequence = 0
 async function load() {

@@ -7,7 +7,7 @@ import { ApiError, errorText } from '../api/client'
 import {
   exportMinutes, generateMinutes, getLatestDocument, getMeeting, getMinutes, patchMinutes, replaceDocument,
 } from '../api/stage1'
-import type { Document, ExportFormat, Meeting, Minutes, Ref as Source } from '../types/stage1'
+import type { Document, ExportFormat, Meeting, Minutes, RegenerateScope, Ref as Source } from '../types/stage1'
 import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
@@ -16,7 +16,8 @@ import { localMinute, meetingTime } from '../utils/meetingForm'
 import MinutesEditor from '../components/MinutesEditor.vue'
 import TranscriptInput from '../components/TranscriptInput.vue'
 import TranscriptPane from '../components/TranscriptPane.vue'
-import { ask, askDraft } from '../utils/decisions'
+import { ask, askDraft, useSavedMinutes } from '../utils/decisions'
+import { applyRegeneratedSection, draftStatus, regenerateOptions } from '../utils/workbench'
 import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { useDraftGuard } from '../utils/draftGuard'
@@ -40,6 +41,7 @@ onBeforeUnmount(() => { alive = false })
 
 const auditDrawer = ref<InstanceType<typeof AuditDrawer>>()
 const regenerateOpen = ref(false), guidance = ref('')
+const regenerateScope = ref<RegenerateScope>('all')
 // 打开记录时若恰逢保存请求结束，重新读取已提交的记录。
 watch([() => minutes.value?.revision_no, () => latest.value?.id, () => meeting.value?.updated_at], () => {
   void auditDrawer.value?.load()
@@ -149,20 +151,44 @@ function closeRegenerate() {
   regenerateOpen.value = false
   guidance.value = ''
 }
+async function openRegenerate(scope: RegenerateScope) {
+  if (busy.value || loading.value) return
+  if (scope === 'summary' && !(await useSavedMinutes('summary', dirty.value, save))) return
+  regenerateScope.value = scope
+  regenerateOpen.value = true
+}
 function confirmRegenerate() {
   const text = guidance.value
   closeRegenerate()
-  void generate('regenerate', text)
+  void generate('regenerate', regenerateScope.value, text)
 }
-async function generate(mode: 'ensure' | 'regenerate', instructions?: string) {
+function acceptGenerated(result: Minutes, scope?: RegenerateScope) {
+  if (!scope || scope === 'all' || !minutes.value || !draft.value) { acceptMinutes(result); return }
+  if (result.revision_no !== minutes.value.revision_no + 1) {
+    // 另一个窗口也已保存。保留草稿的旧版本号，防止下一次 PATCH 覆盖并发修改。
+    const patch = submission.value?.patch
+    const keepEdits = scope === 'summary' ? patch?.items || patch?.delete_item_ids
+      : patch?.summary !== undefined || patch?.summary_source_refs
+    if (keepEdits) {
+      errorCode.value = 40901
+      error.value = '生成已完成，服务器另有修改。当前草稿已保留，请核对后重新载入已保存版本。'
+    } else acceptMinutes(result)
+    return
+  }
+  minutes.value = result
+  applyRegeneratedSection(draft.value, result, scope)
+  editor.value?.finishRegeneratedSection(scope)
+  resetLink()
+}
+async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, instructions?: string) {
   if (busy.value || loading.value) return
   if (mode === 'ensure' && dirty.value) return
   operation.value = 'generate'; clearFeedback(); target.value = null
   try {
-    const result = await generateMinutes(id, mode, mode === 'regenerate', instructions)
+    const result = await generateMinutes(id, mode, mode === 'regenerate', instructions, scope)
     if (!alive) return
-    acceptMinutes(result)
-    message.value = mode === 'ensure' ? '纪要已就绪' : '已根据最新原文重新生成'
+    acceptGenerated(result, scope)
+    message.value = scope ? regenerateOptions[scope].success : '纪要已就绪'
     // 生成可能回填参会人，另一个窗口也可能更换原文，分别应用成功的回读结果。
     const [info, doc] = await Promise.allSettled([getMeeting(id), getLatestDocument(id)])
     const failures = []
@@ -170,7 +196,7 @@ async function generate(mode: 'ensure' | 'regenerate', instructions?: string) {
     else failures.push('会议信息读取失败。' + errorText(info.reason))
     if (doc.status === 'fulfilled') latest.value = doc.value
     else failures.push('最新原文读取失败。' + errorText(doc.reason))
-    if (failures.length) error.value = '纪要已保存。' + failures.join(' ')
+    if (failures.length) error.value += '纪要已保存。' + failures.join(' ')
   } catch (cause) { feedback(cause) }
   finally { operation.value = '' }
 }
@@ -262,10 +288,7 @@ function meetingSaved(value: Meeting) {
 }
 async function exportFile(format: ExportFormat) {
   if (exportDisabled.value || !minutes.value || !meeting.value) return
-  if (dirty.value) {
-    const choice = await askDraft(true)
-    if (choice === 'cancel' || (choice === 'accept' && !(await save()))) return
-  }
+  if (!(await useSavedMinutes('export', dirty.value, save))) return
   exporting.value = true
   try {
     const { blob, filename } = await exportMinutes(minutes.value.id, format, meeting.value)
@@ -286,7 +309,7 @@ async function exportFile(format: ExportFormat) {
     <button v-if="invalid !== undefined" @click="editor?.locate(invalid)">定位到该项</button>
     <button v-else-if="!meeting || errorCode === 40901 || errorCode === 40902 || errorCode === 0" :disabled="busy || loading" @click="reload">
       {{ errorCode === 40901 ? '重新载入已保存版本' : '重新载入' }}</button>
-    <button v-else-if="errorCode === 40908" :disabled="busy" @click="regenerateOpen = true">确认覆盖…</button>
+    <button v-else-if="errorCode === 40908" :disabled="busy" @click="openRegenerate(regenerateScope)">确认覆盖…</button>
   </div>
   <template v-if="meeting && latest && !loading">
     <div class="work-heading">
@@ -295,7 +318,12 @@ async function exportFile(format: ExportFormat) {
           <span>模型 · {{ minutes?.model_name || meeting.model_name || '尚无记录' }}</span><span>最后修改时间 · {{ lastModified }}</span></p></div>
       <div class="toolbar-actions">
         <button :disabled="busy" @click="editInfo = true">编辑主题</button>
-        <button v-if="saved" :disabled="busy" @click="regenerateOpen = true">{{ operation === 'generate' ? '重新生成中…' : '重新生成' }}</button>
+        <el-dropdown v-if="saved" trigger="click" :disabled="busy" @command="openRegenerate">
+          <button :disabled="busy">{{ operation === 'generate' ? '重新生成中…' : '重新生成 ▾' }}</button>
+          <template #dropdown><el-dropdown-menu>
+            <el-dropdown-item v-for="(option, scope) in regenerateOptions" :key="scope" :command="scope">{{ option.label }}</el-dropdown-item>
+          </el-dropdown-menu></template>
+        </el-dropdown>
         <el-dropdown trigger="click" :disabled="exportDisabled" @command="exportFile">
           <button :disabled="exportDisabled">{{ exporting ? '导出中…' : '导出 ▾' }}</button>
           <template #dropdown><el-dropdown-menu>
@@ -306,7 +334,7 @@ async function exportFile(format: ExportFormat) {
       </div>
     </div>
     <div class="work-toolbar">
-      <span class="draft-status" :class="{ changed: dirty }"><i></i>{{ dirty ? '有未保存修改' : minutes?.needs_regenerate ? '原文已更新，待重新生成' : saved ? '已保存' : '尚无已保存纪要' }}</span>
+      <span class="draft-status" :class="{ changed: dirty || minutes?.needs_regenerate || minutes?.summary_needs_regenerate }"><i></i>{{ draftStatus(minutes, dirty, saved) }}</span>
       <div class="toolbar-actions">
         <button v-if="!saved" class="primary" :disabled="busy" @click="generate('ensure')">{{ operation === 'generate' ? '生成中…' : '生成摘要' }}</button>
         <template v-else>
@@ -316,6 +344,7 @@ async function exportFile(format: ExportFormat) {
       </div>
     </div>
     <p v-if="minutes?.needs_regenerate" class="notice amber">原文已改，待重新生成。当前纪要的出处仍指向生成时的原文。</p>
+    <p v-if="minutes?.summary_needs_regenerate" class="notice amber">事项已更新，会议摘要尚未同步，可点击「重新生成 ▾ → 重新生成摘要」按需刷新。</p>
     <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
     <p v-if="message" class="notice success" role="status">{{ message }}</p>
     <div class="work-grid" :class="{ 'with-save-bar': dirty }">
@@ -335,10 +364,12 @@ async function exportFile(format: ExportFormat) {
     </div>
   </template>
   <MeetingDialog v-if="editInfo && meeting" ref="infoDialog" :meeting="meeting" @close="editInfo = false" @saved="meetingSaved" />
-  <AppDialog v-if="regenerateOpen" title="重新生成纪要？" compact @cancel="closeRegenerate">
-    <p class="dialog-message">将基于最新原文生成，成功后会覆盖已保存纪要和当前编辑。</p>
+  <AppDialog v-if="regenerateOpen" :title="regenerateOptions[regenerateScope].title" compact @cancel="closeRegenerate">
+    <p class="dialog-message">{{ regenerateOptions[regenerateScope].description }}</p>
+    <p v-if="regenerateScope === 'summary' && (submission?.patch.summary !== undefined || submission?.patch.summary_source_refs)" class="notice amber">当前未保存的摘要编辑也会被覆盖。</p>
+    <p v-if="regenerateScope === 'items' && (submission?.patch.items || submission?.patch.delete_item_ids)" class="notice amber">当前未保存的事项编辑也会被覆盖。</p>
     <label class="guidance-field">补充提示（选填）
-      <textarea v-model="guidance" maxlength="1000" rows="3" placeholder="例如：重点突出预算限制、把海报和报名表拆成独立行动项、留意每位负责人和截止时间…"></textarea>
+      <textarea v-model="guidance" maxlength="1000" rows="3" placeholder="例如：重点说明会议讨论的预算限制"></textarea>
     </label>
     <template #actions><button @click="closeRegenerate">取消</button>
       <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></template>

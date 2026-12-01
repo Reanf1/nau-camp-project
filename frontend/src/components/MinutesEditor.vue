@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import type { Kind, Ref as Source } from '../types/stage1'
+import type { Kind, Ref as Source, RegenerateScope } from '../types/stage1'
 import { actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, syncSummaryHeaders, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { summaryFragments } from '../utils/codepoint'
 import { ask } from '../utils/decisions'
@@ -41,7 +41,17 @@ async function locate(key: Target) {
   input?.focus({ preventScroll: true })
   input?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
-defineExpose({ locate })
+// 局部生成后只结束被覆盖栏目的编辑，其余卡片仍可确认或撤销。
+function finishRegeneratedSection(scope: Exclude<RegenerateScope, 'all'>) {
+  if (scope === 'summary') {
+    undo.delete('summary')
+    preview.value = null
+  } else {
+    for (const key of undo.keys()) if (key !== 'summary') undo.delete(key)
+    fresh.clear()
+  }
+}
+defineExpose({ locate, finishRegeneratedSection })
 function add(kind: Kind, pending: boolean) {
   let key = -1
   while (rowFor(key)) key--

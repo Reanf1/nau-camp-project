@@ -1,7 +1,7 @@
 import { download, get, request } from './client'
 import { exportFilename } from '../utils/exportFilename'
 import type {
-  Audit, Capabilities, Document, ExportFormat, Meeting, MeetingFields, MetadataExtractOut, Minutes, MinutesPatch, Transcript,
+  Audit, Capabilities, Document, ExportFormat, Meeting, MeetingFields, MetadataExtractOut, Minutes, MinutesPatch, RegenerateScope, Transcript,
 } from '../types/stage1'
 
 const meetings = '/v1/meetings'
@@ -36,9 +36,9 @@ export const replaceDocument = (id: number, source: Transcript, confirm = false)
 export const getAuditLogs = (id: number) =>
   request<Audit[]>({ url: meetingUrl(id) + '/audit-logs', headers: { 'Cache-Control': 'no-cache' } })
 export const getMinutes = (id: number) => get<Minutes>(meetingUrl(id) + '/minutes')
-export const generateMinutes = (id: number, mode: 'ensure' | 'regenerate', confirm = false, guidance?: string) =>
+export const generateMinutes = (id: number, mode: 'ensure' | 'regenerate', confirm = false, guidance?: string, scope?: RegenerateScope) =>
   request<Minutes>({ method: 'POST', url: meetingUrl(id) + '/minutes:generate', timeout: 120_000,
-    data: { mode, confirm_overwrite: confirm, guidance: guidance?.trim() || undefined } })
+    data: { mode, confirm_overwrite: confirm, guidance: guidance?.trim() || undefined, scope } })
 export const patchMinutes = (id: number, data: MinutesPatch) =>
   request<Minutes>({ method: 'PATCH', url: '/v1/minutes/' + id, data })
 export async function exportMinutes(minutesId: number, format: ExportFormat, meeting: Meeting) {

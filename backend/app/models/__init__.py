@@ -57,6 +57,7 @@ class Minutes(Timestamps, Base):
     document_id: Mapped[int | None] = mapped_column(ForeignKey("meeting_document.id", ondelete="RESTRICT"))
     status: Mapped[str] = mapped_column(String(16), default="pending")
     needs_regenerate: Mapped[bool] = mapped_column(default=False, server_default="0")
+    summary_needs_regenerate: Mapped[bool] = mapped_column(default=False, server_default="0")
     generation_attempt_id: Mapped[str | None] = mapped_column(String(36))
     target_document_id: Mapped[int | None] = mapped_column(ForeignKey("meeting_document.id", ondelete="RESTRICT"))
     source_content_hash: Mapped[str | None] = mapped_column(String(64))

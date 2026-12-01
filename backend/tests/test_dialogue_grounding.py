@@ -113,12 +113,14 @@ def test_other_known_participant_prevents_subject_prefix():
 
 
 def test_named_confirmation_cannot_accept_another_volunteer():
-    from app.services.verifier import accepts_offer, owner_supported
-
-    reply = "没问题，赵宁你明天下午五点前确认一下报告厅。"
-    assert accepts_offer(reply, "报告厅这边我来确认。", "赵宁")
-    assert not accepts_offer(reply, "报告厅这边我来确认。", "李航")
-    assert not owner_supported("赵宁", ["赵宁你觉得报告厅方便吗？"])
+    source = "李航：我在找会议室。\n主持：没问题，赵宁你明天下午五点前确认一下报告厅。"
+    text, _, spans = prepare(source, 1000)
+    clue = Quote(quote=spans[1].text, segment_index=1)
+    candidates = [item("action_item", "确认报告厅", [clue], n) for n in ("赵宁", "李航")]
+    metadata = {"participants":["赵宁","李航"], "title":"筹备会", "meeting_date":"2026-12-01","meeting_hour":"09:00"}
+    _, _, (saved, wrong) = verify(Extraction(summary={}, items=candidates), Grounder(1, text, spans), DAY, metadata)
+    assert saved["owner"] == "赵宁" and saved["confirmation_source"] == "ai_confirmed"
+    assert wrong["owner"] is None and wrong["confirmation_source"] == "unconfirmed"
 
 
 @pytest.mark.parametrize("claim,source,expected", [
@@ -134,14 +136,10 @@ def test_spoken_question_keeps_quantities_and_negation(claim, source, expected):
 
 
 def test_followup_keeps_invitation_requirements_and_excludes_another_assignment():
-    from app.services.verifier import action_sentences
-
-    directive = "可以，你负责联系。"
-    detail = "至少确认她有没有意向以及时间方不方便。"
-    task = INVITE.removeprefix("李航")
-    assert action_sentences(task, [directive + detail], directive, {"王悦"}) == [directive, detail]
-    others_task = "王悦负责确认她是否愿意做主题分享以及时间是否方便。"
-    assert action_sentences(task, [directive + others_task], directive, {"王悦"}) == [directive]
+    text, _, spans = prepare(TRANSCRIPT, 1000)
+    candidate = item("action_item", INVITE, [quote(3), quote(4)], "李航")
+    _, _, (saved,) = verify(Extraction(summary={}, items=[candidate]), Grounder(1, text, spans), DAY)
+    assert saved["owner"] == "李航" and "时间方不方便" in saved["source_refs"][-1]["quote"]
 
 
 POSTER_OFFER = "我这边可以先做海报，但是场地没定，海报下面那一块就没法写。嘉宾介绍也还没有。"
@@ -228,10 +226,10 @@ def test_mock_device_questions_keep_only_pending_objects(client):
 
 @pytest.mark.parametrize("delivery,display", [
     ("周四下午六点前发群里。", "2026-12-03 18:00"), ("周四下午六点前提交预算。", None)])
-def test_narrow_directive_quote_recovers_only_its_own_delivery(delivery, display):
+def test_directive_deadline_requires_delivery_evidence(delivery, display):
     raw = "王悦：我可以做海报，但是场地没定。\n陈晨：你先出初稿。" + delivery
     text, _, spans = prepare(raw, 1000)
-    candidate = item("action_item", "王悦负责出海报初稿", [Quote(quote="你先出初稿。", segment_index=1)],
+    candidate = item("action_item", "王悦负责出海报初稿", [Quote(quote="你先出初稿。" + (delivery if display else ""), segment_index=1)],
                      "王悦", "周四下午六点前")
     _, _, (saved,) = verify(Extraction(summary=[], items=[candidate]), Grounder(1, text, spans), DAY)
     assert saved["due_time_display"] == display

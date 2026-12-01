@@ -34,11 +34,12 @@ def test_pending_question_omits_redundant_parenthetical_status():
 
 
 def test_compound_object_nouns_not_mistaken_for_joint_owners():
-    from app.services.transcript import joint_assignments
-    assert list(joint_assignments("许涛可以先把评审打分表的公式和汇总模板核对一遍。")) == []
-    assert list(joint_assignments("张凯负责决赛现场网络压测和直播推流测试。")) == []
-    assert [ns for _, ns in joint_assignments("李航负责准备转接头，并和赵宁一起测试设备。")] == [["赵宁"]]
-    assert [ns for _, ns in joint_assignments("周明拉上林夏核对清单。")] == [["林夏"]]
+    source = "张凯负责决赛现场网络压测和直播推流测试。"
+    task = Candidate(item_type="action_item", content="网络压测和直播推流测试", owner="张凯",
+                     owner_status="explicit", due_date_raw=None, due_date_status="unmentioned",
+                     evidence=[Quote(quote=source)])
+    _, _, (saved,) = check(source, task, None)
+    assert (saved["owner"], saved["confirmation_source"]) == ("张凯", "ai_confirmed")
 
 
 def test_spaced_chinese_month_day_matches_unspaced_claim():
@@ -114,7 +115,7 @@ def test_explicit_veto_is_scoped_to_the_decision(raw, claim, ok):
     assert (saved["confirmation_source"] == "ai_confirmed") is ok
 
 
-def test_structured_sections_preserve_model_wording_partial_refs_and_skip_greetings():
+def test_structured_sections_preserve_model_wording_and_located_partial_refs():
     raw = "先同步一下最新情况。\n今天过一下进展。\n验收地点改为北区。\n清单周五提交。"
     ref = Quote(quote="验收地点改为北区。")
     item = Candidate(item_type="conclusion", content="验收地点改为北区", evidence=[ref], owner=None,
@@ -123,7 +124,7 @@ def test_structured_sections_preserve_model_wording_partial_refs_and_skip_greeti
     model = SummarySections(discussion=[Claim(content="先同步一下最新情况。", evidence=[Quote(quote="先同步一下最新情况。")])],
                             conclusions=[claim])
     summary, refs, _ = check(raw, item, None, model)
-    assert "同步一下" not in summary and "今天过一下进展" not in summary and "验收" in summary.splitlines()[0]
+    assert summary.splitlines()[0] == "本次会议主要讨论：先同步一下最新情况。"
     assert summary.splitlines()[1].endswith("：" + claim.content + "。")
     assert any(claim.content in r["anchor_texts"] and r["quote"] == ref.quote for r in refs)
 

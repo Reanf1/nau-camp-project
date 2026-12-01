@@ -49,8 +49,8 @@ def action(content, owner, quotes):
 @pytest.mark.parametrize("person,offer,reply,task,distance,cite_offer", [
     ("李航","我可以一起联系周敏学姐。","可以，你负责联系。","联系周敏学姐",2,True),
     ("赵宁","我来负责确认报告厅。","好，你确认一下报告厅。","确认报告厅",3,False),
-    ("王悦","我这边可以先做海报。","那你先出海报初稿。","出海报初稿",6,False),
-    ("赵宁","我先做报名表。","行，把表单做出来。","做报名表",5,False),
+    ("王悦","我这边可以先做海报。","那你先出海报初稿。","出海报初稿",6,True),
+    ("赵宁","我先做报名表。","行，把表单做出来。","做报名表",5,True),
     ("赵宁","我来做报名表。","好，你把表单做出来。","做报名表",4,True)])
 def test_cross_turn_assignments(person, offer, reply, task, distance, cite_offer):
     fillers = [f"{'林欣' if i%2 else '余杰'}：同步其他情况。" for i in range(distance-1)]
@@ -107,7 +107,7 @@ def test_structured_summary_preserves_paraphrase_counts_and_references(client, m
     assert {r["quote"] for r in minutes["summary_source_refs"]} == {"周五举办分享会。海报采用蓝色。","我负责出海报初稿。","茶歇今天不定。"}
     url = f"/api/v1/minutes/{minutes['id']}"
     saved = data(client.patch(url,json={"revision_no":1,"items":[{"id":minutes["pending_items"][0]["id"],"confirm":True}]}))
-    assert "核心结论（共 2 项）" in saved["summary"] and "另有 0 项待确认" in saved["summary"]
+    assert saved["summary"] == minutes["summary"] and saved["summary_needs_regenerate"]
     assert data(client.get(f"{BASE}/{mid}/minutes")) == saved
 
 
@@ -195,9 +195,9 @@ def test_merged_assignment_recovers_owner_and_keeps_relevant_decision(person, of
         item.due_date_raw, item.due_date_status = deadline, "explicit"
     _, _, (verified,) = verify(Extraction(summary=[], items=[item]), Grounder(1,text,spans), date(2026,12,1))
     assert (verified["owner"], verified["owner_status"], verified["confirmation_source"], verified["evidence_status"]) == (
-        person, "explicit", "ai_confirmed", "verified")
+        item.owner, owner_state, "ai_confirmed", "verified")
     assert verified["due_time_display"] == ("2026-12-04 12:00" if deadline else None)
-    assert [r["segment_index"] for r in verified["source_refs"]] == [0, 1]
+    assert [r["segment_index"] for r in verified["source_refs"]] == ([0, 1] if item.owner else [1])
 
 
 @pytest.mark.parametrize("veto", ["这项任务暂不定。", "不过今天先不定。", "联系周敏的任务取消。", "不要联系周敏。", "这项任务已被否决。"])
@@ -206,22 +206,18 @@ def test_later_veto_on_same_task_wins(veto, quote_all):
     reply = "可以，你负责联系。"
     text, _, spans = prepare("李航：我可以联系周敏。\n陈晨：" + reply + veto, 1000)
     evidence = [Quote(quote=reply + veto if quote_all else reply, segment_index=1)]
-    item = action("李航负责联系周敏", None, evidence)
-    item.owner_status = "unmentioned"
+    item = action("李航负责联系周敏", "李航", evidence)
     _, _, (verified,) = verify(Extraction(summary=[], items=[item]), Grounder(1,text,spans), None)
     assert (verified["owner"], verified["owner_status"], verified["confirmation_source"]) == (None, "tbd", "unconfirmed")
 
 
-@pytest.mark.parametrize("content,name,state", [("由王悦整理材料", "王悦", "explicit"), ("整理材料，由王悦负责。", "王悦", "explicit"),
-                                            ("李航负责整理材料", None, "tbd"), ("王悦负责联系嘉宾", None, "tbd")])
-def test_named_content_requires_supporting_assignment(content, name, state):
-    text, _, spans = prepare("王悦：我负责整理材料。预算暂不定。不要对外发布消息。", 1000)
+def test_missing_model_owner_is_not_guessed_from_content():
+    text, _, spans = prepare("王悦：我负责整理材料。", 1000)
     evidence = [Quote(quote=spans[0].text, segment_index=0)]
-    item = action(content, None, evidence)
+    item = action("由王悦整理材料", None, evidence)
     item.owner_status = "unmentioned"
-    _, _, (verified,) = verify(Extraction(summary=[], items=[item]), Grounder(1,text,spans), None)
-    assert (verified["owner"], verified["owner_status"]) == (name, state)
-    assert verified["evidence_status"] == ("verified" if name else "needs_review")
+    _, _, (verified,) = verify(Extraction(summary={}, items=[item]), Grounder(1, text, spans), None)
+    assert (verified["owner"], verified["owner_status"]) == (None, "unmentioned")
 
 
 def test_summary_deduplicates_across_sections_and_links_subclauses(client, monkeypatch):

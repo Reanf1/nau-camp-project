@@ -13,6 +13,7 @@ from app.core.config import BACKEND_DIR
 SCHEMA = BACKEND_DIR.parent / "db" / "schema.sql"
 VERSION = "001_phase1_base"
 PRE_REFINEMENT_CHECKSUM = "8b3599efc1361faf821f288c0821163d639be531d042ca9cddabf288dc524187"
+PRE_SUMMARY_FLAG_CHECKSUM = "d1deb3e9aa880b6b2323359a985f0a259f1462890472074ddd3da6493cd33846"
 
 
 def upgrade_stage1(conn, statements, mysql):
@@ -115,9 +116,12 @@ class Database:
                 if old == checksum:
                     return
                 if old:
-                    if old != PRE_REFINEMENT_CHECKSUM:
+                    if old == PRE_REFINEMENT_CHECKSUM:
+                        upgrade_stage1(conn, statements, mysql)
+                    elif old != PRE_SUMMARY_FLAG_CHECKSUM:
                         raise RuntimeError("已应用的阶段一迁移校验和不一致")
-                    upgrade_stage1(conn, statements, mysql)
+                    if "summary_needs_regenerate" not in {c["name"] for c in inspect(conn).get_columns("minutes")}:
+                        conn.exec_driver_sql("ALTER TABLE minutes ADD COLUMN summary_needs_regenerate BOOL NOT NULL DEFAULT '0'")
                     if not mysql and conn.exec_driver_sql("PRAGMA foreign_key_check").first():
                         raise RuntimeError("升级后的外键引用不一致")
                     conn.execute(text("UPDATE schema_migration SET checksum=:c WHERE version=:v"),

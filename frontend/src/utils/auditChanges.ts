@@ -11,17 +11,13 @@ function people(names: unknown) { return Array.isArray(names) ? value(names.join
 function time(data: Snapshot) { return value([data.meeting_date, data.meeting_hour].filter(Boolean).join(' ')) }
 
 function summaryLines(text: string) {
-  return text.split(/\r?\n/).map(raw => raw.trim()).filter(Boolean).map((raw, index) => {
-    const parts = /^([^：:]+?)(（共[^）]+）)?[：:](.*)$/u.exec(raw)
-    return { raw, index, label: parts?.[1].trim() ?? '', body: parts ? ((parts[2] ?? '') + parts[3]).trim() : raw, block: -1 }
+  return text.split('\n').map(raw => raw.trim()).filter(Boolean).map((raw, index) => {
+    const colon = raw.search(/[：:]/)
+    return { raw, index, label: colon > 0 ? raw.slice(0, colon).trim() : '', body: colon > 0 ? raw.slice(colon + 1).trim() : raw, block: -1 }
   })
 }
 
 function summaryChanges(before: string, after: string): string[] {
-  // 只忽略系统栏目标题里的统计，用户在正文和自定义栏目中写的数量仍参与比较。
-  const counts = /^([ \t]*(?:核心结论|行动待办))[ \t]*[（(]\s*共\s*\d+\s*项(?:\s*[，,]\s*另有\s*\d+\s*项\s*待确认)?\s*[）)](?=[ \t]*[：:])/gmu
-  before = before.replace(counts, '$1')
-  after = after.replace(counts, '$1')
   if (before === after) return []
   const old = summaryLines(before), next = summaryLines(after)
   type Line = typeof old[number]
@@ -77,23 +73,20 @@ function cards(data: Snapshot) {
 }
 
 // 段号从一开始展示，同一位置在不同版本的原文中仍是不同的出处。
-function refChanges(before: unknown, after: unknown, automatic?: Map<string, Ref>): string[] {
+function refChanges(before: unknown, after: unknown): string[] {
   const bySentence = (raw: unknown) => new Map(uniqueSentenceRefs(Array.isArray(raw) ? raw : []).map(ref => [sourceKey(ref), ref]))
   const old = bySentence(before), next = bySentence(after)
   const anchors = (ref: Ref) => JSON.stringify([...(ref.anchor_texts ?? [])].sort())
-  const sameRange = (a: Ref | undefined, b: Ref) => a?.char_start === b.char_start && a?.char_end === b.char_end
-  const added: Ref[] = [], removed = [...old.values()].filter(ref => !next.has(sourceKey(ref)) && (!automatic || automatic.has(sourceKey(ref))))
-  const moved: Ref[] = [], reanchored: Ref[] = []
+  const added: Ref[] = [], moved: Ref[] = [], reanchored: Ref[] = []
+  const removed = [...old.values()].filter(ref => !next.has(sourceKey(ref)))
   for (const [key, ref] of next) {
-    const previous = old.get(key), auto = automatic?.get(key)
-    // 同一段也可同时发生自动更新子句和手动改定位，分别对比两者。
-    const autoRange = sameRange(auto, ref), autoAnchors = auto && anchors(auto) === anchors(ref)
+    const previous = old.get(key)
     if (!previous) {
-      if (!(autoRange && autoAnchors)) added.push(ref)
+      added.push(ref)
       continue
     }
-    if (!sameRange(previous, ref) && !autoRange) moved.push(ref)
-    if (anchors(ref) !== anchors(previous) && !autoAnchors) reanchored.push(ref)
+    if (previous.char_start !== ref.char_start || previous.char_end !== ref.char_end) moved.push(ref)
+    if (anchors(ref) !== anchors(previous)) reanchored.push(ref)
   }
   const sentences = (refs: Ref[]) => '第 ' + [...new Set(refs.map(ref => ref.segment_index + 1))].sort((a, b) => a - b).join('、') + ' 段'
   const changes: string[] = []
@@ -111,63 +104,12 @@ function compare(items: string[], label: string, old: string, next: string) {
   if (old !== next) items.push(label + '：' + old + ' → ' + next)
 }
 
-function summaryAudit(before: Snapshot, after: Snapshot, preview: boolean) {
-  const old = String(before.summary ?? ''), next = String(after.summary ?? '')
-  const oldRefs = before.summary_source_refs, newRefs = after.summary_source_refs
-  const detailed = () => [...summaryChanges(old, next), ...refChanges(oldRefs, newRefs)]
-  const lines = old.split('\n'), updated = next.split('\n')
-  // 只有生成的标准摘要会随卡片同步，自定义摘要及手动改写的行按原文对比。
-  if (!lines[0]?.startsWith('会议主题：') || !lines[1]?.startsWith('会议时间：') || !lines[2]?.startsWith('本次会议主要讨论：') ||
-      !/^核心结论（共 \d+ 项）：/.test(lines[3] ?? '') || !/^行动待办（共 \d+ 项，另有 \d+ 项待确认）：/.test(lines[4] ?? '') ||
-      (preview && old !== next)) return detailed()
-
-  const notes: string[] = [], appended: Ref[] = []
-  for (const [index, group, label, empty] of [[3, 'conclusions', '核心结论', '暂无已确认结论。'], [4, 'action_items', '行动待办', '暂无已确认行动项。']] as const) {
-    const previous = before[group], rows = after[group]
-    if (!Array.isArray(previous) || !Array.isArray(rows) || Boolean(previous.length) === Boolean(rows.length)) continue
-    const priorBody = lines[index].slice(lines[index].indexOf('：') + 1)
-    if ((priorBody === empty) !== Boolean(rows.length)) continue
-    if (!preview) {
-      const line = updated[index]
-      if (!line?.startsWith(label + '（共 ') || !line.includes('）：')) return detailed()
-      const body = line.slice(line.indexOf('）：') + 2)
-      const phrases = new Set<string>()
-      for (const row of rows.slice(0, 4)) {
-        if (typeof row?.content !== 'string') return detailed()
-        const content = row.content.replace(/[。；;]+$/u, '')
-        const forms = [content]
-        if (group === 'action_items' && row.owner && row.owner_status === 'explicit') {
-          forms.unshift(row.owner + content.replace(/^(我这边|我|由我|那你|你)/u, ''), content + '（负责人：' + row.owner + '）')
-        }
-        const phrase = forms.find(form => body.includes(form))
-        if (!phrase) return detailed()
-        phrases.add(phrase)
-        for (const ref of row.source_refs ?? []) appended.push({ ...ref, anchor_texts: [phrase] })
-      }
-      if (body !== (rows.length ? [...phrases].join('；') + '。' : empty)) return detailed()
-      lines[index] = line
-    }
-    notes.push('系统自动同步' + label + '摘要')
-  }
-  if (!notes.length || summaryChanges(lines.join('\n'), next).length) return detailed()
-  if (preview) return [...notes, ...refChanges(oldRefs, newRefs)]
-
-  // 系统会合并同段引用，并移除所支持的子句已经消失的引用。
-  const expected = new Map<string, Ref>()
-  for (const ref of [...(Array.isArray(oldRefs) ? oldRefs : []), ...appended] as Ref[]) {
-    const anchors = (ref.anchor_texts ?? []).filter(anchor => next.includes(anchor))
-    if (ref.anchor_texts?.length && !anchors.length) continue
-    const key = sourceKey(ref), prior = expected.get(key)
-    expected.set(key, { ...ref, char_start: Math.min(prior?.char_start ?? ref.char_start, ref.char_start),
-      char_end: Math.max(prior?.char_end ?? ref.char_end, ref.char_end), anchor_texts: [...new Set([...(prior?.anchor_texts ?? []), ...anchors])] })
-  }
-  return [...notes, ...refChanges(oldRefs, newRefs, expected)]
-}
-
-export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_json'>, preview = false): AuditChangeGroup[] {
+export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_json'>): AuditChangeGroup[] {
   const before = log.before_json ?? {}, after = log.after_json ?? {}
   if (log.action === 'delete') return [{ title: '会议信息', items: ['会议已从会议列表中移除'] }]
   if (log.action === 'replace_document') return [{ title: '会议原文', items: ['已替换会议原文，之前导入的原文已保留'] }]
+  if (log.action === 'regenerate_summary') return [{ title: '会议摘要', items: ['结合当前事项重新生成了会议摘要'] }]
+  if (log.action === 'regenerate_items') return [{ title: '会议事项', items: ['基于最新原文重新生成了结论、行动项和待确认事项'] }]
   if (log.action === 'regenerate_overwrite') {
     const count = (group: Group) => Array.isArray(after[group]) ? after[group].length : 0
     return [{ title: '会议纪要', items: ['已根据最新原文重新生成并保存纪要', '已确定结论 ' + count('conclusions') + ' 项，行动项 ' +
@@ -181,7 +123,10 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
     return items.length ? [{ title: '会议信息', items }] : []
   }
   const changes: AuditChangeGroup[] = []
-  const summary = summaryAudit(before, after, preview)
+  const summary = [
+    ...summaryChanges(String(before.summary ?? ''), String(after.summary ?? '')),
+    ...refChanges(before.summary_source_refs, after.summary_source_refs),
+  ]
   if (summary.length) changes.push({ title: '会议摘要', items: summary })
   // 卡片移动或删除会改变显示序号，配对必须使用稳定的条目 ID。
   const previous = cards(before)
@@ -236,5 +181,5 @@ export function draftChanges(base: Minutes, draft: MinutesDraft) {
   for (const group of groupedRows(draft)) {
     after[group.key] = group.rows.map(row => ({ ...row, owner: row.owner?.trim() || null, due_time_display: row.due_time_display?.trim() || null }))
   }
-  return auditChanges({ action: 'edit', before_json: { ...base }, after_json: after }, true)
+  return auditChanges({ action: 'edit', before_json: { ...base }, after_json: after })
 }

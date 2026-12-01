@@ -47,15 +47,10 @@ def sentence_spans(text):
             yield start, start + len(sentence)
 
 
-def directive_sentences(quote):
-    for a, b in sentence_spans(quote):
-        yield from re.split(r"[，,](?=记住|注意|提醒)", quote[a:b])
-
-
 def prepare(raw: str, limit: int):
     lines = []
     for line in raw.splitlines():
-        line = re.sub(r"[^\S\n]+", " ", line).strip()
+        line = " ".join(line.split())
         prefix = PREFIX.match(line)
         if prefix and not is_header(line):
             rest = line[prefix.end():]
@@ -100,201 +95,78 @@ def shares_text(left, right, size=2):
     return any(a[i:i+size] in b for i in range(len(a)-size+1))
 
 
-# 否定的作用域是被否决的具体动作。口语询问以及“批不下来”等原因描述不属于禁令。
-DENIAL = re.compile(r"不同意(?!见)|未(?:通过|同意|批准)|不得|禁止|否决|取消|不要|不用|不再(?!调整)|"
-                    r"不能|不可|不(?!再调整|变|同|止|少|低于|超过|限于|下来|上来|定|确定|仅|但|过|论|管|妨|是)|"
-                    r"\b(?:not|never)\s+", re.I)
-# 这些表述能佐证否定改写，但单纯描述现状并不等于禁止执行某项任务。
-UNCHANGED = re.compile(r"(?:没有|并未|未|无|不再)(?:调整|改变|变动|变化)|保持不变|不变|维持原状|照旧")
-WEAK_NEGATIVE = re.compile(r"没有|不是|并未|未(?!来|必)|无(?!论|疑)")
+# 只核对明确的否定、延期和字段待定。肯定句的措辞和任务分类交给模型。
+DEFER = re.compile(r"(?:今天|暂时|暂|先)先?不定|暂缓|搁置|不拍板|尚未确定|(?:不|未|没有|没)[做作]?决定|再决定|留待[^，,。；;]*确定|下次再讨论|待定|no decision|deferred", re.I)
+FIELD_PENDING = re.compile(r"(负责人|责任人|人选|时间|日期|期限)[：: 为是]*(?:目前|暂时|尚|还)?(?:待定|未定|待确认|尚未确定|没定)")
+NEGATIVE = re.compile(r"不同意|没有同意|未通过|未批准|禁止|不得|取消|否决|不要|不用|不能|不是|还没有|没有|不(?=愿|做|提供|承诺|购买|开放|举办|发布|写|联系|对外)|\b(?:not|never)\b", re.I)
+STABLE = ("没有调整", "未调整", "不再调整", "不变", "照旧")
 CLAUSE = re.compile(r"[，,。；;！？!?\n]+")
 
 
+def deferred(text):
+    core = FIELD_PENDING.sub("", text)
+    # 同一句先讨论未定方案、随后明确拍板时，以后面的决定为准。
+    marker = list(DEFER.finditer(core))
+    return bool(marker and not core[marker[-1].end():].startswith(("，最终决定", "，随后决定", "，就按")))
+
+
 def loses_negation(claim, context):
+    """核对同一对象的明确否定，不把另一子句里的禁令套到整段。"""
     def parts(text):
-        text = re.sub(r"(.)不\1", r"是否\1", text).replace("有没有", "是否有")
-        text = text.replace("当成", "当作").replace("已经", "已").replace("的", "")
+        text = text.replace("的", "").replace("当成", "当作").replace("已经", "已").replace("有没有", "是否有")
         previous = ""
-        for part in CLAUSE.split(text):
-            part = PREFIX.sub("", part).strip()
+        for clause in CLAUSE.split(text):
+            part = PREFIX.sub("", clause).strip()
             if not part:
                 continue
-            state = UNCHANGED.search(part)
-            if m := DENIAL.search(part):
-                target = (part[m.end():] or part[:m.start()]).strip(" 。了")
-                if target in ("做", "进行", "执行"):
-                    target = re.sub(r"^(?:不过|但是|但)", "", part[:m.start()]) or target
-                obj = re.sub(r"^(?:采用|做|开放|购买|承诺|举办|提供)", "", target)
-                yield obj or target, "negative"
-            elif state:
-                # “日程没有调整”不能支撑“经费不变”；省略主语时承接上一个子句。
-                topic = (part[:state.start()] + part[state.end():]).strip() or previous
-                yield topic, "unchanged"
-            elif m := WEAK_NEGATIVE.search(part):
-                yield part[m.end():] or part[:m.start()], "negative"
+            stable = next((word for word in STABLE if word in part), None)
+            if stable:
+                yield "stable", part.replace(stable, "").strip() or previous
+            elif m := NEGATIVE.search(part):
+                # “愿不愿意”是在询问意向；重复的动词本身没有被否定。
+                if m[0].startswith("不") and m.start() and part[m.start()-1] == part[m.start()+1:m.start()+2]:
+                    yield "positive", part
+                else:
+                    target = part[m.end():].strip("了 ") or part[:m.start()]
+                    for verb in ("采用", "购买", "做", "提供"):
+                        target = target.removeprefix(verb) or target
+                    yield "negative", target
             else:
-                yield part, "positive"
+                yield "positive", part
             previous = part
 
     source = list(parts(context))
-    targets = [target for target, kind in source if kind == "negative" and target]
-    affirmative = [target for target, kind in source if kind == "positive"]
-    stable = [topic for topic, kind in source if kind == "unchanged"]
-    for wording, kind in parts(claim):
-        if kind == "unchanged":
-            if not any(not t or not wording or t == wording or shares_text(t, wording) for t in stable):
-                return True
-        elif kind == "negative":
-            if any(target in wording or wording in target for target in targets):
+    for polarity, obj in parts(claim):
+        if not obj or (polarity, obj) in source:
+            continue
+        same = [s for p, s in source if p == polarity]
+        if polarity == "positive":
+            if any(obj in s for s in same):
                 continue
-            # 同一对象已有明确肯定原话时，不借用另一个对象的否定。
-            if any(wording in t for t in affirmative) or not any(shares_text(wording, t) for t in targets):
+            if any(p == "negative" and s and (s in obj or obj in s) for p, s in source):
                 return True
-        elif (re.search(r"调整|变更|改变|发生变化|上调|下调", wording) and any(shares_text(t, wording) for t in stable)
-              and not any(wording in t for t in affirmative)):
-            return True
-        elif any(t in wording or wording in t for t in targets) and not any(wording in t for t in affirmative):
+            if "调整" in obj and any(p == "stable" and shares_text(s, obj) for p, s in source):
+                return True
+        elif any(obj in s for p, s in source if p == "positive") or not any(shares_text(s, obj) for s in same):
             return True
     return False
-
-
-NAME = r"(?:(?:(?![你我])[\u3400-\u9fff]){2,4}?|[A-Z][\w-]*(?: [A-Z][a-z]+)?)"
-NAMED_ASSIGNMENT = re.compile(
-    rf"(?:由|交给|指派给)\s*(?P<assignee>{NAME})\s*(?:来负责|负责|"
-    r"(?=来|先|出|做|在|于|联系|确认|整理|完成|跟进|制作|准备|提交|设计|绘制|撰写|协调|对接|更新|安排|核对|[。，；]|$))"
-    rf"|(?:^|(?<=[，,：:；;。\s]))(?P<name>{NAME})你?\s*(?:来负责|负责)")
-
-
-OWNER_SEPARATOR = r"(?:[、,，/]|和|与|及|跟|\band\b)"
-JOINT_SEPARATOR = r"(?:[、/]|和|与|及|跟|\band\b)"
-JOINT_PERSON = r"(?:(?:(?![和与及跟])[\u3400-\u9fff]){2,4}?|[A-Z][A-Za-z'-]*(?: [A-Z][a-z'-]+)?)"
-JOINT_VERB = r"负责|跟进|测试?|核对|完成|准备|整理|处理|对接|确认|提交"
-JOINT_MODE = r"(?:一起|共同|一块|协同|配合|合作|分别)"
-RECIPIENT = r"(?:通知|告知|询问|征询|发给|抄送|转告|汇报给|问|联系)"
-ASSIGN_TO = r"(?:由|请|交给|指派给|让)"
-JOINT_LIST = re.compile(
-    rf"(?:^|(?<=[，,。；;：:\s])|(?={ASSIGN_TO}))(?:(?:先|再|改)?{ASSIGN_TO})?\s*"
-    rf"(?P<names>{JOINT_PERSON}(?:\s*{JOINT_SEPARATOR}\s*{JOINT_PERSON})+)\s*"
-    rf"(?:{JOINT_MODE}|(?:来)?(?={JOINT_VERB})|(?i:will|to|own|must)\b)")
-JOINT_PARTNER = re.compile(
-    rf"(?:并)?(?:和|与|跟|同)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*{JOINT_MODE}")
-JOINT_INVITE = re.compile(
-    rf"(?:并)?(?:拉上|叫上|联合)\s*(?P<names>{JOINT_PERSON}(?:、{JOINT_PERSON})*)\s*(?:{JOINT_MODE}|(?={JOINT_VERB}))")
-DENIED_ROLE = re.compile(
-    rf"(?:不要|不必|不用|无需|不能|不得|不再|别|不(?=由))(?:再)?(?:叫上|拉上|安排|请|让|与|和|跟|由)\s*"
-    rf"(?P<names>{JOINT_PERSON}(?:\s*{OWNER_SEPARATOR}\s*{JOINT_PERSON})*)"
-    rf"(?=(?:来|{JOINT_MODE})?(?:{JOINT_VERB}|[，,。；;！]|$))[^，,。；;！但]*")
-EN_NAME = r"[A-Z][A-Za-z'-]*(?: [A-Z][a-z'-]+)?"
-EN_PARTNER = re.compile(rf"\b(?i:with)\s+(?P<names>{EN_NAME}(?:\s+(?i:and)\s+{EN_NAME})*)\b")
 
 
 def split_owners(text):
-    """公开字段仍为字符串，核对时按首次出现的顺序逐人处理。"""
-    return list(dict.fromkeys(n.strip() for n in re.split(OWNER_SEPARATOR, text or "", flags=re.I) if n.strip()))
-
-
-def joint_assignments(text):
-    """只取协作句式中的执行人，普通并列宾语、收件人和否定指派不参与认领。"""
-    matches = sorted((m for pattern in (JOINT_LIST, JOINT_PARTNER, JOINT_INVITE, EN_PARTNER) for m in pattern.finditer(text)),
-                     key=lambda m: (m.start(), -m.end()))
-    end = 0
-    for m in matches:
-        if m.start() < end:
-            continue
-        lead = re.split(r"[，,。；;.!?]", text[:m.start()])[-1]
-        if re.search(r"不要|不用|不再|不必|无需|不能|不得|\b(?:not|never)\b", lead, re.I):
-            continue
-        if m.re in (JOINT_PARTNER, JOINT_INVITE) and re.search(RECIPIENT + JOINT_PERSON + r"$", lead):
-            continue
-        if m.re is EN_PARTNER and re.search(r"\b(?:shar(?:e|ing)|send|provide|inform|notify)\b", lead, re.I):
-            continue
-        names = split_owners(m["names"])
-        if any(n.startswith(("你", "我", "由", "请")) or n.endswith(("你", "我"))
-               or re.match(rf"(?:{JOINT_VERB}|{RECIPIENT})", n)
-               or n in ("大家", "团队", "负责人", "没问题", "可以", "好的", "同意", "那就", "另外", "然后") for n in names):
-            continue
-        end = m.end()
-        yield m, names
-
-
-def assignment_clauses(text, separator):
-    """分隔独立任务时保留联名主语中的顿号、逗号和 and。"""
-    spans = [m.span("names") for m, _ in joint_assignments(text)]
-    start = 0
-    for match in separator.finditer(text):
-        if not any(a <= match.start() < b for a, b in spans):
-            yield text[start:match.start()]
-            start = match.end()
-    yield text[start:]
-
-
-def joint_task(text):
-    """提取共同执行人，去除协作称谓后用剩余的动作和对象核对内容。"""
-    parts, people, end = [], [], 0
-    for match, names in joint_assignments(text):
-        parts.append(text[end:match.start()])
-        people.extend(names)
-        end = match.end()
-    return "".join(parts) + text[end:], list(dict.fromkeys(people))
-
-
-OFFER = re.compile(r"我(?:这边)?(?:可以(?:先|一起)?|先|来|负责)")
-DEFER = re.compile(r"(?:今天|暂时|暂|先)先?不定|还?没(?:有)?(?:定|决定)|尚未(?:决定|确定)|待定|下次再(?:说|讨论)|不拍板|搁置|暂缓|未决定|not (?:yet )?(?:decided|approved)|no decision|defer", re.I)
-DECISION = re.compile(r"决定|确定|达成一致|同意|确认|通过|拍板|敲定|定为|就按|一致采用|agreed|approved|decided|confirmed", re.I)
-PROPOSAL = re.compile(r"提议|建议|要不要|我(?:这边)?可以|propos(?:e|ed)|suggest", re.I)
-ROLE_PENDING = re.compile(r"(?:负责人|责任人|人选).{0,5}(?:待定|未定|待确认|没定)|谁来负责.{0,10}(?:再定|再安排)")
-
-
-def deferred(text, accepted=False):
-    # 待定的时间或人选不改变另已明确布置的任务。
-    core = re.sub(r"(?:负责人|责任人|人选|时间|期限|日期)[：:为是 ]*(?:目前|现在|暂时|还|仍)?(?:待定|未定|待确认|尚未确定|还没定)", "", text)
-    markers = list(DEFER.finditer(core))
-    if markers:
-        return not re.search(r"(?:最终|随后|已经?|一致)(?:决定|确定|通过)|就按|敲定", core[markers[-1].end():])
-    return not accepted and bool(PROPOSAL.search(core)) and not bool(re.search(r"同意|就按|敲定|已决定", core))
+    """保持模型列出的顺序，逐个人名核对出处。"""
+    return list(dict.fromkeys(n.strip() for n in re.split(r"[、,，/和与及跟]|\band\b", text or "", flags=re.I) if n.strip()))
 
 
 def pending_question(text):
-    """以候选概括表述未决事务，保留否定与“待场地确定后”等先决条件，不拼接括号尾缀。"""
+    """去掉署名、肯定式模板前缀和重复状态尾缀，保留原有否定与先决条件。"""
     text = " ".join(PREFIX.sub("", text[a:b], count=1) for a, b in sentence_spans(text)).strip()
-    text = re.sub(r"^(?:对|嗯|好的?)[，,]\s*", "", text)
-    text = re.sub(r"^(?:(?:我(?:们)?|[\u3400-\u9fff]{2,3})?(?:提议|建议)|我(?:这边)?可以(?:先|一起)?)\s*", "是否", text)
-    if not re.search(r"(?:留待|待|等)[^，,。；;]{1,24}(?:决定|敲定|拍板|确定)", text):
-        text = re.sub(r"(?<![不未没待再后])(?<!没有)(?<![不未没][作做])(?<!没有[作做])"
-                      r"(?:(?:会议|大家|我们)?(?:已经?|一致|正式)?(?:决定|敲定|拍板|确定)"
-                      r"|(?:会议|大家|我们|已经?|一致|正式)通过|通过(?=了|[。；，]|$))了?"
-                      r"(?!性|后|前|时(?!间)|才|再)", "", text).strip(" ，,")
-    text = re.sub(r"\s*[（(]\s*(?:待确认|未确定|暂未确定|待定)\s*[）)]\s*[。；;]?$", "", text).strip(" ，,")
-    if not text.strip("。！？;； "):
-        return "相关事项待确认"
-    return text
-
-
-def excluded_actor(name, context):
-    """核对完整引文上下文，避免截短出处把收件人或被排除者变成执行人。"""
-    n = re.escape(name)
-    return bool(ROLE_PENDING.search(context) or re.search(
-        rf"(?:不是|并非|不由|{RECIPIENT})\s*{n}|{n}(?:不负责|不参与)", context))
-
-
-def owner_supported(name, quotes, speaker=None):
-    n = re.escape(name)
-    if name.isascii():
-        n = rf"(?<![A-Za-z'-]){n}(?![A-Za-z'-])"
-    for quote in quotes:
-        prefix = PREFIX.match(quote)
-        body = DENIED_ROLE.sub("", PREFIX.sub("", quote))
-        if excluded_actor(name, body):
-            continue
-        if any(name in names for _, names in joint_assignments(body)):
-            return True
-        if re.search(rf"(?:\bwith|\bto)\s*{n}|{n}\s*[,，]?\s*你(?:觉得|认为|能否|是否)", body, re.I):
-            continue
-        if re.search(rf"(?:由|交给|指派给|负责人[是为：: ]*){n}|{n}\s*[,，]?\s*你|{n}(?:这边|先|来|将|会|负责)|{n}\s+(?:will|to|must|owns?)\b", body, re.I):
-            return True
-        if re.match(n, body) and not re.search(r"觉得|认为|能否|是否|[？?]|的(?:意见|建议)", body):
-            return True
-        if name == (prefix["speaker"] if prefix else speaker) and not PROPOSAL.search(body):
-            if re.search(r"我(?:来|负责|会|将|明天|本周|这周|下周|和|与|跟)|\bI(?: will|'ll| own)", body, re.I):
-                return True
-    return False
+    for prefix in ("会议一致", "会议已", "会议", "大家一致", "我们一致", ""):
+        for decision in ("决定", "确定", "敲定", "拍板", "通过"):
+            if text.startswith(prefix + decision):
+                text = text[len(prefix + decision):].removeprefix("了").strip()
+                break
+    for status in ("待确认", "未确定", "暂未确定", "待定"):
+        for suffix in (f"（{status}）", f"({status})"):
+            if text.rstrip("。；; ").endswith(suffix):
+                return text.rstrip("。；; ").removesuffix(suffix).rstrip() or "相关事项待确认"
+    return text or "相关事项待确认"

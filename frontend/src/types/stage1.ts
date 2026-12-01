@@ -103,6 +103,7 @@ export interface Minutes extends Stamp {
   document_id: number | null
   status: 'pending' | 'generating' | 'saved' | 'failed'
   needs_regenerate: boolean
+  summary_needs_regenerate: boolean
   last_generation_error: string | null
   summary: string
   summary_source_refs: Ref[]
@@ -118,7 +119,7 @@ export interface Audit {
   id: number
   biz_type: 'meeting' | 'minutes'
   biz_id: number
-  action: 'update_meeting' | 'delete' | 'replace_document' | 'regenerate_overwrite' | 'edit'
+  action: 'update_meeting' | 'delete' | 'replace_document' | 'regenerate_overwrite' | 'regenerate_summary' | 'regenerate_items' | 'edit'
   before_json: Record<string, unknown> | null
   after_json: Record<string, unknown> | null
   trace_id: string
@@ -126,6 +127,7 @@ export interface Audit {
 }
 
 export type ExportFormat = 'docx' | 'xlsx' | 'md'
+export type RegenerateScope = 'summary' | 'items' | 'all'
 export type WritableItem = Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
   'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs'> & {
     confirmation_source: 'manual_confirmed' | 'unconfirmed'

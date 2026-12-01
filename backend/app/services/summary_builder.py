@@ -1,29 +1,25 @@
 """渲染有出处的结构化摘要。旧模型的栏目标题只在输入边界处理。"""
 import re
+from collections import Counter
 from difflib import SequenceMatcher
-from itertools import islice
 
-from app.schemas.llm import Claim, SummarySections
-from .datetime_parser import DATE_EXPR, comparable, conflicts_with_year, numbers_supported
+from app.schemas.llm import Claim, Quote, SummarySections
+from .datetime_parser import comparable, conflicts_with_year, numbers_supported
 from .grounder import folded, merge_summary_refs
-from .transcript import DENIAL, PREFIX, deferred, is_header, loses_negation, sentence_spans, shares_text, split_owners
+from .transcript import PREFIX, deferred, is_header, loses_negation, sentence_spans, shares_text, split_owners
 
 FIELDS = {"discussion": "discussion", "conclusions": "conclusion", "actions": "action", "other": "other"}
 LABELS = {"本次会议主要讨论内容": "discussion", "本次会议主要讨论": "discussion", "主要讨论": "discussion",
           "核心结论概况": "conclusion", "核心结论": "conclusion", "主要待办概况": "action",
           "主要待办/行动项概况": "action", "行动待办": "action", "行动项概况": "action", "其他重要信息": "other"}
-OPENING = re.compile(r"过一下|同步|汇报|进展|安排|核对|讨论|商量|议程|回顾|围绕|主要|今天|复盘|盘点|review|agenda", re.I)
-GREETING = re.compile(r"(?:各位好|大家好|好的?|收到|明白|谢谢大家|(?:本次会议|今天|我们|先|主要|一起|同步|过一下|讨论|一下|最新|相关|事项|的|情况|安排|进展|了)+)$")
-LIMIT = re.compile(r"风险|限制|前提|未定|暂不|不定|未决|待确认|待定|尚未|没确定|不得|不要|仅供|只能|保密|未确定")
-ACTION = re.compile(r"^(?:负责|联系|确认|修改|准备|制作|整理|测试?|提交|跟进|安排|核对|对接|发送|发|落实|出|做|编写|汇总|检查|更新|完成|明天|今天|下周|本周|周.)")
 
 
 def legacy_entries(claim):
     """兼容 v3.4 的标题和分号分句；v3.5 不需要解析自然语言标题。"""
     for line in claim.content.splitlines():
         line = line.strip(" \t-*•")
-        if re.match(r"(?:本次|本场)?会议(?:主题|时间|日期|名称|标题)[为是：:]", line):
-            line = re.split(r"[。；;，,]", line, maxsplit=1)[-1] if re.search(r"[。；;，,]", line) else ""
+        if line.removeprefix("本次").removeprefix("本场").startswith(("会议主题", "会议时间", "会议日期", "会议标题")):
+            continue
         head, sep, body = line.replace(":", "：", 1).partition("：")
         key = LABELS.get(head, "discussion")
         text = body if sep and head in LABELS else line
@@ -43,17 +39,8 @@ def as_sections(summary):
     return output
 
 
-def same_summary(left, right, owners):
-    a, b = (folded(comparable(s))[0] for s in (left, right))
-    if a == b:
-        return True
-    x, y = ({n for n in owners if n in t} for t in (a, b))
-    if x and y and x != y or re.findall(r"\d+", a) != re.findall(r"\d+", b) or bool(DENIAL.search(a)) != bool(DENIAL.search(b)):
-        return False
-    dates = [set(DATE_EXPR.findall(t)) for t in (a, b)]
-    if all(dates) and dates[0] != dates[1]:
-        return False
-    return SequenceMatcher(None, a, b).ratio() >= .86 or (a in b or b in a) and min(len(a), len(b)) >= .65 * max(len(a), len(b))
+def same_summary(left, right):
+    return folded(comparable(left))[0] == folded(comparable(right))[0]
 
 
 def action_subject(text, item, people=()):
@@ -64,49 +51,40 @@ def action_subject(text, item, people=()):
     if any(n in text for n in set(people) - set(names)):
         return text
     original = item.get("content", text)
-    body = re.sub(r"^(?:我(?:这边)?|由我|那你|你)", "", original)
+    body = original.removeprefix("我这边").removeprefix("由我").removeprefix("那你").lstrip("我你")
     if all(n in original for n in names):
         return original
-    if ACTION.match(body):
-        return item["owner"] + body
-    return original.rstrip("。；;") + f"（负责人：{item['owner']}）"
+    return item["owner"] + body
 
 
-def discussion_fallback(grounder, items, used, owners):
-    first = None
-    for segment in islice((s for s in grounder.segments.values() if not is_header(s.text)), 8):
+def discussion_fallback(grounder, items, used):
+    # 优先使用未被栏目占用的开场原句；没有独立开场时用已定位的事项概括。
+    segment = next((s for s in grounder.segments.values() if not is_header(s.text)), None)
+    if segment:
         for a, b in sentence_spans(segment.text):
             text = PREFIX.sub("", segment.text[a:b]).strip(" 。；;")
-            if not text or GREETING.fullmatch(text):
-                continue
-            entry = text, [grounder.reference(segment, a, b, "exact")]
-            first = first or entry
-            if OPENING.search(text) and not any(same_summary(text, other, owners) for other in used):
-                return entry
+            if len(text) >= 5 and not any(same_summary(text, other) for other in used):
+                return text, [grounder.reference(segment, a, b, "exact")]
     topics = {}
     for item in items:
-        if item.get("evidence_status") == "needs_review" or not item["source_refs"]:
-            continue
-        topic = re.split(r"[，,。；;]|改为|调整为|定为|上限|待定", item["content"], maxsplit=1)[0].strip()
-        if topic and len(topic) <= 48:
+        if item["evidence_status"] == "verified" and item["source_refs"]:
+            topic = item["content"].partition("改为")[0].strip(" 。")
             topics.setdefault(topic, []).extend(item["source_refs"])
-        if len(topics) == 3:
-            break
+            if len(topics) == 3:
+                break
     if topics:
         return "会议围绕" + "、".join(topics) + "展开", [r for refs in topics.values() for r in refs]
-    return first
 
 
 def render_summary(sections, conclusions, actions, pending, intro, grounder, people=(), *, fill_partial=False):
-    owners = {n for i in actions for n in split_owners(i["owner"])}
     used = []
     for key, group in (("action", actions), ("conclusion", conclusions), ("other", []), ("discussion", [])):
         entries = {}
 
         def add(text, refs):
             text = text.strip().rstrip("。；;")
-            if text and not any(same_summary(text, old, owners) for old in used):
-                anchor = next((old for old in entries if same_summary(text, old, owners)), text)
+            if text and not any(same_summary(text, old) for old in used):
+                anchor = next((old for old in entries if same_summary(text, old)), text)
                 entries.setdefault(anchor, []).extend(refs)
         for text, refs in sections[key].items():
             if len(entries) < 4:
@@ -121,24 +99,29 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
                     continue
                 add(action_subject(item["content"], item, people) if key == "action" else item["content"], item["source_refs"])
         if key == "discussion" and not entries:
-            fallback = discussion_fallback(grounder, [*conclusions, *actions, *pending], used, owners)
+            fallback = discussion_fallback(grounder, [*conclusions, *actions, *pending], used)
             if fallback:
                 add(*fallback)
         sections[key] = entries
         used.extend(entries)
 
     empty_discussion = "暂无可概括的实质议题。" if any(not is_header(s.text) for s in grounder.segments.values()) else "原文仅提供会议基本信息。"
+    return format_summary(sections, intro, len(conclusions), len(actions), len(pending), empty_discussion, grounder)
+
+
+def format_summary(sections, intro, conclusions, actions, pending, empty_discussion, grounder):
     lines, refs = list(intro), []
     for key, label, empty in (
         ("discussion", "本次会议主要讨论", empty_discussion),
-        ("conclusion", f"核心结论（共 {len(conclusions)} 项）", "暂无已确认结论。"),
-        ("action", f"行动待办（共 {len(actions)} 项，另有 {len(pending)} 项待确认）", "暂无已确认行动项。"),
+        ("conclusion", f"核心结论（共 {conclusions} 项）", "暂无已确认结论。"),
+        ("action", f"行动待办（共 {actions} 项，另有 {pending} 项待确认）", "暂无已确认行动项。"),
         ("other", "其他重要信息", ""),
     ):
         entries = sections[key]
         if entries or empty:
             lines.append(label + "：" + ("；".join(entries) + "。" if entries else empty))
-            refs.extend({**ref, "anchor_texts": [text]} for text, sources in entries.items() for ref in sources)
+            refs.extend({**ref, "anchor_texts": ref.get("anchor_texts") or [text]}
+                        for text, sources in entries.items() for ref in sources)
     summary = "\n".join(lines)
     return summary, merge_summary_refs(refs, summary, grounder)
 
@@ -176,14 +159,14 @@ def _legacy_statements(wording, items):
     return [p for p in pieces if p]
 
 
-def build_summary(claims, items, grounder, meeting_date, metadata=None, people=()):
+def build_summary(claims, items, grounder, meeting_date, metadata=None):
     confirmed = [i for i in items if i["confirmation_source"] != "unconfirmed"]
     conclusions = [i for i in confirmed if i["item_type"] == "conclusion"]
     actions = [i for i in confirmed if i["item_type"] == "action_item"]
     pending = [i for i in items if i["confirmation_source"] == "unconfirmed"]
     sections = {k: {} for k in FIELDS.values()}
     legacy = isinstance(claims, list)
-    people = set(people)
+    people = {s.speaker for s in grounder.segments.values() if s.speaker} | set((metadata or {}).get("participants", []))
     structured = as_sections(claims)
     for field, key in FIELDS.items():
         for claim in getattr(structured, field):
@@ -198,10 +181,9 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None, people=(
                     continue
                 target, sources = key, refs
                 quoted = " ".join(r["quote"] for r in refs)
-                if not text or key == "discussion" and GREETING.fullmatch(text) and (
-                        not legacy or items or len(grounder.segments) > 1):
+                if not text:
                     continue
-                if legacy and len(refs) < len(claim.evidence) and not all(shares_text(p, quoted) for p in re.split("[，,]", text)):
+                if legacy and len(refs) < len(claim.evidence) and not all(shares_text(p, quoted) for p in text.replace(",", "，").split("，")):
                     continue
                 if legacy and key in ("conclusion", "action"):
                     decision = _legacy_binding(text, conclusions, set())
@@ -213,16 +195,18 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None, people=(
                     elif task:
                         target, sources = "action", task["source_refs"]
                         text = action_subject(text, task, people).rstrip("。")
-                    elif LIMIT.search(text):
+                    elif any(shares_text(text, r["quote"]) for r in refs) and not task:
                         target = "other"
                     elif key == "action":
                         continue
                 if target == "conclusion" and not conclusions or target == "action" and not actions:
                     continue
                 if legacy and target == "other":
-                    if not LIMIT.search(text) or any(text in i["content"] for i in conclusions):
+                    if any(text in i["content"] for i in conclusions):
                         continue
-                    sources = [r for r in refs if LIMIT.search(r["quote"]) and shares_text(text, r["quote"])]
+                    sources = [r for r in refs if shares_text(text, r["quote"]) and not loses_negation(text, r["quote"])]
+                    if any(word in text for word in ("已确定", "已决定")):
+                        sources = [r for r in sources if not deferred(grounder.context(r))]
                     if not sources:
                         continue
                 quotes = comparable(" ".join(r["quote"] for r in sources), meeting_date)
@@ -231,7 +215,7 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None, people=(
                 fact = comparable(text, meeting_date)
                 if legacy and target in counts:
                     fact = re.sub(rf"(?<!\d){counts[target]}\s*项", "项", fact)
-                if target == "conclusion" and deferred(context, accepted=True):
+                if target == "conclusion" and deferred(context):
                     continue
                 if numbers_supported(fact, quotes) and not conflicts_with_year(text, context, meeting_date) and not loses_negation(text, context):
                     if legacy and target == "action":
@@ -249,3 +233,109 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None, people=(
                     sections["other"].setdefault(fact, []).extend(item["source_refs"])
     intro = [] if not metadata else [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
     return render_summary(sections, conclusions, actions, pending, intro, grounder, people, fill_partial=legacy)
+
+
+def saved_card_text(card, previous=()):
+    """只剥离该卡已保存过的旧署名或期限，联系人等正文内容保留原样。"""
+    text = card["content"].strip(" 。；;")
+    if card["item_type"] != "action_item":
+        return text
+    owner = card["owner"] if card["owner_status"] == "explicit" else None
+    for old_owner, old_due in previous:
+        if old_owner and old_owner != owner:
+            for separator in ("、", "和", "与", "及", "跟", " and "):
+                lead = separator.join(split_owners(old_owner))
+                if text.startswith((lead, "由" + lead)):
+                    text = text.removeprefix("由" + lead).removeprefix(lead).lstrip("，, ")
+                    text = text.removeprefix("你负责").removeprefix("负责")
+                    break
+            # 旧正文也可能把多人分别写在句中。只处理历史卡片明确登记过的执行人。
+            for name in split_owners(old_owner):
+                if name in split_owners(owner):
+                    continue
+                if text.startswith(name):
+                    text = text.removeprefix(name).lstrip("，, ").removeprefix("负责")
+                parts = text.split(name)
+                text = parts[0]
+                for part in parts[1:]:
+                    recipient = text.rstrip().endswith(("发给", "交给", "联系", "通知", "抄送", "问"))
+                    text = (text + name if recipient else text.rstrip(" 、和与及跟/由")) + part
+        if old_due and old_due != card["due_date_raw"]:
+            text = text.replace(old_due, "").strip("，, ")
+    if owner and not all(n in text for n in split_owners(owner)):
+        text = f"{owner}负责{text}"
+    if card["due_time_display"] and (card["due_date_raw"] or card["due_time_display"]) not in text:
+        text += f"（期限：{card['due_time_display']}）"
+    return text or "任务待核实"
+
+
+def build_saved_summary(sections, cards, grounder, day, metadata):
+    """每项概括绑定当前卡片，人工修改过的事实优先。所有引文回查本次生效原文。"""
+    groups = {key: {} for key in FIELDS.values()}
+    counts = dict.fromkeys(groups, 0)
+    located = {}
+    for field, key in FIELDS.items():
+        located[key] = []
+        for claim in getattr(sections, field):
+            wording = claim.content.rstrip("。；;")
+            refs = [r for q in claim.evidence if (r := grounder.match(q))]
+            quotes = " ".join(r["quote"] for r in refs)
+            if (refs and numbers_supported(comparable(wording, day), comparable(quotes, day))
+                    and not conflicts_with_year(wording, quotes, day) and not loses_negation(wording, quotes)):
+                located[key].append((wording, refs))
+
+    source_uses = Counter(r["quote"] for card in cards for r in card["source_refs"])
+    names = {s.speaker for s in grounder.segments.values() if s.speaker} | set(metadata["participants"])
+    names.update(n for card in cards for n in split_owners(card["owner"]))
+    for card in cards:
+        key = "other" if card["confirmation_source"] == "unconfirmed" else (
+            "action" if card["item_type"] == "action_item" else "conclusion")
+        counts[key] += 1
+        refs = []
+        for src in card["source_refs"]:
+            hint = Quote(quote=src["quote"], segment_index=src["segment_index"] if src["document_id"] == grounder.doc_id else None)
+            if src["document_id"] == grounder.doc_id:
+                # 已保存坐标可以区分同一段内重复出现的相同原话。
+                segment = grounder.segments.get(src["segment_index"])
+                if segment and grounder.text[src["char_start"]:src["char_end"]] == src["quote"]:
+                    ref = grounder.reference(segment, src["char_start"] - segment.char_start,
+                                             src["char_end"] - segment.char_start, src["match_level"])
+                else:
+                    ref = None
+            else:
+                ref = grounder.match(hint)
+            if ref:
+                refs.append(ref)
+        wording = card["summary_content"]
+        for proposal, sources in located[key]:
+            if proposal == wording:
+                if not refs or all(grounder.overlaps(refs, r) for r in sources):
+                    refs = sources
+                break
+            if (card["is_manually_edited"] or any(source_uses[r["quote"]] > 1 for r in card["source_refs"])
+                    or not all(grounder.overlaps(refs, r) for r in sources)
+                    or any(n in proposal and n not in wording for n in names)
+                    or not numbers_supported(comparable(proposal, day), comparable(wording, day))):
+                continue
+            if key == "action" and not all(n in proposal for n in split_owners(card["owner"])):
+                continue
+            wording, refs = proposal, sources
+            break
+        if card["assignment_changed"] or card["evidence_status"] == "manual":
+            # 原引文可以支持任务正文。人工改派的人名或期限只有在原文确实出现时才能随之高亮。
+            work = wording.partition("（期限：")[0]
+            if card["owner"]:
+                work = work.removeprefix(card["owner"]).removeprefix("负责").strip()
+            refs = [{**r, "anchor_texts": [wording if wording in r["quote"] else work]} for r in refs
+                    if wording in r["quote"] or work and work in r["quote"]]
+        groups[key].setdefault(wording, []).extend(refs)
+
+    # 讨论栏只给出议题，避免在这里重复、恢复旧的分工。
+    card_facts = " ".join(c["summary_content"] for c in cards)
+    for wording, refs in located["discussion"]:
+        if (shares_text(wording, card_facts) and not any(n in wording for n in names)
+                and numbers_supported(comparable(wording, day), comparable(card_facts, day))):
+            groups["discussion"].setdefault(wording, []).extend(refs)
+    intro = [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
+    return format_summary(groups, intro, counts["conclusion"], counts["action"], counts["other"],
+                          metadata["title"].rstrip("。") + "。", grounder)

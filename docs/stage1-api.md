@@ -21,7 +21,7 @@
 | GET /api/v1/meetings/{meeting_id}/document | 无 | 当前生效的 `Document` |
 | GET /api/v1/meetings/{meeting_id}/documents/{document_id} | 无 | 指定版本的 `Document`。软删会议仍可回查，返回 `is_deleted=true` |
 | GET /api/v1/meetings/{meeting_id}/audit-logs | 无 | 按审计 ID 倒序的 `Audit[]` |
-| POST /api/v1/meetings/{meeting_id}/minutes:generate | 请求体可省略，默认 `{"mode":"ensure","confirm_overwrite":false}`。覆盖传 `{"mode":"regenerate","confirm_overwrite":true}`，可选 `guidance` | `Minutes`。同步返回，前端应为该请求设置模型调用超时 |
+| POST /api/v1/meetings/{meeting_id}/minutes:generate | 请求体可省略，默认 `{"mode":"ensure","scope":"all","confirm_overwrite":false}`。重新生成传 `mode="regenerate"` 和 `confirm_overwrite=true`，可指定 `scope`、`guidance` | `Minutes`。同步返回，前端应为该请求设置模型调用超时 |
 | GET /api/v1/meetings/{meeting_id}/minutes | 无 | `Minutes`；从未发起生成时为 HTTP 404 / 40401 |
 | PATCH /api/v1/minutes/{minutes_id} | 下文的部分更新 JSON，必填 `revision_no` | 更新后的完整 `Minutes` |
 | GET /api/v1/minutes/{minutes_id}/export | 必填查询参数 `format=docx`、`xlsx` 或 `md` | 文件字节。下载头同时提供 UTF-8 推荐文件名与 ASCII 回退名，详见「三种导出格式」。出错时返回 JSON 错误包 |
@@ -51,7 +51,7 @@
 
 使用 `multipart/form-data` 新建时，主题、日期和整点均作为必填文本字段随 `file` 提交。`participants` 表单字段使用数组的 JSON 字符串，例如 `["王悦","陈晨"]`。替换原文只需 `raw_text` 或 `file`，有旧稿时还需 `confirm_overwrite=true`。文件与 `raw_text` 同时提交返回 `42200`。
 
-会议 PATCH 示例为 `{"title":"分享会定稿","meeting_hour":"23:00","participants":["陈晨","李航"]}`。省略的字段保留原值，显式 `null` 返回 `42200`。有效生成租约期间返回 `40902`，已删除或不存在的会议返回 `40401`。修改主题、日期或整点后，已保存纪要中的系统格式摘要头两行同步更新。自定义摘要正文、摘要出处和纪要修订号保留原值。这次修改只产生一条含完整会议对象的 `update_meeting` 审计记录。
+会议 PATCH 示例为 `{"title":"分享会定稿","meeting_hour":"23:00","participants":["陈晨","李航"]}`。省略的字段保留原值，显式 `null` 返回 `42200`。有效生成租约期间返回 `40902`，已删除或不存在的会议返回 `40401`。修改主题、日期或整点后，已保存纪要中的系统格式摘要头两行同步更新。自定义摘要正文、摘要出处、纪要修订号和摘要提醒标记保留原值。这次修改只产生一条含完整会议对象的 `update_meeting` 审计记录。
 
 新建和替换原文时只保存用户填写的参会人。生成成功且原列表为空时，后端才在同一事务回填模型识别的人名。前端收到生成结果后可重取会议详情刷新参会人。重新生成会使用编辑后的会议资料。
 
@@ -109,14 +109,14 @@ type Item = Stamp & {
 type Minutes = Stamp & {
   id: number; meeting_id: number; document_id: number | null
   status: "pending" | "generating" | "saved" | "failed"
-  needs_regenerate: boolean; last_generation_error: string | null
+  needs_regenerate: boolean; summary_needs_regenerate: boolean; last_generation_error: string | null
   summary: string; summary_source_refs: Ref[]; revision_no: number
   model_name: string | null; prompt_version: string | null
   conclusions: Item[]; action_items: Item[]; pending_items: Item[]
 }
 type Audit = {
   id: number; biz_type: "meeting" | "minutes"; biz_id: number
-  action: "update_meeting" | "delete" | "replace_document" | "regenerate_overwrite" | "edit"
+  action: "update_meeting" | "delete" | "replace_document" | "regenerate_overwrite" | "regenerate_summary" | "regenerate_items" | "edit"
   before_json: Record<string, unknown> | null; after_json: Record<string, unknown> | null
   trace_id: string; created_at: string
 }
@@ -128,35 +128,47 @@ type Audit = {
 
 引用固定到 `document_id`。`segment_index` 用来找到发言段，`Ref.char_start` 和 `Ref.char_end` 才是具体引文的位置。用 `Array.from(doc.normalized_text).slice(ref.char_start, ref.char_end).join("")` 可还原 `ref.quote`，包括含换行、表情或生僻字的情况。前端应高亮这个半开区间。同一发言段可有多处不同引用。历史原文版本保留原有段号和坐标，新分段规则在创建新原文版本时生效。
 
-摘要的 `summary_source_refs` 和每条结论、行动项、待确认事项的 `source_refs` 均在各自的列表内按 `(document_id, segment_index)` 合并。每个列表对同一发言段只返回一条出处，区间取最小起点和最大终点，`quote` 从纪要绑定版本的清洗原文重切，包含中间文字。不同条目可分别引用同一段。生成时先用各个原始片段核对事实，再合并展示区间。读取旧稿时也应用此规则，PATCH 会先逐条验证提交的坐标与引文，再保存合并结果。
+摘要的 `summary_source_refs` 和每条结论、行动项、待确认事项的 `source_refs` 均在各自的列表内按 `(document_id, segment_index)` 合并。每个列表对同一发言段只返回一条出处，区间取最小起点和最大终点，`quote` 从该条出处的 `document_id` 所指版本重切，包含中间文字。不同条目可分别引用同一段。生成时先用各个原始片段核对事实，再合并展示区间。读取旧稿时也应用此规则，PATCH 会先逐条验证提交的坐标与引文，再保存合并结果。
 
 同一出处支持多条摘要子句时，`anchor_texts` 按展示顺序列出各子句，每条都是当前 `summary` 的精确子串。选择右侧原文出处时，左栏可将这些子句标成暖黄色。选择左栏子句时，可通过包含该子句的出处定位右侧原文。旧数据和人工出处可省略 `anchor_texts` 或返回 `null`。PATCH 会过滤空白、重复及已不在摘要中的锚点。
+
+### 生成范围与提醒标记
+
+`Generate.scope` 取 `all`、`summary` 或 `items`，默认 `all`。`ensure` 搭配分项范围返回 HTTP 422 / `42200`。尚无已保存纪要时，分项重新生成返回 HTTP 409 / `40908`。每次成功重新生成都会递增 `revision_no`，并记录覆盖前后的审计快照。
+
+| 范围 | 使用的资料和更新内容 | 成功后的标记 | 审计动作 |
+| --- | --- | --- | --- |
+| `all` | 从生效原文生成摘要和全部事项，替换旧卡片，更新纪要的 `document_id` 和分配版本号 | 两个标记均为 `false` | `regenerate_overwrite` |
+| `summary` | 用生效原文和全部当前卡片生成摘要及出处。保留卡片 ID、排序、人工确认、分配版本及事项绑定的 `document_id` | 保留 `needs_regenerate`，清除 `summary_needs_regenerate` | `regenerate_summary` |
+| `items` | 从生效原文重新提取结论、行动项、待确认事项。替换旧卡片，更新 `document_id` 并递增分配版本号。保留原摘要和摘要出处 | 清除 `needs_regenerate`，设置 `summary_needs_regenerate=true` | `regenerate_items` |
+
+摘要与事项可以绑定不同版本的原文。展示、编辑摘要出处时按每条引用的 `document_id` 打开对应原文。人工新增事项若缺乏逐字依据，摘要中仍可展示保存的内容，出处留空。人工改派或修改期限后，旧原话只能支撑仍能定位的任务文字，摘要高亮仅覆盖有依据的部分。
 
 ### 重新生成时补充关注点
 
 `Generate.guidance` 可传字符串或 `null`。服务先去首尾空白，纯空白等同省略，去空白后最多 1000 个字符，超限返回 HTTP 422 / `42200`。重新生成请求示例如下。
 
 ```json
-{"mode":"regenerate","confirm_overwrite":true,"guidance":"请分别列出海报和报名表的负责人，保留交付时刻。"}
+{"mode":"regenerate","scope":"summary","confirm_overwrite":true,"guidance":"突出海报和报名表的分工。"}
 ```
 
-服务在实际调用模型时将关注点放入每个分段的 `user_guidance`。它只调整提炼侧重点与任务拆分粒度，事实、人名、时间和引文仍以会议原文为依据。`ensure` 命中已保存稿件时返回该稿。mock 模式接受相同参数，按固定规则提取。
+服务在实际调用模型时将关注点放入每个分段的 `user_guidance`。它只调整提炼侧重点与任务拆分粒度，摘要分项采用当前卡片中的人名、期限和确认状态，引文须在生效原文中定位。`ensure` 命中已保存稿件时返回该稿。mock 模式接受相同参数，按固定规则提取。
 
 ### 纪要展示与分组
 
 - `summary` 仍是可直接展示和编辑的多行字符串。模型提示词版本 `minutes-v3.5.1` 在内部使用四栏对象，分别提炼实质讨论议题、已拍板决定、行动分工、未决事项与风险。每条概括附逐字引文。服务兼容旧版模型的摘要数组。
-- 服务用匹配到的原文核对数字、年份和否定对象，再按栏目去重、绑定高亮子句。单个摘要引文失配时，其他命中的依据仍可使用。栏目计数来自最终列表，结论和待办各展示至多四条。新版摘要仅在相应栏为空时用已核实条目补足。缺少讨论概括时优先取有实质议题的开场发言，其次从已核实条目提取主题，跳过“先同步一下最新情况”等寒暄。
+- 服务用匹配到的原文核对数字、年份和否定对象，再按栏目去重、绑定高亮子句。单个摘要引文失配时，其他命中的依据仍可使用。栏目计数取自生成时的卡片列表。全部生成的摘要中，结论和待办各展示至多四条。新版摘要仅在相应栏为空时用已核实条目补足。缺少讨论概括时可用开场原句或已核实事项补足。
 - `conclusions` 和 `action_items` 分别放已确认的结论和行动项。`confidence` 为 0–100 整数，原文核对通过且分数至少为 85 的结论、行动项标记 `ai_confirmed`。`manual_confirmed` 表示人工确认。
 - 疑似结论降为议题时，`content` 用第三人称概括未决事务并保留待确认状态，逐字原话保存在 `source_refs`。
 - 生成时，同一未决议题的近义表述在引文区间重叠或所引段落集合相同时合并，保留首条表述及各处原文依据。同段内的独立议题分别保留。
 - `pending_items` 是完整的待确认列表，其中 `confirmation_source` 均为 `unconfirmed`。保留 `item_type` 以区分结论、议题和行动项。后端先排有 `review_hint` 的条目，再按置信度、`ordinal` 升序排列。待定提议、引文核对失败、声称的负责人缺乏依据时，置信度最高 75，`evidence_status="needs_review"`。低于 85 分、近似原文匹配或行动项缺负责人／期限会带 `review_hint="建议优先检查"`。提示和确认状态是独立字段。
 - 截止时间优先显示 `due_time_display`。缺少显示值时，`due_date_status="tbd"` 表示「待确认」，`unmentioned` 表示「未提及」。生成时以会议日期为基准，周一为一周开始。比如会议在 `2026-12-01`，原话“周四晚上八点前”显示 `2026-12-03 20:00`，“本周三前”显示 `2026-12-02`，“尽快”保留原话。`due_date` 是可解析的日期，`due_date_raw` 保留原表达，`due_date_status` 表示明确、待定或未提及。
-- 新行动项 `status` 默认为 `open`。行动项的 `owner` 类型仍为 `string | null`。一人负责时返回单个人名，多人共同执行时逐人核对原文，以中文顿号分隔并按首次列出顺序去重，例如 `{"owner":"李航、赵宁","owner_status":"explicit"}`。一人准备材料、同时与另一人一起测试，可以属于同一项分工。负责人栏和正文遗漏的协作者可从明确的同项分工证据补齐。仅被联系、接收资料或出现在参会名单中的人不构成分工证据。
-- 若模型多报负责人，条目进入 `pending_items`，其 `evidence_status` 为 `needs_review`。有依据的执行人保留在 `owner` 中；所报人名均未核实则返回 `owner=null`、`owner_status="tbd"`。原文未提及时为 `unmentioned`。多人姓名补全后超过现有字段的 255 字符上限时，该项进入待核对，保留正文及出处，负责人暂置待定。服务能力中的 `available` 表示配置满足相应模式的条件。
+- 新行动项 `status` 默认为 `open`。行动项的 `owner` 类型仍为 `string | null`。一人负责时返回单个人名，多人共同执行时逐人核对原文，以中文顿号分隔并按首次列出顺序去重，例如 `{"owner":"李航、赵宁","owner_status":"explicit"}`。一人准备材料、同时与另一人一起测试，可以属于同一项分工。核对以模型提交的负责人列表为准。遇到第二人称指派或简短承接，可补入前三段内有依据的发言作为出处。仅被联系、接收资料或出现在参会名单中的人不构成分工证据。
+- 若模型多报负责人，条目进入 `pending_items`，其 `evidence_status` 为 `needs_review`。有依据的执行人保留在 `owner` 中；所报人名均未核实则返回 `owner=null`、`owner_status="tbd"`。原文未提及时为 `unmentioned`。模型的负责人字段最多容纳 255 个字符。服务能力中的 `available` 表示配置满足相应模式的条件。
 
-只编辑、新增、删除或确认卡片时，系统摘要只刷新栏目数量。原本显示「暂无已确认结论。」或「暂无已确认行动项。」的栏目在有条目后补入概括和对应出处，原有条目全部清空时恢复占位。已有概括及有效出处保留，即使卡片正文有调整。显式 PATCH 摘要或出处时使用提交值，审计快照记录实际保存结果。
+只编辑、新增、删除或确认卡片时，`PATCH` 保留摘要正文和出处，设置 `summary_needs_regenerate=true`，提示用户可重新生成摘要。显式提交 `summary` 会清除此标记，包括同一次提交同时修改卡片的情况。单独提交 `summary_source_refs` 只更新出处。修改会议主题、日期或整点仍会同步系统摘要头两行。
 
-生成摘要示例（确认、增删条目后，系统摘要的统计行随列表更新；显式提交的自定义摘要按原文保存）：
+下例是生成时保存的摘要，条数反映该次生成所用的卡片。
 
 ```text
 会议主题：分享会筹备
@@ -239,6 +251,6 @@ type Audit = {
 
 `item_index` 从 0 起，对应本次 PATCH 的 `items` 数组下标，可定位多个尚无 ID 的草稿。若新条目也未填写类型，`item_type` 为 `null`。版本冲突的 `data` 为 `{"revision_no":当前版本}`。字数超限返回 `{"char_count":实际字数,"limit":允许字数}`，文件过大返回 `{"limit_bytes":允许字节数}`。其余业务错误通常返回 `null`。
 
-首次生成失败可再次 `ensure`。`ensure` 复用已保存的稿件，含 `needs_regenerate=true` 的旧稿。修改原文和覆盖重生成各自需要确认。有效生成租约为 180 秒，期间仍可读取和导出上次已保存的版本。租约过期后，`ensure` 可接手重试。过期后先编辑旧稿或更换原文会使旧尝试失效。重生成成功后，引用切换到目标原文，版本递增，待重生成标记清除。
+首次生成失败可再次 `ensure`。`ensure` 复用已保存的稿件，含 `needs_regenerate=true` 的旧稿。修改原文和覆盖重生成各自需要确认。有效生成租约为 180 秒，期间仍可读取和导出上次已保存的版本。首次或全部生成的租约过期后，`ensure` 可接手重试。分项生成的租约过期后，`ensure` 返回上次保存的稿件，可重新发起该范围的生成。过期后先编辑旧稿或更换原文会使旧尝试失效。分项重新生成只更新所选范围的内容和出处。
 
-从旧版阶段一数据库升级时，已有会议日期原样保留，缺失日期用建档时的北京时间日期补齐，旧小时统一补 `00:00`，可通过编辑会议校正。旧议题和待核对记录进入待确认列表，保留原 ID 和出处。旧条目没有模型评分，升级时已核实项和人工项初始化为 100，待核对项初始化为 75。
+SQLite 和 MySQL 的已有纪要升级后，`summary_needs_regenerate` 的初值为 `false`。从更早的阶段一数据库升级时，已有会议日期原样保留，缺失日期用建档时的北京时间日期补齐，旧小时统一补 `00:00`，可通过编辑会议校正。旧议题和待核对记录进入待确认列表，保留原 ID 和出处。旧条目没有模型评分，升级时已核实项和人工项初始化为 100，待核对项初始化为 75。

@@ -1,17 +1,12 @@
-"""确定性核对模型候选。公开导入兼容历史调用方，事实与显示区间分别计算。"""
+"""核对模型给出的引文、执行人和期限，所有证据区间均取自绑定原文。"""
 import re
 
-from .datetime_parser import (CLOCK, DATE_EXPR, DUE_PHRASE, VAGUE, checked_deadline, chinese_number,
-                              clock_value, comparable, conflicts_with_year, deadline_values, has_deadline,
-                              numbers_supported, resolve_date)
+from .datetime_parser import (DUE_PHRASE, checked_deadline, comparable, conflicts_with_year,
+                              deadline_values, has_deadline, numbers_supported, resolve_date)
 from .grounder import Grounder, folded, merge_refs, merge_summary_refs
-from .summary_builder import action_subject, build_summary, render_summary
-from .transcript import (DECISION, DEFER, DENIAL, DENIED_ROLE, NAME, NAMED_ASSIGNMENT, OFFER, PREFIX, ROLE_PENDING,
-                         assignment_clauses, deferred, directive_sentences, excluded_actor, joint_assignments, joint_task,
-                         loses_negation, owner_supported, pending_question, previous_turn, shares_text, split_owners)
-
-ASSENT = re.compile(r"^(?:没问题|可以|太好了|辛苦(?:你)?了?|好的?|行|同意|那就)[，,、 。！!]*")
-SEPARATOR = re.compile(r"[，,；;]|\band\b", re.I)
+from .summary_builder import action_subject, build_summary
+from .transcript import (CLAUSE, DEFER, FIELD_PENDING, PREFIX, deferred, is_header, loses_negation,
+                         pending_question, previous_turn, sentence_spans, shares_text, split_owners)
 
 
 def supported(claim, quotes, meeting_date=None):
@@ -21,287 +16,183 @@ def supported(claim, quotes, meeting_date=None):
             and not loses_negation(claim, context))
 
 
-def same_task(task, text):
-    """只用于在多个指派间选取查证对象，模型的自然语言概括无需逐字复述。"""
-    left, right = (DUE_PHRASE.sub("", PREFIX.sub("", t)).strip(" ，,。；;") for t in (task, text))
-    return shares_text(left, right)
+def _excluded(name, text):
+    person = re.escape(name)
+    return (any(m[1] in ("负责人", "责任人", "人选") for m in FIELD_PENDING.finditer(text))
+            or re.search(rf"(?:不是|并非|不由|不让|不要[^，,。；;]*?(?:让|叫上|与))\s*{person}|{person}\s*不(?:负责|参与)", text)
+            or any(word in text and not text.partition(word)[2].lstrip().startswith(name)
+                   for word in ("改由", "改让", "改派给")))
 
 
-def task_clauses(task, quotes):
-    selected = []
-    for q in quotes:
-        clauses = [s.strip() for s in assignment_clauses(PREFIX.sub("", q), SEPARATOR)]
-        fronted = {i for i, s in enumerate(clauses) if DUE_PHRASE.fullmatch(s) and (
-            DUE_PHRASE.fullmatch(clauses[0]) or i and clauses[i-1] in ("接下来", "然后", "另外", "下一项"))}
-        for i, clause in enumerate(clauses):
-            if not same_task(task, clause) and not (DUE_PHRASE.match(clause) and task_delivery(task, clause)):
-                continue
-            if i-1 in fronted:
-                selected.append(clauses[i-1])
-            if i and clause.startswith("你") and re.fullmatch(NAME, clauses[i-1]):
-                selected.append(clauses[i-1] + "，" + clause)
-            selected.append(clause)
-            if i+1 < len(clauses) and i+1 not in fronted:
-                after = clauses[i+1].rstrip("。.! ")
-                if DUE_PHRASE.fullmatch(after) or re.match(r"(?:具体|截止)?(?:时间|日期|期限|负责人|责任人|人选)", after):
-                    selected.append(after)
-    return selected or quotes
-
-
-def blocks_action(task, sentence):
-    body = PREFIX.sub("", sentence).strip(" 。")
-    # 禁止另一动作或对局部条件的限制，不能撤销已确认的任务。
-    if re.match(r"(?:至于|关于)", body) and not same_task(task, body.split("，")[0]):
-        return False
-    for part in re.split("[，,]", body):
-        delayed = deferred(part, accepted=True)
-        if not delayed and not DENIAL.search(part):
-            continue
-        if re.fullmatch(r"(?:不过|但是|但|那)?(?:这(?:项任务|件事|个任务))?(?:先|已被)?(?:" + DEFER.pattern + r"|否决|取消|不用做|不做)[了。！ ]*", part):
-            return True
-        if DENIAL.search(part) and loses_negation(task, part) or delayed and same_task(task, part):
+def _named_actor(name, text):
+    # 逐次检查原文中的同名位置；既是收件人又在别处被点名时保留后者。
+    token = re.escape(name)
+    if name.isascii():
+        token = rf"(?<![a-zA-Z'-]){token}(?![a-zA-Z'-])"
+    for hit in re.finditer(token, text):
+        before = text[:hit.start()].rstrip().lower()
+        # 并列收件人共享同一个介词，例如“抄送周明、刘敏”。
+        receiver = re.search(r"(?:发给|交给|通知|联系|抄送|告知|询问|问|\bto)\s*(?:[\w·-]{1,8}\s*(?:[、和与及跟/]|and\b)\s*)*$", before)
+        if not receiver and not (before.endswith(" with") and "share " in before):
             return True
     return False
 
 
-def offered_task(sentence):
-    main, *rest = re.split(r"[，,]?\s*(?:但是|不过|只是|但)", sentence, maxsplit=1)
-    if OFFER.search(main) and not deferred(main, accepted=True) and not any(blocks_action(main, t) for t in rest):
-        return main
-
-
-# 对方为自荐人提供资料或表示托付。这类短答仅承接紧邻的发言。
-HANDOFF = re.compile(r"(?:我(?:这就|马上|稍后|等会儿?|现在|一会儿?|来|先|再|会|就)*(?:把.{1,12})?"
-                     r"(?:发|传|转|交|给)(?:给)?你.{0,12}|(?:麻烦|辛苦|拜托|谢谢)你(?:了|啦)?)[。！!. ]*$")
-DIRECT_CLAUSE = re.compile(
-    r"^(?:(?:请|麻烦|劳烦)你|(?:那|然后|另外)?你(?:把|先|来|负责|需要|务必|记得|帮忙|帮我|"
-    r"(?=.{1,5}(?:一下|一遍))|(?=" + DUE_PHRASE.pattern + r")))")
-# 排除“张平，你先……”等句首直接点名他人，保留“那挺关键的，你把……”等口语承接。
-VOCATIVE_NAME = re.compile(r"^(?:[\u3400-\u9fff]{2,3}|[A-Z][a-z]+(?: [A-Z][a-z]+)?)$")
-LEAD_WORD = re.compile(r"^[好行嗯对那这]|的$|了$|吧$|啊$|呀$|呢$|哦$|哈$|可以|明白|收到|没问题|同意|辛苦|麻烦|谢谢|关键|重要|不错|这样|那样|太好")
-
-
-def addresses_listener(sentence, other_people=()):
-    body = PREFIX.sub("", sentence).strip()
-    if re.search(r"[？?]|吗[。！]?$", body):
+def _response(text):
+    body = PREFIX.sub("", text).strip(" 。！!.")
+    head, _, tail = body.replace(",", "，").partition("，")
+    if "？" in body or "?" in body:
         return False
-    if any(re.search(rf"{re.escape(p)}\s*[,，]?\s*你", body) for p in other_people):
-        return False
-    clauses = [part.strip() for part in re.split(r"[，,；;]", body) if part.strip()]
-    for idx, clause in enumerate(clauses):
-        if idx == 0 and (clause in other_people or (VOCATIVE_NAME.fullmatch(clause) and not LEAD_WORD.search(clause))):
-            return False
-        if DIRECT_CLAUSE.match(clause):
+    return ("你" in body or head in ("好", "好的", "行", "同意", "可以", "没问题", "太好了", "辛苦了")
+            and (not tail or not tail.startswith("我")))
+
+
+def _first_person(text):
+    return "我" in text or "i" in text.lower().replace("'", " ").split()
+
+
+def _veto(task, text):
+    for line in (text[a:b] for a, b in sentence_spans(text)):
+        body = PREFIX.sub("", line).strip(" 。！")
+        if deferred(body):
+            topics = [DEFER.sub("", part).strip() for part in CLAUSE.split(body)]
+            named = [t for t in topics if t not in ("", "可以", "好", "但", "不过", "现在", "这项任务", "这件事")]
+            if not named or any(shares_text(task, t) for t in named):
+                return True
+        if "改由其他人负责" in body:
+            return True
+        if body.endswith(("取消", "否决", "不用做了")) and ("任务" in body or shares_text(task, body)):
+            return True
+        if body.startswith(("不要叫上", "不要让", "不要与")):
+            continue
+        if loses_negation(task, body) and any(w in body for w in ("不要", "不用做")):
             return True
     return False
 
 
-def _approval(sentence, offer, name, task, *, adjacent=True):
-    body = PREFIX.sub("", sentence).strip()
-    if blocks_action(task, body) or re.search(r"[？?]|吗[。！]?$", body):
-        return False
-    head = ASSENT.match(body)
-    if head and not adjacent and head[0].startswith(("太好了", "辛苦")):
-        return False
-    tail = body[head.end():] if head else body
-    named = NAMED_ASSIGNMENT.search(tail)
-    if named and (named["name"] or named["assignee"]) not in (name, "你"):
-        return False
-    address = re.match(rf"(?:那)?(?:{re.escape(name or '')}[，, ]*)?你|把", tail)
-    if address:
-        main = re.split("[，,]", tail[address.end():])[0]
-        if same_task(main, offer) or same_task(main, task):
-            return True
-        # 把字句可能省略或缩写前文对象，至少核对一个对象用字。
-        obj = re.search(r"把(.+?)(?:做出来|做完|弄好)", tail)
-        return bool(obj and any(ch in offer for ch in DUE_PHRASE.sub("", obj[1])))
-    if head and adjacent and HANDOFF.fullmatch(tail) and not (DENIAL.search(tail) or deferred(tail, accepted=True)):
-        return True
-    return bool(head and (not tail or tail.startswith(("但", "不过")) and same_task(tail, offer)))
+def _turn_evidence(name, task, ref, grounder, cited, people):
+    """只在三段内补充有据的承接原句，引用的正文、说话人和码点一起核对。"""
+    seg = grounder.segments[ref["segment_index"]]
+    context = grounder.context(ref)
+    if is_header(seg.text) or _excluded(name, context):
+        return False, []
+    lines = list(grounder.sentences(ref))
+    bodies = [PREFIX.sub("", line).strip() for _, _, line in lines]
+    own = seg.speaker == name and any(_first_person(body) or
+                                      body.startswith(("收到", "明白")) and shares_text(task, body) for body in bodies)
+    body = " ".join(PREFIX.sub("", line) for _, _, line in lines)
+    if name in body and any(name in seg.text[a:b] and _excluded(name, seg.text[a:b]) for a, b in sentence_spans(seg.text)):
+        return False, []
+    if name not in body:
+        # 同段称呼可以在引文之外。只在正文有姓名时采用，不把说话人标签当作证据。
+        body = " ".join(PREFIX.sub("", seg.text[a:b]) for a, b in sentence_spans(seg.text))
+    clauses = [p for p in CLAUSE.split(body) if "负责" in p or "由" in p]
+    if len(clauses) > 1:
+        related = [p for p in clauses if shares_text(task, p.partition("由")[0] or p)]
+        if related:
+            body = " ".join(related)
+    named = _named_actor(name, body) and not _excluded(name, body)
 
+    # 只扩展已经引用的本人发言；后续明确的改派或否决优先。
+    if own:
+        tentative = any(w in context for w in ("我可以", "我这边可以"))
+        for reply, a, b, line in grounder.turn_sentences(range(seg.segment_index+1, seg.segment_index+4)):
+            if reply.speaker == name:
+                break
+            if _excluded(name, reply.text) or _veto(task, reply.text):
+                if tentative or _response(line) or shares_text(task, reply.text):
+                    return False, []
+                break
+            if _response(line):
+                tail = PREFIX.sub("", line).replace(",", "，").partition("，")[2].strip(" 。！")
+                if tentative and tail and "你" not in tail and "由" in tail:
+                    return False, []
+                if tentative and tail and "你" not in tail and "负责" in tail and name not in tail:
+                    return False, []
+                if tentative and "你负责" in tail and not (shares_text(task, tail) or shares_text(context, tail)):
+                    return False, []
+                return True, [grounder.reference(reply, a, b, "exact")]
+        return not tentative or any(r["segment_index"] > seg.segment_index and _response(r["quote"]) for r in cited), []
 
-def accepts_offer(reply, offer, speaker=None, *, adjacent=True):
-    prefix = PREFIX.match(offer)
-    return any(_approval(s, offer, speaker or (prefix["speaker"] if prefix else None), "", adjacent=adjacent)
-               for s in directive_sentences(reply))
-
-
-def task_delivery(task, sentence):
-    when = DUE_PHRASE.match(sentence)
-    if not when:
-        return False
-    tail = re.split("[，,。；;]", sentence[when.end():], maxsplit=1)[0]
-    obj = re.fullmatch(r"把(.+?)(?:做出来|做完)", tail)
-    return bool(re.match(r"发(?:到|给)?群里|(?:给结果|提交|交付|完成|做出来)$", tail)
-                or same_task(task, tail) or obj and any(ch in task for ch in obj[1]))
-
-
-def action_sentences(task, quotes, directive, other_people=()):
-    selected = []
-    for q in quotes:
-        lines = list(directive_sentences(q))
-        picked = []
-        for i, line in enumerate(lines):
-            if any(owner_supported(n, [line]) for n in other_people if n in line):
+    previous = previous_turn(grounder.segments, seg.segment_index)
+    addressed = any(_response(line) for _, _, line in lines)
+    if not addressed and lines[0][0] and DUE_PHRASE.match(PREFIX.sub("", lines[0][2])):
+        addressed = any(_response(seg.text[a:b]) for a, b in list(sentence_spans(seg.text[:lines[0][0]]))[-1:])
+    if addressed and any(p != name and (p + "你" in context or p + "，你" in context or p + ",你" in context)
+                         for p in people):
+        addressed = False
+    if addressed:
+        for i in range(seg.segment_index-1, max(-1, seg.segment_index-4), -1):
+            other = grounder.segments.get(i)
+            if not other or other.speaker != name:
                 continue
-            if (same_task(task, line) or directive and (directive in line or i and directive in lines[i-1])
-                    or task_delivery(task, line) or blocks_action(task, line)):
-                if i and line.startswith(("到时", "届时")) and DUE_PHRASE.match(PREFIX.sub("", lines[i-1])):
-                    line = lines[i-1] + line
-                picked.append(line)
-        selected.extend(picked or lines)
-    return selected
-
-
-def _blocks_assignment(name, task, line):
-    body = PREFIX.sub("", line)
-    # 显式改派可能省略“负责”，例如“改由张平检查”。不依赖行业动词确定受派人。
-    change = re.search(r"(?:改由|改让|改请|(?:转|改)(?:派|交)给)\s*(.+)", body)
-    if change and not change[1].startswith((name, "你")) and (same_task(task, body) or re.search(r"这(?:项|件|个)", body)):
-        return True
-    actor = NAMED_ASSIGNMENT.search(body)
-    reassigned = actor and (actor["name"] or actor["assignee"]) not in (name, "你")
-    return blocks_action(task, line) or ROLE_PENDING.search(line) or reassigned and same_task(task, line)
-
-
-def _direct_assignment(name, task, ref, grounder, other_people=()):
-    index = ref["segment_index"]
-    previous = previous_turn(grounder.segments, index)
-    if not previous or previous.speaker != name or not same_task(task, ref["quote"]):
-        return None
-    turn_lines = [(a, b, line) for _, a, b, line in grounder.turn_sentences([index])]
-    # 需有实际引用的指派。整轮里对同一任务的暂缓或改派优先于前面的祈使句。
-    if any(_blocks_assignment(name, task, line) for _, _, line in turn_lines):
-        return None
-    seg = grounder.segments[index]
-    start, end = ref["char_start"] - seg.char_start, ref["char_end"] - seg.char_start
-    hits = [i for i, (a, b, _) in enumerate(turn_lines) if a < end and b > start]
-    for i in hits:
-        line = turn_lines[i][2]
-        body = PREFIX.sub("", line)
-        if addresses_listener(line, other_people) and not excluded_actor(name, body):
-            # 同一轮中的下一句交付期限可延续上一句的“你”；不能借用另一个人的任务。
-            if same_task(task, body) or (i + 1 < len(turn_lines) and same_task(task, turn_lines[i+1][2])
-                                         and task_delivery(task, turn_lines[i+1][2])):
-                return line
-        # 若模型只引用了紧随“你把……”之后的交付句，允许沿用同一发言中紧邻前一句的“你”。
-        if (i > 0 and same_task(task, body) and task_delivery(task, body)
-                and not excluded_actor(name, body) and not NAMED_ASSIGNMENT.search(body)):
-            prev = turn_lines[i - 1][2]
-            if addresses_listener(prev, other_people) and not excluded_actor(name, PREFIX.sub("", prev)):
-                return prev
-    return None
-
-
-def assigned_by_evidence(name, task, scoped, refs, grounder, other_people=()):
-    """核对有自荐的跨轮拍板，以及直接对上一位发言人的指派。"""
-    citations = {r["segment_index"] for r in refs}
-    for j in sorted({k for i in citations for k in range(i, i+4)}):
-        reply = grounder.segments.get(j)
-        if not reply or not reply.speaker or reply.speaker == name:
-            continue
-        previous = grounder.turn_sentences(range(j - 1, max(j - 7, -1), -1), reverse=True)
-        offer = next(((seg, a, main) for seg, a, _, line in previous
-                      if (main := offered_task(line)) and same_task(task, main)), None)
-        if not offer:
-            for ref in refs:
-                if ref["segment_index"] == j and (line := _direct_assignment(name, task, ref, grounder, other_people)):
-                    return True, line
-            continue
-        source, a, main = offer
-        i = source.segment_index
-        if source.speaker != name or not (j in citations or i in citations and j - i <= 3):
-            continue
-        offer_ref = grounder.reference(source, a, a + len(main), "exact")
-        cited_offer = grounder.overlaps(refs, offer_ref)
-        for turn, _, _, line in grounder.turn_sentences(range(i + 1, j + 1)):
-            if turn.speaker == name or not (cited_offer or turn.segment_index in citations):
+            if _excluded(name, seg.text) or _veto(task, seg.text):
+                # 前轮衔接不成立时，引用句中明确点名的执行人仍有独立依据。
+                return named, []
+            spans = list(sentence_spans(other.text))
+            first_person = [(a, b) for a, b in spans if _first_person(PREFIX.sub("", other.text[a:b]))]
+            related = [(a, b) for a, b in first_person if shares_text(task, other.text[a:b])]
+            brief = [(a, b) for a, b in first_person if PREFIX.sub("", other.text[a:b]).strip(" 。！") in ("我来", "我负责", "交给我")]
+            if previous is not other and not (related or brief):
                 continue
-            if _blocks_assignment(name, task, line):
-                return False, None
-        for _, x, y, sentence in grounder.turn_sentences([j]):
-            answer = grounder.reference(reply, x, y, "exact")
-            if not (grounder.overlaps(refs, answer) or cited_offer and j - i <= 3):
+            a, b = (related or brief or first_person or spans)[-1]
+            if ("你负责" in context and "我可以" in other.text[a:b] and not shares_text(task, context)
+                    and not shares_text(other.text[a:b], context.partition("你")[2])):
                 continue
-            for line in directive_sentences(sentence):
-                if _approval(line, main, name, task, adjacent=previous_turn(grounder.segments, j) is source):
-                    refs.extend(r for r in (offer_ref, answer) if not grounder.overlaps(refs, r))
-                    refs.sort(key=lambda r: r["char_start"])
-                    return True, line
-    for ref in refs:
-        relevant = [q for q in scoped if q in ref["quote"]]
-        if excluded_actor(name, grounder.context(ref)):
+            if _veto(task, other.text[a:b]):
+                return False, []
+            return True, [grounder.reference(other, a, b, "exact")]
+    return named, []
+
+def _task_scope(task, quote):
+    """一段引文含多个任务时，为原词命中的任务保留同行的期限。"""
+    chosen = []
+    for a, b in sentence_spans(quote):
+        line = PREFIX.sub("", quote[a:b]).strip(" 。；;")
+        parts = [p.strip() for p in line.replace(",", "，").split("，")]
+        for i, part in enumerate(parts):
+            if not task or task not in part:
+                continue
+            chosen.append(part)
+            fronted = DUE_PHRASE.fullmatch(parts[0]) or i >= 2 and parts[i-2] in ("接下来", "然后", "另外")
+            if i and fronted and DUE_PHRASE.fullmatch(parts[i-1]):
+                chosen.append(parts[i-1])
+            if i+1 < len(parts):
+                after = parts[i+1]
+                if FIELD_PENDING.search(after) or DUE_PHRASE.fullmatch(after) and not DUE_PHRASE.fullmatch(parts[0]):
+                    chosen.append(after)
+    return chosen or [quote]
+
+
+def action_evidence(c, refs, grounder, meeting_date, people):
+    names = split_owners(c.owner)
+    task = c.content.strip(" 。")
+    for name in names:
+        if task.startswith(name):
+            task = task.removeprefix(name).removeprefix("负责").strip(" ，,。") or task
+    contexts = [grounder.context(r) for r in refs]
+    veto = any(_veto(task, text) for text in contexts)
+    owners, extra = [], []
+    for name in names:
+        if veto or any(_excluded(name, text) for text in contexts):
             continue
-        if owner_supported(name, relevant, grounder.segments[ref["segment_index"]].speaker):
-            return True, None
-    return False, None
-
-
-def action_evidence(c, refs, grounder, people, meeting_date):
-    task, partners = joint_task(c.content)
-    stated = split_owners(c.owner)
-    names = list(stated)
-    if m := NAMED_ASSIGNMENT.search(task):
-        # “把/将某物交给某人”中的接收人不是任务负责人，除非紧跟“负责”等执行动词。
-        handover = (m[0].startswith("交给") and not re.search(r"负责|跟进|处理|核对|确认|整理|完成|提交", m[0])
-                    and re.search(r"[把将][^，,。；;]{1,16}$", task[:m.start()]))
-        name = (m["name"] or m["assignee"]).removesuffix("这边")
-        if not handover and name not in ("负责人", "大家", "人员", "谁来") and not name.startswith(("你", "我")):
-            names.append(name)
-            task = (task[:m.start()] + task[m.end():]).strip(" ，,。") or task
-    names.extend(partners)
-    for n in names:
-        task = task.removeprefix(n).lstrip(" ，,") or task
-    main = re.split("[，,；;。]", task, maxsplit=1)[0] or task
-    quotes = [r["quote"] for r in refs]
-    scoped = task_clauses(task, action_sentences(task, quotes, None))
-    for q in quotes:
-        sentences = list(directive_sentences(q))
-        for clause in assignment_clauses(PREFIX.sub("", q), SEPARATOR):
-            work, joint = joint_task(clause)
-            if not joint:
-                continue
-            work_core = re.sub(r"制作|负责|整理|核对|提交|准备", "", work).strip(" ，,。；;：:")
-            task_core = re.sub(r"制作|负责|整理|核对|提交|准备", "", task).strip(" ，,。；;：:")
-            if work_core and not same_task(work_core, task_core):
-                scoped = [s for s in scoped if clause not in s]
-            elif work_core or any(clause in s and same_task(task, s) for s in sentences):
-                scoped.append(clause)
-                names.extend(joint)
-    excluded = {n for r in refs for m in DENIED_ROLE.finditer(grounder.context(r)) for n in split_owners(m["names"])}
-    owners, directive = [], None
-    for n in dict.fromkeys(names):
-        if n not in excluded:
-            ok, approval = assigned_by_evidence(n, main, scoped, refs, grounder, people - {n})
+        for ref in refs:
+            ok, sources = _turn_evidence(name, task, ref, grounder, refs, people)
             if ok:
-                owners.append(n)
-                directive = directive or approval
-
-    for r in list(refs):
-        seg = grounder.segments[r["segment_index"]]
-        for a, b, line in grounder.sentences(r, following=1):
-            if (seg.char_start + a >= r["char_end"] and directive and c.due_date_raw
-                    and task_delivery(main, line) and has_deadline(c.due_date_raw, line, meeting_date)):
-                refs.append(grounder.reference(seg, a, b, "exact"))
-    quotes = action_sentences(task, [r["quote"] for r in refs], directive, people-set(owners))
-    contexts = [s for r in refs for _, _, s in grounder.sentences(r, following=1)]
-    veto = any(blocks_action(main, DENIED_ROLE.sub("", s)) for s in contexts)
-    tentative = veto or not directive and deferred(" ".join(action_sentences(task, [grounder.context(r) for r in refs], None)))
-    grounded = supported(task, quotes, meeting_date)
-    if tentative:
-        owners = []
-    elif not grounded or (set(owners) - set(stated) and not any(same_task(task, q) for q in quotes)):
-        owners = [n for n in owners if n in stated]
-        grounded = False
-    owner = "、".join(owners) or None
-    if owner and len(owner) > 255:
-        owner, grounded = None, False
-    status = "explicit" if owner else "tbd" if names or c.owner_status == "explicit" else c.owner_status
-    deadlines = task_clauses(task, quotes)
-    if directive:
-        deadlines += [directive] + [q for q in quotes if task_delivery(main, q)]
+                owners.append(name)
+                extra.extend(sources)
+                break
+    for ref in extra:
+        if not grounder.overlaps(refs, ref):
+            refs.append(ref)
+    refs.sort(key=lambda r: r["char_start"])
+    quotes = [r["quote"] for r in refs]
+    deadlines = [part for quote in quotes for part in _task_scope(task, quote)]
     due_ok, deadline = checked_deadline(c.due_date_raw, c.due_date_status, deadlines, meeting_date)
-    grounded = grounded and not tentative and set(names) <= set(owners) and due_ok
+    grounded = (not veto and owners == names and due_ok and supported(c.content, quotes, meeting_date)
+                and not loses_negation(c.content, " ".join(contexts)))
+    owner = "、".join(owners) or None
+    status = "explicit" if owner else "tbd" if names or c.owner_status == "explicit" else c.owner_status
     return grounded, dict(owner=owner, owner_status=status, **deadline)
 
 
@@ -340,17 +231,15 @@ def _merge_pending_questions(items, grounder):
     return kept
 
 
-def verify(result, grounder, meeting_date, metadata=None):
+def verify_items(candidates, grounder, meeting_date, metadata=None):
+    people = {s.speaker for s in grounder.segments.values() if s.speaker} | set((metadata or {}).get("participants", []))
     items = []
-    people = {s.speaker for s in grounder.segments.values() if s.speaker}
-    people.update(n for c in result.items for n in split_owners(c.owner))
-    people.update((metadata or {}).get("participants", []))
-    for c in result.items:
+    for c in candidates:
         refs = [r for q in c.evidence if (r := grounder.match(q))]
         complete = bool(refs) and len(refs) == len(c.evidence)
         kind, content = c.item_type, c.content
         if kind == "action_item":
-            grounded, fields = action_evidence(c, refs, grounder, people, meeting_date)
+            grounded, fields = action_evidence(c, refs, grounder, meeting_date, people)
         else:
             fields = dict(owner=None, owner_status="unmentioned", due_date=None, due_date_raw=None,
                           due_date_status="unmentioned", due_time_display=None)
@@ -372,7 +261,12 @@ def verify(result, grounder, meeting_date, metadata=None):
     # 一条多处引文的候选可能连接此前分开的两张卡片，合并后再检查交集。
     while len(merged := _merge_pending_questions(items, grounder)) < len(items):
         items = merged
-    summary, refs = build_summary(result.summary, items, grounder, meeting_date, metadata, people)
+    return items
+
+
+def verify(result, grounder, meeting_date, metadata=None):
+    items = verify_items(result.items, grounder, meeting_date, metadata)
+    summary, refs = build_summary(result.summary, items, grounder, meeting_date, metadata)
     for item in items:
         item["source_refs"] = merge_refs(item["source_refs"], grounder)
     return summary, refs, items
