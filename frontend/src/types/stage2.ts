@@ -229,7 +229,7 @@ export interface SpeechTurn {
 export interface SpeechOut extends Stamp {
   id: number
   purpose: string
-  meeting_id: number
+  meeting_id: number | null
   base_document_id: number | null
   confirmed_document_id: number | null
   request_id: string

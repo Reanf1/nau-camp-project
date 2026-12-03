@@ -1,4 +1,5 @@
 """用临时录音、内存 Word 和 HTTP 假传输验证校对及云协议。"""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import BytesIO
 from uuid import uuid4
@@ -10,6 +11,7 @@ import httpx
 from pydantic import SecretStr
 import pytest
 
+from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models.projects import SpeechJob
 from app.services import asr_client
@@ -28,7 +30,7 @@ def word(empty=False):
     return file.getvalue()
 
 
-@pytest.mark.parametrize("endpoint", ["create", "metadata", "replace"])
+@pytest.mark.parametrize("endpoint", ["create", "metadata", "replace", "parse"])
 @pytest.mark.parametrize("variant", ["normal", "empty", "broken", "large"])
 def test_word_inputs(client, config, endpoint, variant):
     blob = word() if variant == "normal" else word(True) if variant == "empty" else b"broken"
@@ -39,8 +41,8 @@ def test_word_inputs(client, config, endpoint, variant):
     if endpoint == "create":
         url = BASE
         args["data"] = METADATA
-    elif endpoint == "metadata":
-        url = BASE + "/extract-metadata"
+    elif endpoint in ("metadata", "parse"):
+        url = BASE + ("/parse-document" if endpoint == "parse" else "/extract-metadata")
     else:
         mid = create(client, "旧文")["id"]
         url = f"{BASE}/{mid}/documents"
@@ -52,6 +54,9 @@ def test_word_inputs(client, config, endpoint, variant):
         result = data(response)
         if endpoint == "create":
             result = data(client.get(f"{BASE}/{result['id']}/document"))
+        if endpoint == "parse":
+            assert result["char_count"] == len(result["raw_text"]) and result["filename"] == "会议.DOCX"
+            assert data(client.get(BASE)) == []
         if endpoint == "metadata":
             assert result["title"]
         else:
@@ -59,12 +64,73 @@ def test_word_inputs(client, config, endpoint, variant):
 
 
 def upload(client, mid, rid=None, name="现场.mp3", blob=b"mock sound", **fields):
-    return client.post(f"{BASE}/{mid}/audio", data={"request_id": rid or str(uuid4()), **fields},
+    url = f"{BASE}/{mid}/audio" if mid is not None else "/api/v1/speech/transcribe"
+    return client.post(url, data={"request_id": rid or str(uuid4()), **fields},
                        files={"file": (name, blob)})
 
 
 def shell(client):
     return data(client.post(BASE, json={**METADATA, "input_mode": "audio"}))["id"]
+
+
+def test_parse_text_before_meeting(client, config):
+    config.t1_max_chars = 4
+    def parse(name, blob):
+        return client.post(BASE + "/parse-document", files={"file": (name, blob)})
+    assert data(parse("记录.TXT", "会😀\n文".encode("utf-8-sig"))) == {
+        "filename": "记录.TXT", "raw_text": "会😀\n文", "char_count": 4}
+    err(parse("记录.pptx", b"test"), 415, 41500)
+    err(parse("记录.txt", b"\xff"), 422, 42200)
+    err(parse("记录.txt", b" \r\n"), 422, 42210)
+    err(parse("记录.txt", b"12345"), 413, 41300)
+    assert data(client.get(BASE)) == []
+
+
+def test_draft_retry_playback_and_atomic_creation(client, config, monkeypatch):
+    rid = str(uuid4())
+    def fail(*_):
+        raise AppError(502, 50202, "模拟转写失败")
+    with monkeypatch.context() as patch:
+        patch.setattr(asr_client, "transcribe", fail)
+        response = upload(client, None, rid)
+    err(response, 502, 50202)
+    jid = response.json()["data"]["job_id"]
+    url = f"/api/v1/speech/jobs/{jid}"
+    job = data(client.get(url))
+    assert job["status"] == "failed" and job["meeting_id"] is None
+    assert (config.storage_dir / "audio" / "drafts" / f"{jid}.mp3").read_bytes() == b"mock sound"
+    audio = client.get(url + "/audio", headers={"Range": "bytes=1-3"})
+    assert audio.status_code == 206 and audio.content == b"ock"
+    body = dict(**METADATA, raw_text="说话人 1：我负责整理报名名单。\n说话人 2：会议决定采用蓝色方案。",
+                speaker_map={"说话人 1": "王悦", "说话人 2": "陈晨"}, uncertain_segments=[0], speech_job_id=jid)
+    err(client.post(BASE, json=body), 409, 40903)
+    retried = data(client.post(url + ":transcribe"))
+    assert retried["id"] == jid and retried["status"] == "pending_review"
+    assert data(upload(client, None, rid)) == retried
+    err(client.post(BASE, json={**body, "uncertain_segments": [99]}), 422, 42213)
+    err(client.post(BASE, json={**body, "speech_job_id": jid + 1}), 404, 40401)
+    err(client.post(BASE, json={**body, "project_id": 999}), 404, 40401)
+    assert data(client.get(BASE)) == [] and data(client.get(url))["meeting_id"] is None
+
+    # 两个建会请求同时认领草稿，失败方的会议与原文一起回滚。
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(lambda _: client.post(BASE, json=body), range(2)))
+    first, duplicate = sorted(responses, key=lambda r: r.status_code)
+    meeting = data(first)
+    err(duplicate, 409, 40903)
+    assert data(client.get(BASE)) == [meeting]
+    assert meeting["latest_speech_job_status"] == "confirmed" and meeting["has_active_document"]
+    mid = meeting["id"]
+    doc = data(client.get(f"{BASE}/{mid}/document"))
+    confirmed, = data(client.get(f"{BASE}/{mid}/audio/jobs"))
+    assert doc["version"] == 1 and confirmed["confirmed_document_id"] == doc["id"]
+    assert confirmed["meeting_id"] == mid and confirmed["speaker_map_json"] == body["speaker_map"]
+    assert confirmed["final_text"] == doc["raw_text"] == "王悦：我负责整理报名名单。\n陈晨：会议决定采用蓝色方案。"
+    assert [(s["speaker"], s["uncertain"]) for s in doc["segments"]] == [("王悦", True), ("陈晨", False)]
+    assert data(gen(client, mid))["document_id"] == doc["id"]
+    updated = data(client.post(f"{BASE}/{mid}/audio/{jid}:confirm",
+                               json={"final_text": "陈晨：重新核对的结论。", "confirm_overwrite": True}))
+    assert updated["version"] == 2 and client.get(url + "/audio").content == b"mock sound"
 
 
 def test_gate_range_uncertain_and_reconfirmation(client, config):

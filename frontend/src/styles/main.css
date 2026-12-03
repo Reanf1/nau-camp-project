@@ -144,10 +144,12 @@ nav a.router-link-active::after, nav a.selected::after {
   color: #385640; background: #e6eddf; border-radius: .25rem; padding: .18rem .45rem;
 }
 .count { margin-left: .22rem; font-variant-numeric: tabular-nums; }
-.search { display: flex; gap: .42rem; align-items: center; padding: 0 .75rem; max-width: 100%;
+.project-filter { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; max-width: 100%; }
+.project-filter select { margin: 0; width: auto; max-width: 15rem; height: 2.55rem; }
+.search { display: inline-flex; height: 2.55rem; gap: .42rem; align-items: center; padding: 0 .75rem; max-width: 100%;
   border: 1px solid var(--line); border-radius: 4px; background: var(--paper); }
-.search span { font-size: 1.55rem; }
-.search input { margin: 0; border: 0; background: transparent; font-weight: 400; width: 13rem; }
+.search svg { display: block; flex: none; }
+.search input { min-height: 0; height: 100%; margin: 0; border: 0; background: transparent; font-weight: 400; width: 13rem; }
 .search input:focus { outline: none; box-shadow: none; }
 .paper { background: var(--paper); border: 1px solid var(--line); border-radius: 5px; }
 .meeting-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: 1rem; }
@@ -176,6 +178,7 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
   padding: 1.5rem; border: 1px solid var(--line); border-top: 4px solid var(--ink);
   border-radius: 6px; color: #173d33; background: var(--paper); box-shadow: 0 18px 80px #092e292e;
 }
+.app-dialog.wide { width: min(760px, calc(100% - 2rem)); }
 .app-dialog.compact { width: min(32rem, calc(100% - 2rem)); }
 .app-dialog[open]:not(.drawer) { display: flex; flex-direction: column; overflow: hidden; }
 .app-dialog > .dialog-head, .app-dialog > .dialog-actions { flex: none; }
@@ -210,7 +213,7 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
   z-index: 2; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem;
   width: min(28rem, calc(100% - 2rem)); padding: .65rem 1rem; color: var(--ink); background: var(--paper);
   border: 1px solid #9dae9f; border-radius: .4rem; box-shadow: 0 4px 18px #173d332b; }
-.work-toolbar { margin-block: 1.25rem 1rem; padding-block: .85rem; border-block: 1px solid #a9b8a9; }
+.work-toolbar { margin-bottom: 1rem; padding-block: .85rem; border-bottom: 1px solid #a9b8a9; }
 .draft-status { display: flex; align-items: center; gap: .45rem; font-size: .85rem; white-space: nowrap; }
 .draft-status i { background: #69876a; }
 .draft-status.changed { color: #73520b; }
@@ -298,6 +301,10 @@ mark { background: var(--source-highlight); color: #382b0e; }
   .page-heading, .list-toolbar { flex-wrap: wrap; gap: .8rem; }
   .page-heading { align-items: flex-start; }
   .search, .search input { width: 100%; }
+  .meeting-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
+  .meeting-filters .project-filter select { flex: 1; }
+  .meeting-filters .search { grid-column: 2; grid-row: 1; }
+  .meeting-filters .check { grid-column: 1 / -1; }
   .toolbar-actions { gap: .35rem; }
   .app-dialog { padding: 1rem; }
 }
@@ -312,7 +319,10 @@ mark { background: var(--source-highlight); color: #382b0e; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-block: .65rem; }
 label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
-.editor-section audio { width: 100%; margin: .8rem 0; }
+.meeting-tabs { margin-bottom: 0; }
+.meeting-tabs + .panel-stack { margin-top: 1rem; }
+.audio-draft audio, .editor-section audio { width: 100%; margin: .8rem 0; }
+.audio-draft fieldset > :is(.toolbar-actions, details, label), .transcript-input .parsed-text,
 .editor-section fieldset > :is(button, label, .toolbar-actions, details), .meeting-fields fieldset > label, .meeting-fields > .file-field { margin-top: .8rem; }
 .subheading { margin-top: 1.15rem; }
 .short-input, .project-picker select { width: min(100%, 20rem); }

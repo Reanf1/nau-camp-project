@@ -21,6 +21,16 @@ router = APIRouter(prefix="/api/v1", responses=error_responses)
 @router.post("/meetings/{meeting_id}/audio", response_model=Envelope[SpeechOut])
 async def upload(request: Request, meeting_id: int, file: Annotated[UploadFile, File()], request_id: Annotated[RequestId, Form()],
                  duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None):
+    return await upload_recording(request, meeting_id, file, request_id, duration_seconds)
+
+
+@router.post("/speech/transcribe", response_model=Envelope[SpeechOut])
+async def draft_audio(request: Request, file: Annotated[UploadFile, File()], request_id: Annotated[RequestId, Form()],
+                      duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None):
+    return await upload_recording(request, None, file, request_id, duration_seconds)
+
+
+async def upload_recording(request, meeting_id, file, request_id, duration_seconds):
     config = request.app.state.settings
     blob = await file.read(config.max_audio_upload_mb * 1024**2 + 1)
     return ok(await run_in_threadpool(speech_service.upload, request.app.state.db, config, meeting_id, request_id,

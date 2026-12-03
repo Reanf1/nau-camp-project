@@ -50,10 +50,10 @@ onMounted(() => {
 onBeforeUnmount(() => { ++sequence; window.clearTimeout(debounce) })
 function openCreate() { editing.value = undefined; creating.value = true }
 function closeDialog() { creating.value = false; editing.value = undefined }
-async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate' | 'audio') {
+async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate') {
   closeDialog()
   if (next === 'close') await refresh()
-  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : next === 'audio' ? { tab: 'audio' } : {} })
+  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : {} })
 }
 useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog.value?.dirty)),
   computed(() => Boolean(dialog.value?.busy)), () => dialog.value?.save() ?? Promise.resolve(true))
@@ -74,10 +74,10 @@ async function remove(meeting: Meeting) {
     </div>
     <div class="list-toolbar">
       <h2>会议列表 <span v-if="!loading && !listError" class="count">{{ meetings.length }}</span></h2>
-      <div class="toolbar-actions"><label>筛选项目<select v-model="projectId"><option :value="undefined">全部项目</option>
+      <div class="toolbar-actions meeting-filters"><label class="project-filter">筛选项目<select v-model="projectId"><option :value="undefined">全部项目</option>
         <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
         <label v-if="projectId" class="check"><input v-model="candidates" type="checkbox" />包含候选关联</label>
-      <label class="search"><span aria-hidden="true">⌕</span><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label></div>
+      <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label></div>
     </div>
     <div v-if="listError" class="notice error" role="alert">{{ listError }} <button @click="refresh(true)">重试</button></div>
     <div v-else-if="loading" class="paper empty" role="status">正在读取会议…</div>

@@ -2,7 +2,7 @@
 import { onMounted, ref, useId } from 'vue'
 import { isBackdropPointer } from '../utils/dialogPointer'
 
-defineProps<{ title: string; compact?: boolean; drawer?: boolean }>()
+defineProps<{ title: string; compact?: boolean; wide?: boolean; drawer?: boolean }>()
 const emit = defineEmits<{ cancel: [] }>()
 const panel = ref<HTMLDialogElement>()
 const headingId = useId()
@@ -17,7 +17,7 @@ function backdropClick(event: MouseEvent) {
 
 <template>
   <Teleport to="body">
-    <dialog ref="panel" class="app-dialog" :class="{ compact, drawer }" :aria-labelledby="headingId"
+    <dialog ref="panel" class="app-dialog" :class="{ compact, wide, drawer }" :aria-labelledby="headingId"
       @pointerdown.capture="pressedBackdrop = isBackdropPointer(panel, $event)" @pointercancel="pressedBackdrop = false"
       @click="backdropClick" @cancel.prevent="emit('cancel')">
       <header class="dialog-head"><h2 :id="headingId">{{ title }}</h2>

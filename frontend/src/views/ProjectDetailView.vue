@@ -45,10 +45,10 @@ async function remove() {
   finally { removing.value = false }
 }
 function showHistory(tid?: number) { historyTask.value = tid; tab.value = 'history' }
-async function meetingSaved(meeting: Meeting, next: 'close' | 'generate' | 'open' | 'audio') {
+async function meetingSaved(meeting: Meeting, next: 'close' | 'generate' | 'open') {
   meetingOpen.value = false
   if (next === 'close') await load()
-  else await router.push({ path: '/meetings/' + meeting.id, query: next === 'generate' ? { generate: '1' } : next === 'audio' ? { tab: 'audio' } : {} })
+  else await router.push({ path: '/meetings/' + meeting.id, query: next === 'generate' ? { generate: '1' } : {} })
 }
 </script>
 <template>

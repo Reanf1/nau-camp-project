@@ -1,6 +1,6 @@
 # 阶段二后端接口
 
-普通会议直接上传文字或 Word 即可。录音会议先建壳，上传音频并确认校对稿后生成纪要。项目页先确认每条正式事项的归属，再比对项目并逐条审批变更。每次写入后的响应都可用于刷新当前视图。
+建会时可粘贴文本、上传文档或上传录音。在弹窗内编辑最终原文后，可提取会议信息、创建会议或创建并生成纪要。项目页先确认每条正式事项的归属，再比对项目并逐条审批变更。每次写入后的响应都可用于刷新当前视图。
 
 ## HTTP 约定
 
@@ -15,6 +15,7 @@
 | GET /system/capabilities | 无 | Capabilities，包括支持的音频后缀、大小和时长 |
 | POST /meetings | MeetingCreate 或 multipart | MeetingOut |
 | GET /meetings | 可选 q、project_id、include_candidates | MeetingOut[]，按会议编号倒序 |
+| POST /meetings/parse-document | multipart，file（.txt 或 .docx） | ParsedDocumentOut，返回完整原文、Unicode 码点数和原文件名 |
 | POST /meetings/extract-metadata | TranscriptInput 或 multipart | MetadataExtractOut |
 | GET /meetings/{mid} | 无 | MeetingOut |
 | PATCH /meetings/{mid} | MeetingEdit | MeetingOut |
@@ -30,7 +31,11 @@
 
 建会必填 `title`、`meeting_date`、`meeting_hour`。`input_mode` 默认 `text`，JSON 用 `raw_text`，表单用 `file`。元数据预填和原文替换的表单同样用 `file`。支持 UTF-8（可带 BOM）的 .txt 和 .docx，Word 按正文顺序读取非空段落与表格行，单元格间用空格分隔。表单的 `participants` 为 JSON 字符串数组。原文超出文件上限、解压上限或清洗后字符上限均返回 41300。
 
-音频建会示例为 `{"title":"周例会","meeting_date":"2026-12-03","meeting_hour":"09:00","input_mode":"audio"}`。可选 `project_id` 创建候选关联。按项目筛选时默认仅含已确认会议，传 `include_candidates=true` 可显示候选关系。全局列表默认返回所有有效项目关联，显式传 `false` 会隐藏结果内的候选关联。会议壳的 `has_active_document` 为 false，此时查当前原文返回 40401。
+文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
+
+建会前转写的录音存放于 `storage/audio/drafts/{job_id}.{ext}`，任务的 `meeting_id` 为 null。可直接查询任务、按 Range 回听和按任务编号重试转写。建会时在 JSON 中提交 `raw_text` 与 `speech_job_id`，可同时提供 `speaker_map` 和从零开始的 `uncertain_segments`。一次事务内将待校对的草稿绑定至新会议、保存第一版原文及存疑段落，并将任务标记为 confirmed、设置 confirmed_document_id。重复认领或任务未就绪返回 409/40903，可查询会议列表或任务状态核对结果。
+
+兼容的录音会议壳请求示例为 `{"title":"周例会","meeting_date":"2026-12-03","meeting_hour":"09:00","input_mode":"audio"}`。可选 `project_id` 创建候选关联。按项目筛选时默认仅含已确认会议，传 `include_candidates=true` 可显示候选关系。全局列表默认返回所有有效项目关联，显式传 `false` 会隐藏结果内的候选关联。会议壳的 `has_active_document` 为 false，此时查当前原文返回 40401。
 
 纪要保存、分项重生成及 T1 出处的其余字段规则见[阶段一契约](stage1-api.md)。
 
@@ -38,6 +43,7 @@
 
 | 方法与路径 | 请求 | 成功 data / 结果 |
 | --- | --- | --- |
+| POST /speech/transcribe | multipart，file、request_id，可选 duration_seconds | SpeechOut，建会前转写的草稿 |
 | POST /meetings/{mid}/audio | multipart，file、request_id，可选 duration_seconds | SpeechOut，返回转写初稿 |
 | GET /meetings/{mid}/audio/jobs | 无 | SpeechOut[]，最新在前 |
 | GET /speech/jobs/{jid} | 无 | SpeechOut |
@@ -72,6 +78,8 @@
 | POST /project-reviews/{rid}:resolve | Resolve | ReviewOut |
 | POST /projects/{pid}/manual-changes | Manual | TaskOut 或 FactOut，由 entity_type 决定 |
 | POST /tasks/{tid}:migrate | Migrate | TaskOut，保留任务 ID，使用目标项目的新编号 |
+
+归属面板的「新建项目」先调用 `POST /projects`，返回后选中该项目。通过 AI 建议创建时，同组事项共享新项目编号，其他事项也可从列表选取。点击「确认事项归属」时用 `assign_existing` 和真实的 `project_id` 批量保存。
 
 **归属确认。** 只处理已保存纪要的正式条目。提交当前纪要与归属版本。已有项目用 assign_existing 和 project_id，新建用 assign_new 和 draft_key，并在 new_projects 中提供名称和说明；已建立映射的 draft_key 可直接复用。取消归属用 unassign。一条事项最多归到一个项目。每次确认成功使 allocation_revision 加一。纯候选关系及没有已归属正式事项的项目不能生成比对批次。
 
@@ -154,7 +162,14 @@ interface TranscriptInput {
 
 type MeetingCreate = { title: string; meeting_date: string; meeting_hour: string;
   participants?: string[]; project_id?: number | null } & (
-  { input_mode?: "text"; raw_text: string } | { input_mode: "audio"; raw_text?: null })
+  { input_mode?: "text"; raw_text: string; speech_job_id?: number | null;
+    speaker_map?: Record<string, string>; uncertain_segments?: number[] } | { input_mode: "audio"; raw_text?: null })
+
+interface ParsedDocumentOut {
+  raw_text: string
+  char_count: number
+  filename: string
+}
 
 interface MeetingEdit {
   title?: string
@@ -611,7 +626,7 @@ interface SpeechOut {
   updated_at: string
   id: number
   purpose: string
-  meeting_id: number
+  meeting_id: number | null
   base_document_id: number | null
   confirmed_document_id: number | null
   request_id: string

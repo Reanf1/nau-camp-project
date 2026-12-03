@@ -12,7 +12,7 @@ from app.models.projects import MeetingProject, Project, SpeechJob
 from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
 from .project_cleanup import remove_meeting
 from .project_store import invalidate, project_row
-from .transcript import NON_SPEAKER, Slice, prepare
+from .transcript import NON_SPEAKER, Slice, prepare, prepare_proof
 
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
 
@@ -109,8 +109,18 @@ def meeting_out(session, meeting, include_candidates=True):
     return out
 
 
+def confirm_job(job, doc, text, speaker_map):
+    job.final_text, job.speaker_map_json, job.status = text, speaker_map, "confirmed"
+    job.confirmed_document_id = doc.id
+    job.lease_expires_at = job.attempt_id = job.error_code = job.error_message = None
+
+
 def create(db, config, body):
-    prepared = prepare(body.raw_text, config.t1_max_chars) if body.input_mode == "text" else None
+    text = body.raw_text
+    if body.speech_job_id is not None:
+        text, prepared = prepare_proof(text, body.speaker_map, body.uncertain_segments, config.t1_max_chars)
+    else:
+        prepared = prepare(text, config.t1_max_chars) if body.input_mode == "text" else None
     with db.write() as session:
         meeting = Meeting(title=body.title, meeting_date=body.meeting_date, meeting_hour=body.meeting_hour,
                           participants=distinct_names(body.participants))
@@ -120,7 +130,16 @@ def create(db, config, body):
             project_row(session, body.project_id, lock=True)
             session.add(MeetingProject(meeting_id=meeting.id, project_id=body.project_id, relation_source="candidate"))
         if prepared:
-            _insert_document(session, meeting, body.raw_text, prepared, 1)
+            doc = _insert_document(session, meeting, text, prepared, 1)
+            if body.speech_job_id is not None:
+                # 锁定草稿并在同一事务中认领，重复提交不会留下第二场会议。
+                job = session.get(SpeechJob, body.speech_job_id, with_for_update=True)
+                if not job:
+                    raise AppError(404, 40401, "录音任务不存在")
+                if job.meeting_id is not None or job.status != "pending_review":
+                    raise AppError(409, 40903, "录音已关联会议或尚未完成转写")
+                job.meeting_id = meeting.id
+                confirm_job(job, doc, text, body.speaker_map)
         session.flush()
         return meeting_out(session, meeting)
 

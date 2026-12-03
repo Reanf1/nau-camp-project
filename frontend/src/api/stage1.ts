@@ -22,9 +22,15 @@ export const getHealth = () => request<{ status: string; database: string }>({ b
 export const getCapabilities = () => get<Capabilities>('/v1/system/capabilities')
 export const listMeetings = (q = '', project_id?: number, include_candidates?: boolean) => request<Meeting[]>({ url: meetings, params: { q: q || undefined, project_id, include_candidates } })
 export const getMeeting = (id: number) => get<Meeting>(meetingUrl(id))
+export async function parseDocument(file: File) {
+  const result = await request<{ raw_text: string; char_count: number; filename: string }>({
+    method: 'POST', url: meetings + '/parse-document', data: transcriptBody({ file }),
+  })
+  return result.raw_text
+}
 export const extractMeetingMetadata = (source: Transcript) =>
   request<MetadataExtractOut>({ method: 'POST', url: meetings + '/extract-metadata', data: transcriptBody(source), timeout: 120_000 })
-export const createMeeting = (source: Transcript, fields: MeetingFields & { project_id?: number }) =>
+export const createMeeting = (source: Transcript & { speech_job_id?: number; speaker_map?: Record<string, string>; uncertain_segments?: number[] }, fields: MeetingFields & { project_id?: number }) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
 export const updateMeeting = (id: number, data: Partial<MeetingFields>) =>
   request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })

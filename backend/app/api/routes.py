@@ -3,15 +3,15 @@ import json
 from typing import Literal, Type
 from urllib.parse import quote
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, File, Request, Response, UploadFile
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.core.errors import AppError, ok
 from app.schemas.api import (AuditOut, Capabilities, DocumentCreate, DocumentOut, Envelope, Generate, Health,
                              MeetingCreate, MeetingEdit, MeetingOut, MetadataExtractOut, MinutesEdit, MinutesOut,
-                             TimeInfo, TranscriptInput)
+                             ParsedDocumentOut, TimeInfo, TranscriptInput)
 from app.services.transcript_file import read_transcript
 from app.services import export_service, llm_client, meeting_service, minutes_service, system_service
 
@@ -40,6 +40,8 @@ def body_spec(model):
     schema = model.model_json_schema()
     form = dict(schema["properties"])
     form.pop("raw_text")
+    for field in ("speech_job_id", "speaker_map", "uncertain_segments"):
+        form.pop(field, None)
     if "participants" in form:
         form["participants"] = {"type": "string", "description": "参会人 JSON 字符串数组"}
     form["file"] = {"type": "string", "format": "binary"}
@@ -52,6 +54,19 @@ def body_spec(model):
                                 "then": {}, "else": {"required": [field], "properties": {field: {"type": "string"}}}}]
     return {"requestBody": {"required": True, "content": {
         "application/json": {"schema": schema}, "multipart/form-data": {"schema": multipart}}}}
+
+
+async def uploaded_text(request, upload):
+    if not isinstance(upload, StarletteUploadFile) or not (upload.filename or "").lower().endswith((".txt", ".docx")):
+        raise AppError(415, 41500, "请选择 UTF-8 .txt 或 .docx 文件")
+    limit = request.app.state.settings.max_doc_upload_mb * 1024**2
+    blob = await upload.read(limit + 1)
+    if len(blob) > limit:
+        raise AppError(413, 41300, "文件超过上传上限", {"limit_bytes": limit})
+    try:
+        return await run_in_threadpool(read_transcript, upload.filename, blob, limit)
+    except UnicodeDecodeError as exc:
+        raise AppError(422, 42200, "请使用 UTF-8 编码的 .txt 文件") from exc
 
 
 async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptInput]):
@@ -67,15 +82,9 @@ async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptI
             data.pop("file", None)
             shell = model is MeetingCreate and data.get("input_mode") == "audio"
             if not (upload is None and shell):
-                if not isinstance(upload, UploadFile) or not (upload.filename or "").lower().endswith((".txt", ".docx")):
-                    raise AppError(415, 41500, "请选择 UTF-8 .txt 或 .docx 文件")
                 if shell or "raw_text" in data:
                     raise AppError(422, 42200, "请只选择一种原文输入方式")
-                limit = request.app.state.settings.max_doc_upload_mb * 1024 * 1024
-                blob = await upload.read(limit + 1)
-                if len(blob) > limit:
-                    raise AppError(413, 41300, "文件超过上传上限", {"limit_bytes": limit})
-                data["raw_text"] = await run_in_threadpool(read_transcript, upload.filename, blob, limit)
+                data["raw_text"] = await uploaded_text(request, upload)
             if "participants" in data:
                 try:
                     data["participants"] = json.loads(data["participants"])
@@ -101,6 +110,16 @@ def meetings(request: Request, q: str | None = None, project_id: int | None = No
     if include_candidates is None:
         include_candidates = project_id is None
     return ok(meeting_service.list_meetings(request.app.state.db, q, project_id, include_candidates))
+
+
+@router.post("/meetings/parse-document", response_model=Envelope[ParsedDocumentOut])
+async def parse_document(request: Request, file: UploadFile = File(...)):
+    raw = await uploaded_text(request, file)
+    if not raw.strip():
+        raise AppError(422, 42210, "会议原文不能为空")
+    if len(raw) > request.app.state.settings.t1_max_chars:
+        raise AppError(413, 41300, "会议原文超过字数上限")
+    return ok(ParsedDocumentOut(raw_text=raw, char_count=len(raw), filename=file.filename))
 
 
 @router.post("/meetings/extract-metadata", response_model=Envelope[MetadataExtractOut], openapi_extra=body_spec(TranscriptInput))

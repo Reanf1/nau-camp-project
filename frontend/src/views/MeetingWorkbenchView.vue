@@ -32,13 +32,20 @@ import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
 const citedDoc = ref<Document>()
 const deletedDoc = computed(() => citedDoc.value?.is_deleted ? citedDoc.value : undefined)
-const tabs = { minutes: '会议纪要', audio: '录音校对', projects: '项目归属与同步' } as const
-const tab = computed(() => route.query.tab === 'audio' || route.query.tab === 'projects' ? route.query.tab : 'minutes')
+const tabs = { minutes: '会议纪要', projects: '项目归属与同步' } as const
+const tab = computed(() => route.query.tab === 'projects' ? 'projects' : 'minutes')
 function switchTab(value: keyof typeof tabs) {
   void router.replace({ path: route.path, query: { tab: value === 'minutes' ? undefined : value } })
 }
 const audioOpened = ref(false), audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
-watch(tab, value => { if (value === 'audio') audioOpened.value = true }, { immediate: true })
+async function closeAudio() {
+  if (audioPanel.value?.busy) return
+  if (audioPanel.value?.dirty) {
+    const choice = await askDraft()
+    if (choice === 'cancel' || (choice === 'accept' && !await audioPanel.value.save())) return
+  }
+  audioOpened.value = false
+}
 const assignedProjects = ref<ProjectOut[]>([]), projectId = ref<number>(), allocationVersion = ref(0)
 function assigned(projects: ProjectOut[]) {
   assignedProjects.value = projects
@@ -135,7 +142,7 @@ onMounted(async () => {
   if (autogenerate) await router.replace({ name: 'workbench', params: { id } })
   if (await load() && alive) {
     if (autogenerate && meeting.value) await generate('ensure')
-    else if (!route.query.tab && !sourceQuery.value && meeting.value && !latest.value) switchTab('audio')
+    else if (route.query.tab === 'audio' && meeting.value?.latest_speech_job_status) audioOpened.value = true
   }
 })
 
@@ -249,7 +256,7 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
     if (doc.status === 'fulfilled') latest.value = doc.value
     else failures.push('最新原文读取失败。' + errorText(doc.reason))
     if (failures.length) error.value += '纪要已保存。' + failures.join(' ')
-  } catch (cause) { feedback(cause); if (cause instanceof ApiError && cause.code === 40905) switchTab('audio') }
+  } catch (cause) { feedback(cause); if (cause instanceof ApiError && cause.code === 40905 && meeting.value?.latest_speech_job_status) audioOpened.value = true }
   finally { operation.value = '' }
 }
 
@@ -373,26 +380,31 @@ async function exportFile(format: ExportFormat) {
       <div><h1>{{ meeting.title || '未命名会议' }}</h1>
         <p class="meta work-meta"><span>会议时间 · {{ meetingTime(meeting) }}</span><span>参会人 · {{ meeting.participants.join('、') || '未提及' }}</span>
           <span>模型 · {{ minutes?.model_name || meeting.model_name || '尚无记录' }}</span><span>最后修改时间 · {{ lastModified }}</span></p></div>
-      <div v-if="tab === 'minutes'" class="toolbar-actions">
-        <button :disabled="busy" @click="editInfo = true">编辑主题</button>
-        <el-dropdown v-if="saved" trigger="click" :disabled="busy" @command="openRegenerate">
-          <button :disabled="busy">{{ operation === 'generate' ? '重新生成中…' : '重新生成 ▾' }}</button>
-          <template #dropdown><el-dropdown-menu>
-            <el-dropdown-item v-for="(option, scope) in regenerateOptions" :key="scope" :command="scope">{{ option.label }}</el-dropdown-item>
-          </el-dropdown-menu></template>
-        </el-dropdown>
-        <el-dropdown trigger="click" :disabled="exportDisabled" @command="exportFile">
-          <button :disabled="exportDisabled">{{ exporting ? '导出中…' : '导出 ▾' }}</button>
-          <template #dropdown><el-dropdown-menu>
-            <el-dropdown-item v-for="format in formats" :key="format.id" :command="format.id">{{ format.label }}</el-dropdown-item>
-          </el-dropdown-menu></template>
-        </el-dropdown>
-        <button @click="audit = 'history'">历史修改记录</button>
+      <div class="toolbar-actions">
+        <button v-if="meeting.latest_speech_job_status != null" :disabled="busy" @click="audioOpened = true">查看/重校原录音</button>
+        <template v-if="tab === 'minutes'">
+          <button :disabled="busy" @click="editInfo = true">编辑主题</button>
+          <el-dropdown v-if="saved" trigger="click" :disabled="busy" @command="openRegenerate">
+            <button :disabled="busy">{{ operation === 'generate' ? '重新生成中…' : '重新生成 ▾' }}</button>
+            <template #dropdown><el-dropdown-menu>
+              <el-dropdown-item v-for="(option, scope) in regenerateOptions" :key="scope" :command="scope">{{ option.label }}</el-dropdown-item>
+            </el-dropdown-menu></template>
+          </el-dropdown>
+          <el-dropdown trigger="click" :disabled="exportDisabled" @command="exportFile">
+            <button :disabled="exportDisabled">{{ exporting ? '导出中…' : '导出 ▾' }}</button>
+            <template #dropdown><el-dropdown-menu>
+              <el-dropdown-item v-for="format in formats" :key="format.id" :command="format.id">{{ format.label }}</el-dropdown-item>
+            </el-dropdown-menu></template>
+          </el-dropdown>
+          <button @click="audit = 'history'">历史修改记录</button>
+        </template>
       </div>
     </div>
-    <div class="work-tabs" aria-label="会议工作台页签"><button v-for="(label, value) in tabs" :key="value" :aria-pressed="tab === value" :disabled="busy" @click="switchTab(value)">{{ label }}</button></div>
-    <AudioProofreadPanel v-if="audioOpened" ref="audioPanel" v-show="tab === 'audio'" :meeting-id="id" :latest="latest"
-      @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
+    <div class="work-tabs meeting-tabs" aria-label="会议工作台页签"><button v-for="(label, value) in tabs" :key="value" :aria-pressed="tab === value" :disabled="busy" @click="switchTab(value)">{{ label }}</button></div>
+    <AppDialog v-if="audioOpened && meeting.latest_speech_job_status != null" title="原录音校对" wide @cancel="closeAudio">
+      <AudioProofreadPanel ref="audioPanel" :meeting-id="id" :latest="latest"
+        @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
+    </AppDialog>
     <div v-if="tab === 'projects'" class="panel-stack">
       <template v-if="saved && !minutes?.needs_regenerate">
         <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要纳入比对的修改。</p>
@@ -404,8 +416,9 @@ async function exportFile(format: ExportFormat) {
       </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
     </div>
     <div v-show="tab === 'minutes'">
-    <p v-if="!latest || (meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed')" class="notice amber">
-      生成前请先完成录音校对。 <button @click="switchTab('audio')">前往录音校对</button></p>
+    <p v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="notice amber">
+      请先在原录音中确认校对稿，再生成纪要。</p>
+    <p v-else-if="!latest" class="notice amber">尚未添加会议原文。</p>
     <div class="work-toolbar">
       <span class="draft-status" :class="{ changed: dirty || minutes?.needs_regenerate || minutes?.summary_needs_regenerate }"><i></i>{{ draftStatus(minutes, dirty, saved) }}</span>
       <div class="toolbar-actions">
@@ -449,9 +462,8 @@ async function exportFile(format: ExportFormat) {
       <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></template>
   </AppDialog>
   <AppDialog v-if="docEditor" title="编辑原文" @cancel="closeDocument">
-    <fieldset :disabled="busy"><TranscriptInput ref="docInput" v-model="docSource" /></fieldset>
+    <fieldset :disabled="busy"><TranscriptInput ref="docInput" v-model="docSource" :error="docError" @clear="docError = ''" /></fieldset>
     <p v-if="saved || requireConfirm" class="notice amber">保存新版原文后，当前纪要的出处仍指向原版本，可再点击「重新生成」更新纪要。</p>
-    <p v-if="docError" class="notice error" role="alert">{{ docError }}</p>
     <template #actions><button :disabled="busy" @click="closeDocument">取消</button>
       <button class="primary" :disabled="busy || docSource.reading || !docDirty" @click="saveDocument">保存新版原文</button></template>
   </AppDialog>

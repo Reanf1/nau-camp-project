@@ -45,7 +45,11 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 40
+        assert sum(len(ops) for ops in paths.values()) == 42
+        assert "post" in paths["/api/v1/speech/transcribe"]
+        assert "post" in paths["/api/v1/meetings/parse-document"]
+        create_json = paths["/api/v1/meetings"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        assert {"speech_job_id", "speaker_map", "uncertain_segments"} <= create_json["properties"].keys()
         assert "patch" in paths["/api/v1/meetings/{meeting_id}"]
         metadata_url = "/api/v1/meetings/extract-metadata"
         schema = paths[metadata_url]["post"]["responses"]["200"]["content"]["application/json"]["schema"]

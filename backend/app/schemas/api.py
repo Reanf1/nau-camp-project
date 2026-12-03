@@ -94,7 +94,16 @@ class Timed(CreatedOut):
         return value.replace(tzinfo=timezone.utc).isoformat()
 
 
-class MeetingCreate(Input):
+SpeakerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
+class ProofFields(Input):
+    speaker_map: dict[SpeakerName, SpeakerName] = Field(default_factory=dict)
+    uncertain_segments: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
+
+
+class MeetingCreate(ProofFields):
+    speech_job_id: int | None = None
     title: Title
     meeting_date: MeetingDate
     meeting_hour: Hour
@@ -109,6 +118,10 @@ class MeetingCreate(Input):
             raise ValueError("文本会议需要 raw_text")
         if self.input_mode == "audio" and self.raw_text:
             raise ValueError("录音会议请在建会后上传音频")
+        if self.speech_job_id is not None and self.input_mode != "text":
+            raise ValueError("绑定草稿录音时请提交校对好的原文")
+        if self.speech_job_id is None and (self.speaker_map or self.uncertain_segments):
+            raise ValueError("录音校对信息需要 speech_job_id")
         return self
 
 
@@ -128,6 +141,12 @@ class MeetingEdit(Input):
 
 class TranscriptInput(Input):
     raw_text: str
+
+
+class ParsedDocumentOut(Out):
+    raw_text: str
+    char_count: int
+    filename: str
 
 
 class MetadataExtractOut(Out):

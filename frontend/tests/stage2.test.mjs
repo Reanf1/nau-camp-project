@@ -3,7 +3,7 @@ import test from 'node:test'
 import { proofSegments, proofState, savedProofSegments, replaceSpeakers, speakerLabels, timeLabel, validateAudio } from '../src/utils/audio.ts'
 import { actionStatusLabel, buildSubmission, draftFrom } from '../src/utils/minutesDraft.ts'
 import { codepoints, highlightSegment } from '../src/utils/codepoint.ts'
-import { metricLabel, proposedSnapshot, querySource, snapshotDiff, sourceLocation } from '../src/utils/project.ts'
+import { metricLabel, proposedSnapshot, querySource, snapshotDiff, sourceLocation, suggestedGroup } from '../src/utils/project.ts'
 import { requestNumber } from '../src/utils/requestId.ts'
 import { allocationChoice, buildAllocations, buildDecisions, rowKey } from '../src/utils/projectReview.ts'
 
@@ -69,15 +69,26 @@ test('五种统计口径显示中文，其他口径用事实标题', () => {
   assert.deepEqual(['planned_count','venue_capacity','registered_count','intent_count','total_budget','custom_count'].map(k => metricLabel(k, '实际到场人数')),
     ['计划人数','场地容量','正式报名人数','意向人数','活动总预算','实际到场人数'])
 })
-test('同组事项只创建一个新项目，已有项目和暂不归属提交互斥字段', () => {
-  const rows = [1, 2, 3, 4].map(minutes_item_id => ({ minutes_item_id, ...(minutes_item_id < 3 ? { draft_key: 'g', proposed_new_project_name: '活动' } : minutes_item_id === 3 ? { project_id: 9 } : {}) }))
+test('建议只作为提示，创建成功后同组事项以已有项目编号提交', () => {
+  const rows = [1, 2, 3, 4].map(minutes_item_id => ({ minutes_item_id,
+    ...(minutes_item_id < 3 ? { draft_key: 'g', proposed_new_project_name: '活动' } : minutes_item_id === 3 ? { project_id: 9 } : {}) }))
   const data = { minutes_revision: 4, allocation_revision: 2, allocations: rows }
   const choices = Object.fromEntries(rows.map(r => [r.minutes_item_id, allocationChoice(r)]))
-  const body = buildAllocations(data, choices, { g: ' 活动 ' })
-  assert.deepEqual(body, { expected_minutes_revision: 4, expected_allocation_revision: 2, new_projects: [{ draft_key: 'g', name: '活动' }],
-    allocations: [{ minutes_item_id: 1, decision: 'assign_new', draft_key: 'g' }, { minutes_item_id: 2, decision: 'assign_new', draft_key: 'g' },
+  assert.deepEqual(choices[1], { decision: 'unassign' })
+  const group = suggestedGroup(rows, rows[0])
+  assert.deepEqual(group, [1, 2])
+  for (const id of group) choices[id] = allocationChoice({ project_id: 12 })
+  assert.deepEqual(buildAllocations(data, choices), { expected_minutes_revision: 4, expected_allocation_revision: 2,
+    allocations: [{ minutes_item_id: 1, decision: 'assign_existing', project_id: 12 }, { minutes_item_id: 2, decision: 'assign_existing', project_id: 12 },
       { minutes_item_id: 3, decision: 'assign_existing', project_id: 9 }, { minutes_item_id: 4, decision: 'unassign' }] })
-  assert.throws(() => buildAllocations(data, choices, { g: ' ' }), /名称/)
+  choices[4] = { decision: 'assign_existing' }
+  assert.throws(() => buildAllocations(data, choices), /请选择/)
+})
+test('同名不同组的建议分别处理，无分组标识时按建议名称归入', () => {
+  const rows = ['a', 'b', null, null].map((draft_key, minutes_item_id) =>
+    ({ minutes_item_id, draft_key, proposed_new_project_name: '社团物资借还工具' }))
+  assert.deepEqual(suggestedGroup(rows, rows[0]), [0])
+  assert.deepEqual(suggestedGroup(rows, rows[2]), [2, 3])
 })
 test('重发同参数复用标准小写请求编号，新版本使用新编号', () => {
   const next = requestNumber(), first = next({ revision: 2, items: [3] })
@@ -134,19 +145,23 @@ test('拟变更体现完成动作及冲突保留原值，快照不被修改', ()
   assert.equal(proposedSnapshot(change(1, 'task', { change_type: 'complete' }), { status: 'todo' }).status, 'done')
 })
 
-test('Word 只校验扩展名和大小并提交原文件，文本仍检查编码与码点上限', async () => {
+test('Word 立即解析，提取和建会使用改过的全文，TXT 在本地校验编码和码点', async () => {
   const { newTranscript, readTranscriptFile, validatedSource } = await import('../src/utils/transcript.ts')
-  const word = { name: '会议.DOCX', size: 100, arrayBuffer() { assert.fail('Word 不应在浏览器解码') } }
-  assert.equal(await readTranscriptFile(word, 1), '')
-  const form = { ...newTranscript(), mode: 'file', file: word }
-  assert.equal(validatedSource(form, 5, 1).file, word)
-  await assert.rejects(readTranscriptFile({ ...word, size: 1024 ** 2 + 1 }, 1), /上限/)
-  assert.throws(() => validatedSource({ ...form, file: { ...word, name: '误选.doc' } }), /请选择/)
-  await assert.rejects(readTranscriptFile(new File([Uint8Array.of(255)], '会议.txt')), /UTF-8/)
-  const txt = new File(['😀𠮷。'], '会议.txt')
-  form.file = txt; form.fileText = await readTranscriptFile(txt, 1)
-  assert.equal(validatedSource(form, 3, 1).file, txt)
+  const word = new File(['样例'], '会议.DOCX')
+  const parseWord = async file => { assert.equal(file, word); return 'Word 原文' }
+  const form = { ...newTranscript(), mode: 'file', file: word, fileText: await readTranscriptFile(word, parseWord, 1) }
+  assert.equal(form.fileText, 'Word 原文')
+  form.fileText = '手动校对'
+  assert.deepEqual(validatedSource(form, 4, 1), { raw_text: '手动校对' })
+  const local = () => assert.fail('TXT 和非法文件不应调用文档解析接口')
+  await assert.rejects(readTranscriptFile({ name: '会议.docx', size: 1024 ** 2 + 1 }, local, 1), /上限/)
+  await assert.rejects(readTranscriptFile({ name: '误选.pptx', size: 20 }, local, 1), /请选择/)
+  await assert.rejects(readTranscriptFile(new File([Uint8Array.of(255)], '会议.txt'), local), /UTF-8/)
+  form.file = new File(['😀𠮷。'], '会议.txt')
+  form.fileText = await readTranscriptFile(form.file, local, 1)
+  assert.deepEqual(validatedSource(form, 3, 1), { raw_text: '😀𠮷。' })
   assert.throws(() => validatedSource(form, 2, 1), /字数上限/)
+  assert.throws(() => validatedSource({ ...form, fileText: '', fileError: '文档损坏' }), /文档损坏/)
 })
 
 test('纪要模板保留结论原文，分别显示项目事实冲突、行动项进展和项目链接', async () => {

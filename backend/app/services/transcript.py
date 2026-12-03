@@ -1,7 +1,7 @@
 """逐字稿分段及共用的句内表述：保留原文坐标、识别否定和指派称谓。"""
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.core.errors import AppError
 
@@ -87,6 +87,25 @@ def prepare(raw: str, limit: int):
     segments = [Slice(i, name, normalized[start:end], start, end)
                 for i, (name, start, end) in enumerate(bounds)]
     return normalized, hashlib.sha256(normalized.encode()).hexdigest(), segments
+
+
+def prepare_proof(raw, speaker_map, uncertain_segments, limit):
+    """先替换署名再分段，存疑段号对应最终校对稿。"""
+    lines = []
+    for line in raw.splitlines(keepends=True):
+        content = line.lstrip(" \t")
+        prefix = COLON_LABEL.match(content.rstrip("\r\n"))
+        if prefix and prefix["speaker"] in speaker_map:
+            start = len(line) - len(content)
+            line = line[:start] + speaker_map[prefix["speaker"]] + "：" + content[prefix.end():]
+        lines.append(line)
+    text = "".join(lines)
+    normalized, digest, spans = prepare(text, limit)
+    uncertain = set(uncertain_segments)
+    if uncertain - {s.segment_index for s in spans}:
+        raise AppError(422, 42213, "存疑段号不属于校对后的原文")
+    spans = [replace(s, uncertain=s.segment_index in uncertain) for s in spans]
+    return text, (normalized, digest, spans)
 
 
 def shares_text(left, right, size=2):

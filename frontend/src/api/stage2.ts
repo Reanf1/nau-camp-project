@@ -1,5 +1,5 @@
 import { get, request } from './client'
-import type { Document, Meeting, MeetingFields } from '../types/stage1'
+import type { Document } from '../types/stage1'
 import type { AllocationConfirm, AllocationsOut, ChangeOut, FactOut, Manual, Migrate, ProjectCreate,
   ProjectDetail, ProjectEdit, ProjectOut, Resolve, ReviewOut, SpeechConfirm, SpeechOut, TaskOut } from '../types/stage2'
 
@@ -26,16 +26,15 @@ export const latestReview = (pid: number, mid: number) => get<ReviewOut | null>(
 export const generateReview = (pid: number, mid: number) => post<ReviewOut>(reviews(pid, mid) + ':generate')
 export const resolveReview = (rid: number, data: Resolve) => post<ReviewOut>('/v1/project-reviews/' + rid + ':resolve', data)
 
-export const createAudioMeeting = (fields: MeetingFields & { project_id?: number }) => post<Meeting>('/v1/meetings', { ...fields, input_mode: 'audio' })
 export const listJobs = (mid: number) => get<SpeechOut[]>(meeting(mid) + '/audio/jobs')
 export const getJob = (jid: number) => get<SpeechOut>('/v1/speech/jobs/' + jid)
 export const audioUrl = (jid: number) => '/api/v1/speech/jobs/' + jid + '/audio'
 export const retryJob = (jid: number) => post<SpeechOut>('/v1/speech/jobs/' + jid + ':transcribe')
 export const confirmJob = (mid: number, jid: number, data: SpeechConfirm) => post<Document>(meeting(mid) + '/audio/' + jid + ':confirm', data)
-export function uploadAudio(mid: number, file: File, requestId: string, duration?: number) {
+export function uploadAudio(mid: number | undefined, file: File, requestId: string, duration?: number) {
   const data = new FormData()
   data.append('file', file)
   data.append('request_id', requestId)
   if (duration !== undefined) data.append('duration_seconds', String(duration))
-  return post<SpeechOut>(meeting(mid) + '/audio', data)
+  return post<SpeechOut>(mid === undefined ? '/v1/speech/transcribe' : meeting(mid) + '/audio', data)
 }

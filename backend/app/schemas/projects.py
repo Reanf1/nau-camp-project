@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from .api import Input, Out, Presence, ProjectRef, Timed, Title
+from .api import Input, Out, Presence, ProofFields, ProjectRef, Timed, Title
 
 
 def canonical_uuid(value: str):
@@ -266,10 +266,8 @@ class Migrate(Input):
     change_reason: Reason
 
 
-class SpeechConfirm(Input):
+class SpeechConfirm(ProofFields):
     final_text: str
-    speaker_map: dict[DraftKey, DraftKey] = Field(default_factory=dict)
-    uncertain_segments: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
     confirm_overwrite: bool = False
 
 
@@ -283,7 +281,7 @@ class SpeechTurn(Out):
 class SpeechOut(Timed):
     id: int
     purpose: str
-    meeting_id: int
+    meeting_id: int | None
     base_document_id: int | None
     confirmed_document_id: int | None
     request_id: str

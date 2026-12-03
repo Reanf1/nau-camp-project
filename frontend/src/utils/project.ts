@@ -1,5 +1,5 @@
 import type { Ref } from '../types/stage1'
-import type { ChangeOut, FactPayload, ProjectRef, TaskPayload } from '../types/stage2'
+import type { AllocationOut, ChangeOut, FactPayload, ProjectRef, TaskPayload } from '../types/stage2'
 import { actionStatusLabel } from './minutesDraft.ts'
 
 export const metrics: Record<string, string> = { planned_count: '计划人数', venue_capacity: '场地容量', registered_count: '正式报名人数', intent_count: '意向人数', total_budget: '活动总预算' }
@@ -16,6 +16,14 @@ export const changeLabels: Record<string, string> = { create: '新增', progress
   update: '更新事实', resolve: '标记解决', mark_conflict: '记录冲突', archive: '归档', restore: '恢复', manual_edit: '人工更正', migrated_in: '迁入项目', migrated_out: '迁出项目' }
 export const decisionStates: Record<ChangeOut['status'], string> = { pending: '待确认', applied: '已生效', rejected: '已拒绝', stale: '已过期', withdrawn: '已撤回' }
 export const reviewStates = { generating: '正在比对', pending: '待确认', partially_resolved: '部分已处理', resolved: '已处理完毕', failed: '比对失败', stale: '需要重新比对' }
+
+// 草稿分组以服务端标识为准；无标识的建议按同名项目合并。
+export function suggestedGroup(rows: AllocationOut[], selected: AllocationOut) {
+  if (!selected.proposed_new_project_name) return [selected.minutes_item_id]
+  return rows.filter(row => row.proposed_new_project_name && (selected.draft_key
+    ? row.draft_key === selected.draft_key
+    : !row.draft_key && row.proposed_new_project_name === selected.proposed_new_project_name)).map(row => row.minutes_item_id)
+}
 
 export function sourceLocation(ref: ProjectRef, meetingId?: number | null) {
   const mid = ref.meeting_id ?? meetingId

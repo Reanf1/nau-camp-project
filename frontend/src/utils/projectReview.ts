@@ -1,29 +1,20 @@
 import type { AllocationConfirm, AllocationOut, AllocationsOut, Assignment, ChangeOut, FactDecision, FactOut, Resolve, ReviewOut, TaskDecision } from '../types/stage2'
 import type { Payload } from './project'
 
-export interface AllocationChoice { decision: Assignment['decision']; projectId?: number; group: string }
+export interface AllocationChoice { decision: 'assign_existing' | 'unassign'; projectId?: number }
 export function allocationChoice(row: AllocationOut): AllocationChoice {
-  return { decision: row.project_id ? 'assign_existing' : row.proposed_new_project_name ? 'assign_new' : 'unassign',
-    projectId: row.project_id ?? undefined, group: row.draft_key ?? '' }
+  return row.project_id ? { decision: 'assign_existing', projectId: row.project_id } : { decision: 'unassign' }
 }
-export function buildAllocations(data: AllocationsOut, choices: Record<number, AllocationChoice>, names: Record<string, string>): Omit<AllocationConfirm, 'request_id'> {
-  const groups = new Map<string, string>()
+export function buildAllocations(data: AllocationsOut, choices: Record<number, AllocationChoice>): Omit<AllocationConfirm, 'request_id'> {
   const allocations = data.allocations.map(({ minutes_item_id }): Assignment => {
-    const { decision, projectId, group } = choices[minutes_item_id]
-    if (decision === 'assign_new') {
-      const name = names[group]?.trim()
-      if (!name) throw new Error('请为新项目填写名称')
-      groups.set(group, name)
-      return { minutes_item_id, decision, draft_key: group }
-    }
+    const { decision, projectId } = choices[minutes_item_id]
     if (decision === 'assign_existing') {
       if (!projectId) throw new Error('请选择要归入的已有项目')
       return { minutes_item_id, decision, project_id: projectId }
     }
     return { minutes_item_id, decision }
   })
-  return { expected_minutes_revision: data.minutes_revision, expected_allocation_revision: data.allocation_revision,
-    new_projects: [...groups].map(([draft_key, name]) => ({ draft_key, name })), allocations }
+  return { expected_minutes_revision: data.minutes_revision, expected_allocation_revision: data.allocation_revision, allocations }
 }
 
 export interface ReviewChoice { decision: '' | TaskDecision['decision']; target?: number; override: Payload }

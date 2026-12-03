@@ -8,7 +8,8 @@ const limits = inject(limitsKey), error = ref('')
 let sequence = 0
 async function select(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0], turn = ++sequence
-  error.value = ''; emit('select', null); emit('reading', !!file)
+  error.value = ''; emit('select', null)
+  emit('reading', !!file && !!limits?.value)
   if (!file || !limits?.value) return
   try {
     validateAudio(file, limits.value)
@@ -22,7 +23,7 @@ async function select(event: Event) {
 </script>
 <template>
   <label class="file-field">选择会议录音
-    <input type="file" :disabled="!limits" :accept="limits?.audio_formats.map(x => '.' + x).join(',')" @change="select" />
+    <input type="file" :disabled="!limits" :aria-invalid="!!error" :accept="limits?.audio_formats.map(x => '.' + x).join(',')" @change="select" />
     <small v-if="limits">{{ limits.audio_formats.join('、') }} · 最大 {{ limits.max_audio_upload_mb }} MB · 最长 {{ limits.max_audio_duration_seconds }} 秒</small>
     <small v-else>正在等待服务返回录音上传限制。</small>
   </label>

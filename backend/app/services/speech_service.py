@@ -1,5 +1,4 @@
 """音频持久化与校对。云端调用在事务外，发布时重新核对租约。"""
-from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -17,8 +16,8 @@ from app.models import MeetingDocument
 from app.models.projects import SpeechJob
 from app.schemas.projects import SpeechOut
 from . import asr_client
-from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document
-from .transcript import COLON_LABEL, prepare
+from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document, confirm_job
+from .transcript import prepare_proof
 
 
 MIMES = dict(mp3="audio/mpeg", wav="audio/wav", m4a="audio/mp4", ogg="audio/ogg",
@@ -29,7 +28,8 @@ def row(session, jid, lock=False):
     job = session.get(SpeechJob, jid, with_for_update=lock)
     if not job:
         raise AppError(404, 40401, "录音任务不存在")
-    meeting_row(session, job.meeting_id)
+    if job.meeting_id is not None:
+        meeting_row(session, job.meeting_id)
     return job
 
 
@@ -71,18 +71,21 @@ def upload(db, config, mid, rid, name, blob, duration):
     path = None
     try:
         with db.write() as session:
-            meeting_row(session, mid, lock=True)
+            if mid is not None:
+                meeting_row(session, mid, lock=True)
             existing = reuse(session, rid, mid, digest, name)
             if existing:
                 return existing
-            require_unlocked(minutes_row(session, mid))
-            did = session.scalar(select(MeetingDocument.id).where(MeetingDocument.active_meeting_id == mid))
+            did = None
+            if mid is not None:
+                require_unlocked(minutes_row(session, mid))
+                did = session.scalar(select(MeetingDocument.id).where(MeetingDocument.active_meeting_id == mid))
             job = SpeechJob(meeting_id=mid, base_document_id=did, request_id=rid, original_name=name,
                             audio_sha256=digest, mime_type=MIMES[ext], file_size=len(blob),
                             provider="mock" if config.asr_mode == "mock" else config.asr_provider)
             session.add(job)
             session.flush()
-            job.audio_path = f"audio/{mid}/{job.id}.{ext}"
+            job.audio_path = f"audio/{mid if mid is not None else 'drafts'}/{job.id}.{ext}"
             path = audio_path(config, job)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
@@ -142,19 +145,9 @@ def transcribe(db, config, jid):
 
 
 def confirm(db, config, mid, jid, body):
-    lines = []
-    for line in body.final_text.splitlines():
-        line = line.strip()
-        prefix = COLON_LABEL.match(line)
-        if prefix and prefix["speaker"] in body.speaker_map:
-            line = body.speaker_map[prefix["speaker"]] + "：" + line[prefix.end():]
-        lines.append(line)
-    text = "\n".join(lines)
-    normalized, digest, spans = prepare(text, config.t1_max_chars)
-    uncertain = set(body.uncertain_segments)
-    if uncertain - {s.segment_index for s in spans}:
-        raise AppError(422, 42213, "存疑段号不属于校对后的原文")
-    spans = [replace(s, uncertain=s.segment_index in uncertain) for s in spans]
+    # 已建会议的确认接口延续原有的逐行去空白与换行规则。
+    raw = "\n".join(line.strip() for line in body.final_text.splitlines())
+    text, prepared = prepare_proof(raw, body.speaker_map, body.uncertain_segments, config.t1_max_chars)
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
         job = row(session, jid, lock=True)
@@ -165,8 +158,6 @@ def confirm(db, config, mid, jid, body):
             raise AppError(409, 40903, "会议已有更新的录音")
         if did != (job.confirmed_document_id or job.base_document_id) and not body.confirm_overwrite:
             raise AppError(409, 40908, "原文版本已变化，请确认覆盖")
-        doc = save_document(session, meeting, text, (normalized, digest, spans), body.confirm_overwrite)
-        job.final_text, job.speaker_map_json, job.status = text, body.speaker_map, "confirmed"
-        job.confirmed_document_id = doc.id
-        job.lease_expires_at = job.attempt_id = job.error_code = job.error_message = None
+        doc = save_document(session, meeting, text, prepared, body.confirm_overwrite)
+        confirm_job(job, doc, text, body.speaker_map)
         return doc
