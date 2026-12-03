@@ -2,6 +2,7 @@
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from itertools import zip_longest
 
 from app.schemas.llm import Claim, Quote, SummarySections
 from .datetime_parser import comparable, conflicts_with_year, numbers_supported
@@ -57,26 +58,55 @@ def action_subject(text, item, people=()):
     return item["owner"] + body
 
 
-def discussion_fallback(grounder, items, used):
-    # 优先使用未被栏目占用的开场原句；没有独立开场时用已定位的事项概括。
-    segment = next((s for s in grounder.segments.values() if not is_header(s.text)), None)
-    if segment:
+def substantive_discussion(text, metadata):
+    """去掉本场会名、日期、钟点和开场套语，检查概述是否还提到了具体议题。"""
+    title = (metadata or {}).get("title", "")
+    remainder = PREFIX.sub("", text) if not is_header(text) else text
+    if title:
+        remainder = remainder.replace(title, "")
+    remainder = re.sub(r"\s+", "", remainder)
+    remainder = re.sub(r"\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?|\d{1,2}月\d{1,2}日|"
+                       r"\d{1,2}[:：]\d{2}|[零一二两三四五六七八九十\d]+[点时](?:半|[零一二三四五六七八九十\d]+分?)?", "", remainder)
+    remainder = re.sub(r"本次|本场|今天|主要|讨论|主题|标题|内容|议题|会议|召开|举行|开始|进行|"
+                       r"上午|下午|晚上|时间|日期|围绕|关于|名称|星期[一二三四五六日天]|周[一二三四五六日天]|各位好|大家好|是|于|在|了|的", "", remainder)
+    return len(re.findall(r"[^\W\d_]", remainder)) >= 2
+
+
+def topic_overview(groups, metadata):
+    """使用现有卡片及对应引文，每类先取一项，避免某一类占满概述。"""
+    topics = {}
+    for row in zip_longest(*groups):
+        for text, refs in filter(None, row):
+            if substantive_discussion(text, metadata):
+                topics.setdefault(text, []).extend(refs)
+        if len(topics) >= 3:
+            break
+    if topics:
+        entries = list(topics.items())[:3]
+        return "会议涉及" + "；".join(text for text, _ in entries), [
+            {**r, "anchor_texts": r.get("anchor_texts") or [text]} for text, refs in entries for r in refs
+        ]
+
+
+def discussion_fallback(grounder, groups, used, metadata, prefer_items):
+    topics = topic_overview([[(item["content"].rstrip("。"), item["source_refs"]) for item in group
+                              if item["source_refs"] and item["evidence_status"] == "verified"]
+                             for group in groups], metadata)
+    if prefer_items and topics:
+        return topics
+    for segment in grounder.segments.values():
+        if is_header(segment.text):
+            continue
         for a, b in sentence_spans(segment.text):
             text = PREFIX.sub("", segment.text[a:b]).strip(" 。；;")
-            if len(text) >= 5 and not any(same_summary(text, other) for other in used):
+            if len(text) >= 5 and substantive_discussion(text, metadata) and not any(same_summary(text, other) for other in used):
                 return text, [grounder.reference(segment, a, b, "exact")]
-    topics = {}
-    for item in items:
-        if item["evidence_status"] == "verified" and item["source_refs"]:
-            topic = item["content"].partition("改为")[0].strip(" 。")
-            topics.setdefault(topic, []).extend(item["source_refs"])
-            if len(topics) == 3:
-                break
-    if topics:
-        return "会议围绕" + "、".join(topics) + "展开", [r for refs in topics.values() for r in refs]
+        if topics:
+            break
+    return topics
 
 
-def render_summary(sections, conclusions, actions, pending, intro, grounder, people=(), *, fill_partial=False):
+def render_summary(sections, conclusions, actions, pending, intro, grounder, people=(), *, metadata, discussion_proposed, fill_partial=False):
     used = []
     for key, group in (("action", actions), ("conclusion", conclusions), ("other", []), ("discussion", [])):
         entries = {}
@@ -87,6 +117,9 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
                 anchor = next((old for old in entries if same_summary(text, old)), text)
                 entries.setdefault(anchor, []).extend(refs)
         for text, refs in sections[key].items():
+            if key == "discussion" and (not substantive_discussion(text, metadata)
+                    or not any(substantive_discussion(r["quote"], metadata) for r in refs)):
+                continue
             if len(entries) < 4:
                 add(text, refs)
         if not entries or fill_partial:
@@ -99,7 +132,7 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
                     continue
                 add(action_subject(item["content"], item, people) if key == "action" else item["content"], item["source_refs"])
         if key == "discussion" and not entries:
-            fallback = discussion_fallback(grounder, [*conclusions, *actions, *pending], used)
+            fallback = discussion_fallback(grounder, (conclusions, actions, pending), used, metadata, discussion_proposed)
             if fallback:
                 add(*fallback)
         sections[key] = entries
@@ -232,7 +265,8 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None):
                         and not conflicts_with_year(fact, source, meeting_date) and not loses_negation(fact, source)):
                     sections["other"].setdefault(fact, []).extend(item["source_refs"])
     intro = [] if not metadata else [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
-    return render_summary(sections, conclusions, actions, pending, intro, grounder, people, fill_partial=legacy)
+    return render_summary(sections, conclusions, actions, pending, intro, grounder, people, metadata=metadata,
+                          discussion_proposed=bool(structured.discussion), fill_partial=legacy)
 
 
 def saved_card_text(card, previous=()):
@@ -332,10 +366,17 @@ def build_saved_summary(sections, cards, grounder, day, metadata):
 
     # 讨论栏只给出议题，避免在这里重复、恢复旧的分工。
     card_facts = " ".join(c["summary_content"] for c in cards)
+    current_refs = [ref for key in ("conclusion", "action", "other") for sources in groups[key].values() for ref in sources]
     for wording, refs in located["discussion"]:
-        if (shares_text(wording, card_facts) and not any(n in wording for n in names)
+        if (substantive_discussion(wording, metadata) and all(grounder.overlaps(current_refs, r) for r in refs)
+                and shares_text(wording, card_facts) and not any(n in wording for n in names)
                 and numbers_supported(comparable(wording, day), comparable(card_facts, day))):
             groups["discussion"].setdefault(wording, []).extend(refs)
     intro = [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
+    if not groups["discussion"]:
+        fallback = topic_overview([list(groups[key].items()) for key in ("conclusion", "action", "other")], metadata)
+        if fallback:
+            text, refs = fallback
+            groups["discussion"][text] = refs
     return format_summary(groups, intro, counts["conclusion"], counts["action"], counts["other"],
-                          metadata["title"].rstrip("。") + "。", grounder)
+                          "暂无可概括的实质议题。", grounder)

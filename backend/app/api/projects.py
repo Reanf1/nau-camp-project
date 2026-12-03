@@ -8,16 +8,17 @@ from starlette.responses import FileResponse
 
 from app.api.routes import error_responses
 from app.core.errors import AppError, ok
-from app.models.projects import Project, ProjectReview
+from app.models.projects import MeetingProject, Project
 from app.schemas.api import DocumentOut, Envelope
-from app.schemas.projects import (AllocationConfirm, AllocationsOut, FactOut, Manual, Migrate, ProjectCreate,
-    ProjectDetail, ProjectEdit, ProjectOut, RequestId, Resolve, ReviewOut, SpeechConfirm, SpeechOut, TaskOut)
-from app.services import project_ledger as ledger, project_cleanup, meeting_progress
-from app.schemas.projects import ConclusionOut, ConclusionPayload, EventOut, LinkMeeting, ProjectProgress, TaskPayload
-from app.models.projects import MeetingProject
-from app.services import allocation_service, project_changes, project_store, review_service, speech_service
+from app.schemas.projects import (
+    AllocationConfirm, AllocationsOut, ConclusionOut, ConclusionPayload, EventOut, LinkMeeting,
+    ProjectCreate, ProjectDetail, ProjectEdit, ProjectOut, ProjectProgress, RequestId,
+    SpeechConfirm, SpeechOut, TaskOut, TaskPayload,
+)
+from app.services import allocation_service, meeting_progress, project_cleanup, project_ledger as ledger, project_store, speech_service
 from app.services.meeting_service import meeting_jobs, meeting_row
 
+audio_content = {mime: {"schema": {"type": "string", "format": "binary"}} for mime in speech_service.MIMES.values()}
 router = APIRouter(prefix="/api/v1", responses=error_responses)
 
 
@@ -54,7 +55,12 @@ def job(request: Request, job_id: int):
         return ok(speech_service.view(speech_service.row(session, job_id)))
 
 
-@router.get("/speech/jobs/{job_id}/audio", response_class=FileResponse, responses={206: {"description": "音频字节范围"}})
+@router.get("/speech/jobs/{job_id}/audio", response_class=FileResponse,
+            openapi_extra={"parameters": [{"name": "Range", "in": "header", "schema": {"type": "string"}}]},
+            responses={200: {"description": "完整音频", "content": audio_content},
+                       206: {"description": "音频字节范围", "content": audio_content},
+                       400: {"description": "无效的 Range 请求头"},
+                       416: {"description": "请求范围超出音频长度"}})
 def playback(request: Request, job_id: int):
     with request.app.state.db.read() as session:
         job = speech_service.row(session, job_id)
@@ -118,21 +124,12 @@ def delete_project(request: Request, project_id: int):
 def entities(request, pid, kind):
     with request.app.state.db.read() as session:
         project_store.project_row(session, pid)
-        if kind in ledger.MODELS:
-            return ok(ledger.list_entities(session,pid,kind))
-        model = project_store.ENTITY[kind][0]
-        rows = session.scalars(select(model).filter_by(project_id=pid,deleted=False).order_by(model.id))
-        return ok([project_store.entity_out(session, kind, e) for e in rows])
+        return ok(ledger.list_entities(session, pid, kind))
 
 
 @router.get("/projects/{project_id}/tasks", response_model=Envelope[list[TaskOut]])
 def tasks(request: Request, project_id: int):
     return entities(request, project_id, "task")
-
-
-@router.get("/projects/{project_id}/facts", response_model=Envelope[list[FactOut]])
-def facts(request: Request, project_id: int):
-    return entities(request, project_id, "fact")
 
 
 @router.get("/projects/{project_id}/conclusions", response_model=Envelope[list[ConclusionOut]])
@@ -147,7 +144,6 @@ def edit_entity(request, pid, kind, eid, payload, deleting=False):
         entity,_ = ledger.write(session,project,kind,target,payload.model_dump(mode="json",exclude_unset=True) if payload else {},
                                 deleting=deleting)
         project.state_revision += 1
-        project_store.invalidate(session,project_id=pid)
         return ok(ledger.public(session,kind,entity))
 
 
@@ -189,8 +185,6 @@ def add_meeting(request: Request, project_id: int, body: LinkMeeting):
         if ledger.link(session,project,meeting,"manual"):
             project.state_revision += 1
             meeting.allocation_revision += 1
-            project_store.invalidate(session,meeting_id=meeting.id)
-            project_store.invalidate(session,project_id=project.id)
         return ok(project_store.detail(session,project))
 
 
@@ -203,7 +197,6 @@ def remove_meeting(request: Request, project_id: int, meeting_id: int):
             raise AppError(404,40401,"此会议未关联该项目")
         project_cleanup.unlink(session,project,meeting,"remove_meeting")
         meeting.allocation_revision += 1
-        project_store.invalidate(session,meeting_id=meeting.id)
         return ok(project_store.detail(session,project))
 
 
@@ -255,33 +248,3 @@ def allocations(request: Request, meeting_id: int):
 @router.post("/meetings/{meeting_id}/allocations:confirm", response_model=Envelope[AllocationsOut])
 def confirm(request: Request, meeting_id: int, body: AllocationConfirm):
     return ok(allocation_service.confirm(request.app.state.db, meeting_id, body))
-
-
-@router.post("/projects/{project_id}/meetings/{meeting_id}/reviews:generate", response_model=Envelope[ReviewOut])
-def review(request: Request, project_id: int, meeting_id: int):
-    return ok(review_service.generate(request.app.state.db, request.app.state.settings, project_id, meeting_id))
-
-
-@router.get("/projects/{project_id}/meetings/{meeting_id}/reviews/latest", response_model=Envelope[ReviewOut | None])
-def latest(request: Request, project_id: int, meeting_id: int):
-    with request.app.state.db.read() as session:
-        meeting_row(session, meeting_id)
-        project_store.project_row(session, project_id)
-        entry = session.scalar(select(ProjectReview).filter_by(project_id=project_id, meeting_id=meeting_id)
-                               .order_by(ProjectReview.id.desc()).limit(1))
-        return ok(project_store.review_out(session, entry) if entry else None)
-
-
-@router.post("/project-reviews/{review_id}:resolve", response_model=Envelope[ReviewOut])
-def resolve(request: Request, review_id: int, body: Resolve):
-    return ok(review_service.resolve(request.app.state.db, review_id, body))
-
-
-@router.post("/projects/{project_id}/manual-changes", response_model=Envelope[TaskOut | FactOut])
-def manual(request: Request, project_id: int, body: Manual):
-    return ok(project_changes.manual(request.app.state.db, project_id, body))
-
-
-@router.post("/tasks/{task_id}:migrate", response_model=Envelope[TaskOut])
-def migrate(request: Request, task_id: int, body: Migrate):
-    return ok(project_changes.migrate(request.app.state.db, task_id, body))

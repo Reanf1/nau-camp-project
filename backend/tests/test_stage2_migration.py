@@ -17,8 +17,15 @@ from app.db.ledger_migration import LEDGER
 from app.db.session import Database, PHASE2, SCHEMA, VERSION
 from app.main import create_app
 from app.models import Base, Meeting, SchemaMigration
-from test_stage2_projects import PROJECTS, manual, seed
-from conftest import BASE, data
+from conftest import BASE, PROJECTS, apply, choice, data, project, round_of
+
+
+def seed(client):
+    pid = project(client)
+    mid, minutes = round_of(client)
+    apply(client, mid, choice(minutes["action_items"][0]["id"], pid, "create_task"),
+          choice(minutes["conclusions"][0]["id"], pid, "create_conclusion"))
+    return pid, mid, minutes
 
 
 def verify_schema(db):
@@ -30,7 +37,7 @@ def verify_schema(db):
         assert set(table.columns.keys()) == {c["name"] for c in schema.get_columns(table.name)}
     with db.read() as session:
         assert {r.version:r.checksum for r in session.scalars(select(SchemaMigration))} == {
-            LEDGER.stem:sha256(LEDGER.read_bytes()).hexdigest(), VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
+            **{p.stem: sha256(p.read_bytes()).hexdigest() for p in LEDGER.parent.glob("00[34]_*.sql")}, VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -97,14 +104,14 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
             with connection, connection.cursor() as cursor:
                 cursor.execute("CREATE DATABASE t2 CHARACTER SET utf8mb4")
                 cursor.execute("USE t2")
-                for statement in SCHEMA.read_text().split(";"):
-                    if statement.strip():
-                        cursor.execute(statement)
-                cursor.execute("ALTER TABLE meeting DROP COLUMN allocation_revision")
-                cursor.execute("ALTER TABLE meeting_segment DROP COLUMN uncertain")
-                cursor.execute("INSERT INTO schema_migration(version,checksum) VALUES (%s,%s)",
-                               (VERSION,sha256(SCHEMA.read_bytes()).hexdigest()))
                 if prototype:
+                    for statement in SCHEMA.read_text().split(";"):
+                        if statement.strip():
+                            cursor.execute(statement)
+                    cursor.execute("ALTER TABLE meeting DROP COLUMN allocation_revision")
+                    cursor.execute("ALTER TABLE meeting_segment DROP COLUMN uncertain")
+                    cursor.execute("INSERT INTO schema_migration(version,checksum) VALUES (%s,%s)",
+                                   (VERSION,sha256(SCHEMA.read_bytes()).hexdigest()))
                     early_projects(cursor.execute)
                 connection.commit()
             cfg = Settings(_env_file=None, database_url=f"mysql+pymysql://root@localhost/t2?unix_socket={socket}",
@@ -119,10 +126,10 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
                 clock = data(client.patch(f"{BASE}/{mid}",json={"meeting_datetime":"2026-12-01T23:34"}))
                 assert clock["meeting_hour"]=="23:34" and clock["updated_at"].endswith("+00:00")
                 assert data(client.get(f"{BASE}/{mid}/project-progress"))["current_meeting_changes"]["task_changes"]
-                manual(client,pid,"task",{"title":"人工任务"})
+                data(client.post(f"{PROJECTS}/{pid}/tasks", json={"title":"人工任务"}))
                 data(client.delete(f"{BASE}/{mid}"))
                 assert [e["title"] for e in data(client.get(f"{PROJECTS}/{pid}/tasks"))] == ["人工任务"]
-                assert not data(client.get(f"{PROJECTS}/{pid}/facts"))
+                assert not data(client.get(f"{PROJECTS}/{pid}/conclusions"))
         finally:
             proc.terminate()
             proc.wait(timeout=30)
@@ -171,15 +178,13 @@ def verify_early_projects(client):
     assert p["state_revision"] == 6 and p["meetings"][0]["relation_source"] == "confirmed"
     tasks = data(client.get(PROJECTS+"/40/tasks"))
     assert [(t["id"],t["task_code"],t["status"]) for t in tasks] == [(71,"T-004","done"),(72,"T-005","todo")]
-    review = data(client.get(PROJECTS+"/40/meetings/41/reviews/latest"))
-    assert (review["id"],review["base_state_revision"],review["expected_state_revision"]) == (81,5,6)
     history, = [event for event in data(client.get(PROJECTS+"/40/history")) if event["action"] == "update_task"]
     assert (history["target_id"], history["after_snapshot"]["status"]) == (71, "done")
     assert history["source_refs"][0]["meeting_id"] == 41
     with client.app.state.db.read() as session:
         allocation = dict(session.execute(select(MeetingItemAllocation.minutes_item_id,MeetingItemAllocation.status)).all())
         assert allocation == {61:"confirmed",62:"superseded"}
-    assert manual(client,40,"task",{"title":"新任务"})["task_code"] == "T-006"
+    assert data(client.post(PROJECTS+"/40/tasks", json={"title":"新任务"}))["task_code"] == "T-006"
 
 
 def test_sqlite_early_task_review_upgrade(tmp_path):
@@ -196,14 +201,27 @@ def test_sqlite_early_task_review_upgrade(tmp_path):
 
 def test_existing_phase2_history_and_manual_edits_upgrade(client,config,tmp_path):
     """复制真实旧审批数据到仅含 001/002 的独立库，再升级并核对源会议与人工字段。"""
-    from test_stage2_projects import batch, legacy_allocate, project, resolve, round_of
+    from app.models.projects import FactChange, ProjectFact, ProjectReview, ProjectTask, TaskChange
 
-    pid = project(client)
-    mid,_ = round_of(client)
-    legacy_allocate(client,mid,pid)
-    review = resolve(client,batch(client,pid,mid))
-    task = review["task_changes"][0]["target_task_id"]
-    manual(client,pid,"task",{"status":"done","progress_note":"人工复核"},task)
+    pid, mid, minutes = seed(client)
+    with client.app.state.db.write() as session:
+        review = ProjectReview(project_id=pid, meeting_id=mid, minutes_id=minutes["id"], minutes_revision=1,
+                               allocation_revision=1, base_state_revision=0, expected_state_revision=1, status="resolved")
+        session.add(review)
+        session.flush()
+        task = session.scalar(select(ProjectTask)).id
+        fact = session.scalar(select(ProjectFact))
+        for model, item, fields in (
+            (TaskChange, minutes["action_items"][0], {"target_task_id": task, "after_snapshot": {"status": "todo"}}),
+            (FactChange, minutes["conclusions"][0], {"target_fact_id": fact.id, "after_snapshot": {"current_value": fact.current_value}}),
+        ):
+            session.add(model(project_id=pid, review_id=review.id, source_minutes_item_id=item["id"],
+                              source_refs=item["source_refs"], change_type="create", change_reason="会议确认", status="applied", **fields))
+        session.flush()
+        row = session.get(ProjectTask, task)
+        row.status, row.progress_note = "done", "人工复核"
+        session.add(TaskChange(project_id=pid, target_task_id=task, change_type="update", change_reason="人工复核", status="applied",
+                               before_snapshot={"status":"todo"}, after_snapshot={"status":"done","progress_note":"人工复核"}))
     target = tmp_path/"old-phase2.db"
     source = client.app.state.db.engine.url.database
     with sqlite3.connect(target) as con:
@@ -213,7 +231,7 @@ def test_existing_phase2_history_and_manual_edits_upgrade(client,config,tmp_path
         tables = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
         for (table,) in tables:
             fields = ",".join(row[1] for row in con.execute(f"PRAGMA table_info({table})"))
-            predicate = " WHERE version != '003_project_ledger'" if table=="schema_migration" else ""
+            predicate = " WHERE version IN ('001_phase1_base','002_phase2_projects')" if table=="schema_migration" else ""
             con.execute(f"INSERT INTO main.{table} ({fields}) SELECT {fields} FROM seed.{table}"+predicate)
     cfg = config.model_copy(update={"database_url":"sqlite:///"+str(target)})
     with TestClient(create_app(cfg)) as upgraded:
@@ -225,7 +243,19 @@ def test_existing_phase2_history_and_manual_edits_upgrade(client,config,tmp_path
         assert rows["conclusion_changes"][0]["source_refs"][0]["meeting_id"]==mid
         assert data(upgraded.patch(f"{BASE}/{mid}",json={"meeting_datetime":"2026-12-01T23:34"}))["meeting_hour"]=="23:34"
         assert data(upgraded.get(f"/api/v1/tasks/{task}/history"))[0]["source_kind"]=="manual"
+        manual_mid = data(upgraded.post(BASE, json={"title":"历史关联", "meeting_datetime":"2026-12-02T10:00", "input_mode":"audio"}))["id"]
+        data(upgraded.post(f"{PROJECTS}/{pid}/meetings", json={"meeting_id":manual_mid}))
+        data(upgraded.delete(f"{PROJECTS}/{pid}/meetings/{manual_mid}"))
         data(upgraded.delete(f"{BASE}/{mid}"))
         assert data(upgraded.get(f"{PROJECTS}/{pid}"))["meetings"]==[]
         live, = data(upgraded.get(f"{PROJECTS}/{pid}/tasks"))
         assert live["progress_note"]=="人工复核" and not data(upgraded.get(f"{PROJECTS}/{pid}/conclusions"))
+
+        # 已应用 003 的库也会纠正删除事件。二次启动不会改写手工解除关联的历史。
+        with sqlite3.connect(target) as con:
+            con.execute("DELETE FROM schema_migration WHERE version='004_system_meeting_deletion'")
+            con.execute("UPDATE project_event SET source_kind='manual' WHERE action='delete_meeting'")
+        upgraded.app.state.db.migrate()
+        events = data(upgraded.get(f"{PROJECTS}/{pid}/history"))
+        assert {e["action"]: e["source_kind"] for e in events if e["action"] in ("delete_meeting", "remove_meeting")} == {
+            "delete_meeting": "system", "remove_meeting": "manual"}

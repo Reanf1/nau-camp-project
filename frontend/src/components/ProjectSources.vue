@@ -16,7 +16,7 @@ onBeforeUnmount(() => {
 <template>
   <div v-if="links.length" class="source-chips">
     <template v-for="link in links" :key="link.button">
-      <button v-if="link.local && sidebar" type="button" class="source-chip" :title="link.source.quote" :aria-pressed="sidebar.active.value === link.button"
+      <button v-if="link.local && sidebar" :id="link.button" type="button" class="source-chip" :title="link.source.quote" :aria-pressed="sidebar.active.value === link.button"
         @click="sidebar.show(link.button, link.source)">查看出处 · 原文第 {{ link.source.segment_index + 1 }} 段</button>
       <RouterLink v-else-if="link.to" class="button source-chip" :title="link.source.quote" :to="link.to">查看出处 · 原文第 {{ link.source.segment_index + 1 }} 段</RouterLink>
       <span v-else class="meta">原文第 {{ link.source.segment_index + 1 }} 段 · {{ link.source.quote }}</span>

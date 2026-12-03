@@ -4,7 +4,6 @@ from sqlalchemy import delete, select, update
 
 from app.models.projects import MeetingItemAllocation, MeetingProject, Project, ProjectEvent
 from . import project_ledger as ledger
-from .project_store import invalidate
 
 
 def unlink(session, project, meeting, action):
@@ -20,9 +19,8 @@ def unlink(session, project, meeting, action):
         .values(status="superseded")
     )
     session.execute(delete(MeetingProject).filter_by(meeting_id=meeting.id, project_id=project.id))
-    ledger.meeting_event(session, project, meeting, action, "manual", affected)
+    ledger.meeting_event(session, project, meeting, action, "system" if action == "delete_meeting" else "manual", affected)
     project.state_revision += 1
-    invalidate(session, project_id=project.id)
     return affected
 
 
@@ -37,4 +35,3 @@ def remove_meeting(session, meeting):
     ):
         unlink(session, project, meeting, "delete_meeting")
     meeting.allocation_revision += 1
-    invalidate(session, meeting_id=meeting.id)

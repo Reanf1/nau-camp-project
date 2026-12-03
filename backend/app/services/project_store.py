@@ -5,29 +5,18 @@ import json
 from sqlalchemy import select, update
 
 from app.core.errors import AppError
-from app.db.base import utcnow
 from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes
-from app.models.projects import (FactChange, MeetingItemAllocation, MeetingProject, Project, ProjectFact,
-                                 ProjectEvent, ProjectReview, ProjectTask, TaskChange)
+from app.models.projects import MeetingItemAllocation, MeetingProject, Project, ProjectEvent, ProjectFact, ProjectTask
 from app.schemas.api import ProjectItemSync, ProjectRef
-from app.schemas.projects import ChangeOut, FactOut, ProjectDetail, ProjectOut, ReviewOut, TaskOut
-
-
-ACTIVE = ("generating", "pending", "partially_resolved")
-ENTITY = {"task": (ProjectTask, TaskChange, TaskOut), "fact": (ProjectFact, FactChange, FactOut)}
-ASSIGNMENT_FIELDS = ("owner", "owner_status", "due_date", "due_date_raw", "due_date_status", "due_time_display")
+from app.schemas.projects import ProjectDetail, ProjectOut
 
 
 def stale():
-    return AppError(409, 40903, "上游版本已变化，请刷新后重新比对")
+    return AppError(409, 40903, "上游版本已变化，请刷新后重新确认归属")
 
 
 def invalid(message):
     return AppError(422, 42213, message)
-
-
-def conflict():
-    return AppError(409, 40907, "变更目标或统计口径冲突")
 
 
 def project_row(session, pid, lock=False):
@@ -35,32 +24,6 @@ def project_row(session, pid, lock=False):
     if not row or row.deleted:
         raise AppError(404, 40401, "项目不存在或已删除")
     return row
-
-
-def link_project(session, mid, pid, source="confirmed"):
-    link = session.scalar(select(MeetingProject).filter_by(meeting_id=mid, project_id=pid))
-    if not link:
-        link = MeetingProject(meeting_id=mid, project_id=pid, relation_source=source)
-        session.add(link)
-    if source == "confirmed":
-        link.relation_source, link.confirmed_at = source, utcnow()
-    return link
-
-
-def invalidate(session, *, meeting_id=None, project_id=None, except_review=None):
-    query = select(ProjectReview.id).where(ProjectReview.status.in_(ACTIVE))
-    if meeting_id is not None:
-        query = query.where(ProjectReview.meeting_id == meeting_id)
-    if project_id is not None:
-        query = query.where(ProjectReview.project_id == project_id)
-    if except_review is not None:
-        query = query.where(ProjectReview.id != except_review)
-    ids = session.scalars(query).all()
-    if ids:
-        for change in (TaskChange, FactChange):
-            session.execute(update(change).where(change.review_id.in_(ids), change.status == "pending").values(status="stale"))
-        session.execute(update(ProjectReview).where(ProjectReview.id.in_(ids)).values(status="stale", attempt_id=None,
-                                                                                    lease_expires_at=None))
 
 
 def supersede(session, mid, item_ids=None):
@@ -93,36 +56,6 @@ def refs_with_meetings(session, refs):
             for r in refs]
 
 
-def snapshot(entity):
-    fields = (c.name for c in entity.__table__.columns if c.name not in ("created_at", "updated_at"))
-    result = {k: getattr(entity, k) for k in fields}
-    if result.get("due_date"):
-        result["due_date"] = result["due_date"].isoformat()
-    return result
-
-
-def entity_out(session, kind, entity):
-    meeting = session.get(Meeting, entity.last_source_meeting_id) if entity.last_source_meeting_id else None
-    return ENTITY[kind][2](**snapshot(entity), created_at=entity.created_at, updated_at=entity.updated_at,
-                           last_source_meeting_title=meeting.title if meeting else None,
-                           last_source_meeting_deleted=bool(meeting and meeting.deleted))
-
-
-def change_out(session, change):
-    kind = "task" if isinstance(change, TaskChange) else "fact"
-    values = {k: getattr(change, k) for k in ChangeOut.model_fields if hasattr(change, k)}
-    values["source_refs"] = refs_with_meetings(session, change.source_refs)
-    return ChangeOut(**values, entity_type=kind)
-
-
-def review_out(session, review):
-    values = {k: getattr(review, k) for k in ReviewOut.model_fields if hasattr(review, k)}
-    for kind, (_, change, _) in ENTITY.items():
-        rows = session.scalars(select(change).filter_by(review_id=review.id).order_by(change.ordinal))
-        values[kind + "_changes"] = [change_out(session, c) for c in rows]
-    return ReviewOut(**values)
-
-
 def card_links(session, ids):
     if not ids:
         return {}
@@ -153,21 +86,17 @@ def detail(session, project):
         MeetingProject.project_id == project.id, Meeting.deleted.is_(False)).order_by(Meeting.meeting_date, Meeting.meeting_hour, Meeting.id)
     for meeting, link in session.execute(query):
         minutes = session.scalar(select(Minutes).filter_by(meeting_id=meeting.id))
-        latest = session.scalar(select(ProjectReview).filter_by(project_id=project.id, meeting_id=meeting.id)
-                                .order_by(ProjectReview.id.desc()).limit(1))
         rows = session.scalars(select(MeetingItemAllocation).filter_by(project_id=project.id, meeting_id=meeting.id)).all()
         outdated_items = any(r.status == "superseded" or
             (r.status == "confirmed" and r.minutes_revision not in (None, minutes.revision_no))
             for r in rows) if minutes else False
-        outdated_review = latest and latest.status in ("failed", "stale") and not any(r.target_action for r in rows)
-        needs = bool(minutes and (minutes.needs_regenerate or outdated_items or outdated_review))
+        needs = bool(minutes and (minutes.needs_regenerate or outdated_items))
         meetings.append(dict(id=meeting.id, title=meeting.title, meeting_date=meeting.meeting_date, meeting_hour=meeting.meeting_hour,
                              relation_source=link.relation_source, confirmed_at=link.confirmed_at, needs_resync=needs))
     return ProjectDetail(**ProjectOut.model_validate(project).model_dump(), meetings=meetings)
 
 
 def soft_delete(session, project):
-    invalidate(session, project_id=project.id)
     project.deleted = True
     linked = select(MeetingProject.meeting_id).where(MeetingProject.project_id == project.id)
     direct = MeetingItemAllocation.project_id == project.id
@@ -179,5 +108,3 @@ def soft_delete(session, project):
                     execution_options={"synchronize_session": False})
     if affected:
         session.execute(update(Meeting).where(Meeting.id.in_(affected)).values(allocation_revision=Meeting.allocation_revision+1))
-        for mid in affected:
-            invalidate(session, meeting_id=mid)

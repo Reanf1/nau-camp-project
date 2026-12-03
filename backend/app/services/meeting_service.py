@@ -11,7 +11,7 @@ from app.models import AuditLog, Meeting, MeetingDocument, MeetingSegment, Minut
 from app.models.projects import MeetingProject, Project, SpeechJob
 from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
 from .project_cleanup import remove_meeting
-from .project_store import invalidate, project_row
+from .project_store import project_row
 from .transcript import NON_SPEAKER, Slice, prepare, prepare_proof
 
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
@@ -247,7 +247,6 @@ def save_document(session, m, raw, limit, confirm_overwrite, speaker_map=None, u
             clear_lock(minutes)
     audit(session, "meeting", mid, "replace_document", {"document_id": old.id, "version": old.version} if old else None,
           {"document_id": doc.id, "version": doc.version})
-    invalidate(session, meeting_id=mid)
     session.flush()
     return document_out(session, doc)
 

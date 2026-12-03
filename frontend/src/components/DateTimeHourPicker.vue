@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { makePopupSpace } from '../utils/popupSpace'
 import { containsPointer } from '../utils/dialogPointer'
 import { calendarDate, calendarDays, currentMeetingTime, hours, minutes, meetingTime, parseMeetingDate, parseMeetingHour } from '../utils/meetingForm'
 
@@ -21,8 +22,17 @@ function position() {
   popup.style.left = Math.max(8, Math.min(box.left, window.innerWidth - popup.offsetWidth - 8)) + 'px'
   popup.style.top = (box.bottom + 4) + 'px'
 }
-function toggle() {
+let space: HTMLElement | undefined
+let opening = false
+async function toggle() {
   if (open.value) { close(); return }
+  if (!field.value || opening) return
+  const anchor = field.value
+  opening = true
+  space = makePopupSpace(anchor, 300)
+  await new Promise(requestAnimationFrame)
+  opening = false
+  if (field.value !== anchor || trigger.value?.matches(':disabled')) { space?.remove(); return }
   dateText.value = date.value
   hourText.value = hour.value
   month.value = parseMeetingDate(date.value || currentMeetingTime().meeting_date) ?? new Date()
@@ -90,6 +100,7 @@ function confirm() {
   close()
 }
 function stopTracking() {
+  space?.remove(); space = undefined
   document.removeEventListener('pointerdown', outsidePress, true)
   document.removeEventListener('keydown', escape, true)
   window.removeEventListener('resize', position)
@@ -156,10 +167,10 @@ onBeforeUnmount(stopTracking)
 .hour-field { display: flex; align-items: center; position: relative; }
 .hour-trigger { width: 100%; min-height: 2.55rem; justify-content: flex-start; gap: .6rem; padding-right: 2.5rem; background: #fffefa; }
 .hour-clear { position: absolute; right: .35rem; min-height: 1.9rem; width: 1.9rem; padding: 0; background: transparent; border: 0; }
-.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow: hidden;
+.hour-panel { position: fixed; inset: auto; margin: 0; z-index: 1; width: min(21rem, calc(100vw - 1rem)); overflow: auto; overscroll-behavior: contain;
   padding: .7rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--ink); background: var(--paper); box-shadow: 0 6px 22px #173d3329; }
 .hour-panel:popover-open { display: flex; flex-direction: column; height: 24.5rem; }
-.picker-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.picker-body { flex: 1; min-height: 6.5rem; overflow-y: auto; overscroll-behavior: contain; }
 .picker-inputs, .picker-actions, .hour-panel .field-error { flex: none; }
 .picker-inputs { display: grid; grid-template-columns: 1.2fr 1fr; gap: .55rem; }
 .picker-inputs input { min-height: 2rem; padding: .35rem .55rem; font-size: .85rem; }

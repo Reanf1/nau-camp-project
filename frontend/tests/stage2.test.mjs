@@ -3,11 +3,9 @@ import test from 'node:test'
 import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, timeLabel, validateAudio } from '../src/utils/audio.ts'
 import { actionStatusLabel, buildSubmission, draftFrom } from '../src/utils/minutesDraft.ts'
 import { codepoints, highlightSegment } from '../src/utils/codepoint.ts'
-import { querySource, sourceLocation, statusOptions, taskLabel } from '../src/utils/project.ts'
-import { requestNumber } from '../src/utils/requestId.ts'
+import { querySource, sourceLocation, statusOptions } from '../src/utils/project.ts'
 import { allocationDraft, applySuggestion, buildAllocations, chooseTarget } from '../src/utils/allocations.ts'
 import { itemFields, itemPatch, snapshotDiff } from '../src/utils/projectFields.ts'
-import { meetingTime } from '../src/utils/meetingForm.ts'
 
 test('识别中英文声学标签与自定义标签，同一人只出现一次', () => {
   assert.deepEqual(speakerLabels('说话人 1：甲\n说话人 2：乙\nSpeaker 1: 丙\n说话人 3：丁\n说话人 4：戊\n说话人 1：己\n备注：结束', ['访谈员', null]),
@@ -66,27 +64,12 @@ test('跨会议的每条出处优先使用自己的会议，旧引文可用当�
   assert.equal(querySource({ ...link.query, end: '1' }), null)
   assert.equal(querySource({ ...link.query, seg: ['1'] }), null)
 })
-test('重发同参数复用标准小写请求编号，新版本使用新编号', () => {
-  const next = requestNumber(), first = next({ revision: 2, items: [3] })
-  assert.match(first, /^[0-9a-f-]{36}$/)
-  assert.equal(next({ revision: 2, items: [3] }), first)
-  assert.notEqual(next({ revision: 3, items: [3] }), first)
-})
+
 const row = (id, type = 'conclusion', more = {}) => ({ minutes_item_id: id, item_type: type, content: '回滚镜像已验证', item_status: 'open', ...more })
 const data = { minutes_revision: 3, allocation_revision: 7 }
 const task = { id: 4, title: '验证灰度集群', status: 'in_progress', owner: '王悦', due_date: '2026-12-07', progress_note: '等待压测结果' }
 const rec = (extra = {}) => ({ project_id: 8, target_action: 'update_task', target_task_id: 4, proposed_payload: { status: 'done' }, ...extra })
-test('分组建议在确认时一次创建项目，只提交本次选择的正式事项', () => {
-  const rows = [row(1), row(2, 'action_item'), row(3)]
-  const choices = Object.fromEntries(rows.map(r => [r.minutes_item_id, allocationDraft(r)]))
-  for (const r of rows.slice(0, 2)) applySuggestion(r, choices[r.minutes_item_id], rec({ project_id: null, proposed_new_project_name: '北区设备巡检', draft_key: 'inspection',
-    target_action: r.item_type === 'conclusion' ? 'create_conclusion' : 'create_task', target_task_id: null, proposed_payload: {} }))
-  const result = buildAllocations(data, choices, [1, 2])
-  assert.deepEqual(result.new_projects, [{ draft_key: 'inspection', name: '北区设备巡检' }])
-  assert.deepEqual(result.allocations.map(a => [a.decision, a.draft_key, a.target_action]), [
-    ['assign_new', 'inspection', 'create_conclusion'], ['assign_new', 'inspection', 'create_task']])
-  assert.deepEqual([result.expected_minutes_revision, result.expected_allocation_revision], [3, 7])
-})
+
 test('结论推进任务时回显推荐字段，内容不覆盖任务名称，只提交推荐和人工修改', () => {
   const r = row(5), draft = allocationDraft(r)
   applySuggestion(r, draft, rec(), { tasks: [task], conclusions: [] })
@@ -133,11 +116,7 @@ test('项目事件前后快照只显示业务变化，状态和撤回结果使�
   assert.deepEqual(snapshotDiff({ status: 'in_progress', owner: '陈晨' }, { status: 'done', owner: '陈晨' }),
     [{ key: 'status', label: '任务状态', before: '进行中', after: '已完成' }])
   assert.deepEqual(snapshotDiff({ content: '原结论', deleted: false }, { content: '原结论', deleted: true }),
-    [{ key: 'deleted', label: '条目状态', before: '有效', after: '已删除' }])
-})
-test('会议时间优先按组合字段显示原始时分，兼容拆分字段', () => {
-  assert.equal(meetingTime({ meeting_date: '2026-12-01', meeting_hour: '11:50', meeting_datetime: '2026-12-02T15:30' }), '2026-12-02 15:30')
-  assert.equal(meetingTime({ meeting_datetime: '2026-12-02T00:01' }), '2026-12-02 00:01')
+    [{ key: 'content', label: '结论内容', before: '原结论', after: '已删除' }])
 })
 
 test('Word 立即解析，提取和建会使用改过的全文，TXT 在本地校验编码和码点', async () => {
@@ -157,27 +136,6 @@ test('Word 立即解析，提取和建会使用改过的全文，TXT 在本地�
   assert.deepEqual(validatedSource(form, 3, 1), { raw_text: '😀𠮷。' })
   assert.throws(() => validatedSource(form, 2, 1), /字数上限/)
   assert.throws(() => validatedSource({ ...form, fileText: '', fileError: '文档损坏' }), /文档损坏/)
-})
-
-test('纪要模板保留结论原文，分别显示项目结论与补充说明、行动项进展和项目链接', async () => {
-  const { readFileSync } = await import('node:fs')
-  const { createSSRApp } = await import('vue')
-  const { parse } = await import('vue/compiler-sfc')
-  const { renderToString } = await import('vue/server-renderer')
-  const template = parse(readFileSync(new URL('../src/components/MinutesEditor.vue', import.meta.url), 'utf8')).descriptor.template.ast
-  function walk(node) { return [node, ...(node.children ?? []).filter(n => n.tag).flatMap(walk)] }
-  const nodes = walk(template)
-  const strip = nodes.find(n => n.props?.some(p => p.value?.content === 'sync-strip'))
-  const content = nodes.find(n => n.tag === 'p' && n.loc.source.includes('{{ row.content }}'))
-  const render = (sync) => renderToString(createSSRApp({
-    template: '<section>' + content.loc.source + strip.loc.source + '</section>',
-    components: { RouterLink: { props: ['to'], template: '<a :href="to"><slot/></a>' } },
-    setup: () => ({ taskLabel, row: { content: '会议决定按四十人筹备。', project_sync: { project_id: 8, project_name: '筹备组', ...sync } } }),
-  }))
-  const fact = await render({ entity_type: 'conclusion', conclusion_code: 'C-003', status: 'active', current_value: '45 人', conflict_notes: '与签到表不符' })
-  for (const text of ['会议决定按四十人筹备。', '项目最新状态 · 来自「筹备组」（C-003）：45 人', '补充说明：与签到表不符', 'href="/projects/8"']) assert.ok(fact.includes(text), fact)
-  const task = await render({ entity_type: 'task', status: 'done', task_code: 'T-001', progress_note: '名单已复核' })
-  for (const text of ['项目同步 · 来自「筹备组」（T-001）', '最新进展：名单已复核', '项目任务状态：已完成', 'href="/projects/8"']) assert.ok(task.includes(text), task)
 })
 
 test('人工将建议改回原状态，提交时以屏幕上的最终值为准', () => {

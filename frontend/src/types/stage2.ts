@@ -78,10 +78,6 @@ export interface ConclusionPayload {
   note?: string | null
 }
 
-export interface LinkMeeting {
-  meeting_id: number
-}
-
 export interface SpeechConfirm {
   speaker_map?: Record<string, string>
   uncertain_segments?: Array<number>
@@ -206,9 +202,9 @@ export interface ConclusionOut {
   last_source_meeting_deleted: boolean
 }
 
-export type TaskSnapshot = TaskPayload & { deleted?: boolean }
+export type TaskSnapshot = TaskPayload & Record<string, unknown> & { deleted?: boolean }
 
-export type ConclusionSnapshot = ConclusionPayload & { deleted?: boolean }
+export type ConclusionSnapshot = ConclusionPayload & Record<string, unknown> & { deleted?: boolean }
 
 export type MeetingSnapshot = { id: number; title: string; meeting_datetime?: string }
 
@@ -228,7 +224,7 @@ export interface EventOut {
   id: number
   project_id: number
   action: 'create_task' | 'update_task' | 'delete_task' | 'create_conclusion' | 'update_conclusion' | 'delete_conclusion' | 'add_meeting' | 'remove_meeting' | 'delete_meeting'
-  source_kind: 'meeting' | 'manual'
+  source_kind: 'meeting' | 'manual' | 'system'
   created_at: string
   target_type: 'task' | 'conclusion' | 'meeting'
   target_id: number

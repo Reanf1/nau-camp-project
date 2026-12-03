@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T extends string | number | undefined">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { makePopupSpace } from '../utils/popupSpace'
 
 const props = defineProps<{
   modelValue?: T
@@ -7,6 +8,8 @@ const props = defineProps<{
   placeholder?: string
   options: readonly { value: T; label: string; disabled?: boolean; title?: string }[]
   disabled?: boolean
+  invalid?: boolean
+  describedBy?: string
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: T]; change: [value: T] }>()
 const trigger = ref<HTMLButtonElement>(), panel = ref<HTMLElement>()
@@ -39,8 +42,16 @@ function reveal(index: number, opening = false) {
     }
   })
 }
+let space: HTMLElement | undefined
+let opening = false
 async function expand() {
-  if (!trigger.value || trigger.value.matches(':disabled')) return
+  if (opening || !trigger.value || trigger.value.matches(':disabled')) return
+  const button = trigger.value
+  opening = true
+  space = makePopupSpace(button, 160)
+  await new Promise(requestAnimationFrame)
+  opening = false
+  if (trigger.value !== button || button.matches(':disabled')) { space?.remove(); return }
   // 原生模态框会让 body 中的兄弟元素不可交互。在框内使用同一固定面板的顶层弹出形式。
   inDialog.value = !!trigger.value.closest('dialog:modal')
   trigger.value.focus({ preventScroll: true })
@@ -82,6 +93,7 @@ function outside(event: PointerEvent) {
   if (!panel.value?.contains(target) && !trigger.value?.contains(target)) open.value = false
 }
 function stopListening() {
+  space?.remove(); space = undefined
   document.removeEventListener('pointerdown', outside, true)
   window.removeEventListener('scroll', place, true)
   window.removeEventListener('resize', place)
@@ -99,7 +111,7 @@ onBeforeUnmount(stopListening)
 <template>
   <button ref="trigger" type="button" class="app-select" role="combobox" :aria-label="label" aria-haspopup="listbox"
     :aria-controls="open ? listId : undefined" :aria-expanded="open" :aria-activedescendant="open && active >= 0 ? listId + '-' + active : undefined"
-    :title="options[selected]?.label" :disabled="disabled" @keydown="keydown" @click="open ? open = false : expand()">
+    :aria-invalid="invalid || undefined" :aria-describedby="describedBy" :title="options[selected]?.label" :disabled="disabled" @keydown="keydown" @click="open ? open = false : expand()">
     <span>{{ options[selected]?.label ?? placeholder ?? '请选择' }}</span>
   </button>
   <Teleport to="body" :disabled="inDialog">

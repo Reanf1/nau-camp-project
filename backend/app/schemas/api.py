@@ -5,6 +5,8 @@ from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, PlainSerializer, computed_field, field_validator, model_validator
 
+from pydantic.json_schema import SkipJsonSchema
+
 Kind = Literal["conclusion", "question", "action_item"]
 Presence = Literal["explicit", "tbd", "unmentioned"]
 Match = Literal["exact", "normalized", "fuzzy", "manual"]
@@ -37,7 +39,7 @@ class Envelope(BaseModel, Generic[T]):
 
 
 class Out(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, json_schema_serialization_defaults_required=True)
 
 
 class Health(BaseModel):
@@ -151,10 +153,10 @@ class MeetingCreate(ProofFields):
 class MeetingEdit(Input):
     meeting_datetime: str | None = None
     _split_time = model_validator(mode="before")(split_meeting_datetime)
-    title: Title | None = None
-    meeting_date: MeetingDate | None = None
-    meeting_hour: Hour | None = None
-    participants: Names | None = None
+    title: Title | SkipJsonSchema[None] = None
+    meeting_date: MeetingDate | SkipJsonSchema[None] = None
+    meeting_hour: Hour | SkipJsonSchema[None] = None
+    participants: Names | SkipJsonSchema[None] = None
 
     @field_validator("title", "meeting_date", "meeting_hour", "participants")
     @classmethod
@@ -267,7 +269,7 @@ class LinkedProjectSummary(Out):
 class ProjectItemSync(Out):
     project_id: int
     project_name: str
-    entity_type: Literal["task", "conclusion", "fact"]
+    entity_type: Literal["task", "conclusion"]
     conclusion_id: int | None = None
     conclusion_code: str | None = None
     status: str

@@ -190,7 +190,6 @@ def generate(db, config, mid, body):
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
             row.prompt_version = llm_client.PROMPT_VERSION
             clear_lock(row)
-            project_store.invalidate(session, meeting_id=mid)
             session.flush()
             after = _view(session, row)
             if overwrites:
@@ -319,7 +318,6 @@ def edit(db, rid, body):
                 session.add(item)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
-        project_store.invalidate(session, meeting_id=mid)
         if body.delete_item_ids:
             project_store.supersede(session, mid, body.delete_item_ids)
             meeting.allocation_revision += 1

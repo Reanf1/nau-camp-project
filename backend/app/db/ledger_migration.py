@@ -235,19 +235,22 @@ def backfill(session):
 
 
 def upgrade(conn):
-    sql = LEDGER.read_text(encoding="utf-8")
-    checksum = sha256(sql.encode()).hexdigest()
-    old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": LEDGER.stem})
-    if old:
-        if old != checksum:
-            raise RuntimeError("项目台账迁移校验和不一致")
-        return
-    minute_constraint(conn)
-    add_columns(conn)
-    conn.exec_driver_sql(sql.rstrip().rstrip(";"))
-    with Session(bind=conn) as session:
-        backfill(session)
-        session.flush()
-    conn.execute(
-        text("INSERT INTO schema_migration(version,checksum) VALUES(:v,:c)"), {"v": LEDGER.stem, "c": checksum}
-    )
+    for migration in (LEDGER, LEDGER.with_name("004_system_meeting_deletion.sql")):
+        sql = migration.read_text(encoding="utf-8")
+        checksum = sha256(sql.encode()).hexdigest()
+        old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": migration.stem})
+        if old:
+            if old != checksum:
+                raise RuntimeError("项目台账迁移校验和不一致")
+            continue
+        if migration == LEDGER:
+            minute_constraint(conn)
+            add_columns(conn)
+        conn.exec_driver_sql(sql.rstrip().rstrip(";"))
+        if migration == LEDGER:
+            with Session(bind=conn) as session:
+                backfill(session)
+                session.flush()
+        conn.execute(
+            text("INSERT INTO schema_migration(version,checksum) VALUES(:v,:c)"), {"v": migration.stem, "c": checksum}
+        )

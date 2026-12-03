@@ -61,7 +61,16 @@ async function showProjectSource(button: string, source: ProjectRef) {
   const turn = sourceRequest
   projectButton.value = button
   const shown = await projectPane.value?.display(source.document_id, source, source.meeting_id ?? id)
-  if (!shown && turn === sourceRequest) projectButton.value = null
+  if (turn !== sourceRequest) return
+  if (!shown) projectButton.value = null
+  else if (window.matchMedia('(max-width: 880px)').matches) projectPane.value?.scrollToSource()
+}
+function returnToItem() {
+  const button = projectButton.value && document.getElementById(projectButton.value)
+  if (button) {
+    button.focus({ preventScroll: true })
+    button.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
 }
 provide(projectSourcePane, { meetingId: id, active: projectButton, clear: clearProjectSource, show: showProjectSource })
 watch(tab, value => {
@@ -141,7 +150,7 @@ async function fetchMinutes() {
     throw cause
   }
 }
-async function load() {
+async function load(generatingOnEntry = false) {
   loading.value = true
   clearFeedback()
   try {
@@ -152,7 +161,8 @@ async function load() {
     if (deletedDoc.value) return true
     const info = await getMeeting(id)
     const [doc, copy] = await Promise.all([
-      info.has_active_document ? (citedDoc.value?.is_active ? citedDoc.value : getLatestDocument(id)) : undefined, fetchMinutes(),
+      info.has_active_document ? (citedDoc.value?.is_active ? citedDoc.value : getLatestDocument(id)) : undefined,
+      generatingOnEntry ? null : fetchMinutes(),
     ])
     meeting.value = info; latest.value = doc
     acceptMinutes(copy)
@@ -160,14 +170,15 @@ async function load() {
   } catch (cause) { feedback(cause); return false }
   finally { loading.value = false }
 }
-onMounted(async () => {
+async function openWorkbench() {
   const autogenerate = route.query.generate === '1'
   if (autogenerate) await router.replace({ name: 'workbench', params: { id } })
-  if (await load() && alive) {
+  if (await load(autogenerate) && alive) {
     if (autogenerate && meeting.value) await generate('ensure')
     else if (route.query.tab === 'audio' && meeting.value?.latest_speech_job_status) audioOpened.value = true
   }
-})
+}
+onMounted(openWorkbench)
 
 // 同一路径的不同查询参数不会重建页面，等待原文面板挂载后再按版本和码点定位。
 watch([sourceQuery, pane, loading], async ([source, panel, pending]) => {
@@ -181,6 +192,13 @@ async function refreshSyncedMinutes() {
   try {
     const fresh = await fetchMinutes()
     if (alive && !dirty.value && !busy.value && minutes.value === previous) acceptMinutes(fresh)
+  } catch (cause) { feedback(cause) }
+}
+async function allocationConfirmed() {
+  const previous = meeting.value
+  try {
+    const [fresh] = await Promise.all([getMeeting(id), refreshSyncedMinutes()])
+    if (alive && previous === meeting.value) meeting.value = fresh
   } catch (cause) { feedback(cause) }
 }
 async function audioConfirmed(doc: Document) {
@@ -458,13 +476,15 @@ async function exportFile(format: ExportFormat) {
         <div v-if="allocationOpened" v-show="tab === 'projects'" class="panel-stack">
           <template v-if="saved && !minutes?.needs_regenerate">
             <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要归入项目的修改。</p>
-            <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="refreshSyncedMinutes" />
+            <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="allocationConfirmed" />
           </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
         </div>
         <ProjectProgressPanel v-if="tab === 'progress'" :meeting-id="id" @allocate="switchTab('projects')" />
       </div>
       <TranscriptPane v-if="latest && tab !== 'minutes'" ref="projectPane" :latest="latest" :bound-id="minutes?.document_id ?? null"
-        :picking="false" :busy="false" readonly @change-version="clearProjectSource" />
+        :picking="false" :busy="false" readonly @change-version="clearProjectSource">
+        <template #navigation><button v-if="projectButton" type="button" class="return-item" @click="returnToItem">返回事项</button></template>
+      </TranscriptPane>
     </div>
     <div v-show="tab === 'minutes'">
     <p v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="notice amber">

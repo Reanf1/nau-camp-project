@@ -18,8 +18,10 @@ export function sourceLocation(ref: ProjectRef, meetingId?: number | null) {
 export function querySource(query: Record<string, unknown>): Ref | null {
   const values = [query.doc, query.seg, query.start, query.end]
   if (!values.every(v => typeof v === 'string' && /^\d+$/.test(v))) return null
-  const [document_id, segment_index, char_start, char_end] = values.map(Number)
-  if (!document_id || char_end <= char_start || !values.map(Number).every(Number.isSafeInteger)) return null
+  const offsets = values.map(Number)
+  if (!offsets.every(Number.isSafeInteger)) return null
+  const [document_id, segment_index, char_start, char_end] = offsets
+  if (!document_id || char_end <= char_start) return null
   return { document_id, segment_index, char_start, char_end, match_level: 'exact', quote: '' }
 }
 

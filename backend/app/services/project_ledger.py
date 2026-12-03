@@ -2,21 +2,19 @@
 
 from datetime import date
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select
 
 from app.core.errors import AppError
+from app.db.base import utcnow
 from app.models import Meeting
 from app.models.projects import (
-    FactChange,
     MeetingProject,
     ProjectEvent,
     ProjectFact,
-    ProjectReview,
     ProjectTask,
-    TaskChange,
 )
-from app.schemas.projects import ConclusionOut, EventOut, ProjectMeeting, TaskPayload
-from .project_store import entity_out, invalid, refs_with_meetings
+from app.schemas.projects import ConclusionOut, EventOut, ProjectMeeting, TaskOut, TaskPayload
+from .project_store import invalid, refs_with_meetings
 
 TASK_ORDER = {"in_progress": 0, "done": 1, "todo": 2, "cancelled": 3}
 MODELS = {"task": ProjectTask, "conclusion": ProjectFact}
@@ -152,13 +150,10 @@ def get_entity(session, project, kind, eid, *, allow_deleted=False):
 
 
 def public(session, kind, entity):
-    if kind == "task":
-        return entity_out(session, kind, entity)
     meeting = session.get(Meeting, entity.last_source_meeting_id) if entity.last_source_meeting_id else None
-    return ConclusionOut(
+    common = dict(
         id=entity.id,
         project_id=entity.project_id,
-        conclusion_code=code(kind, entity),
         **values(kind, entity),
         revision_no=entity.revision_no,
         created_at=entity.created_at,
@@ -167,6 +162,9 @@ def public(session, kind, entity):
         last_source_meeting_title=meeting.title if meeting else None,
         last_source_meeting_deleted=bool(meeting and meeting.deleted),
     )
+    if kind == "task":
+        return TaskOut(**common, task_code=entity.task_code, origin_minutes_item_id=entity.origin_minutes_item_id)
+    return ConclusionOut(**common, conclusion_code=code(kind, entity))
 
 
 def list_entities(session, pid, kind):
@@ -243,9 +241,10 @@ def link(session, project, meeting, source):
     row = session.scalar(select(MeetingProject).filter_by(project_id=project.id, meeting_id=meeting.id))
     if row and row.relation_source == "confirmed":
         return False
-    from .project_store import link_project
-
-    link_project(session, meeting.id, project.id)
+    if not row:
+        row = MeetingProject(project_id=project.id, meeting_id=meeting.id)
+        session.add(row)
+    row.relation_source, row.confirmed_at = "confirmed", utcnow()
     meeting_event(session, project, meeting, "add_meeting", source)
     return True
 
@@ -289,19 +288,6 @@ def withdraw(session, project, events):
         eid = getattr(event, kind + "_id")
         targets.setdefault((kind, eid), set()).add(event.source_minutes_item_id)
         event.active = False
-        change = TaskChange if kind == "task" else FactChange
-        old_target = change.target_task_id if kind == "task" else change.target_fact_id
-        reviews = select(ProjectReview.id).filter_by(project_id=project.id, meeting_id=event.meeting_id)
-        session.execute(
-            update(change)
-            .where(
-                change.review_id.in_(reviews),
-                old_target == eid,
-                change.source_minutes_item_id == event.source_minutes_item_id,
-                change.status == "applied",
-            )
-            .values(status="withdrawn")
-        )
     session.flush()
     result = []
     for (kind, eid), sources in targets.items():

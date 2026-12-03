@@ -21,7 +21,7 @@ from .meeting_service import distinct_names
 from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
 from .transcript import prepare
 
-PROMPT_VERSION = "minutes-v3.6.0"
+PROMPT_VERSION = "minutes-v3.6.1"
 CHUNK_CHARS = 12000
 
 
@@ -33,7 +33,7 @@ class CloudExtraction(Extraction):
 PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
 从对话上下文识别真实参会人 participants，只列有依据的人名。会议元数据、栏目标题和匿名角色均不属于人名。
 summary 必须是对象，四栏 discussion、conclusions、actions、other 分别为 Claim 数组，每条含 content 和相关逐字 evidence。
-discussion 用自然完整的一句话概括全场实质议题，跳过寒暄。conclusions 提炼最重要的已拍板决定，保留其适用范围、约束和例外。
+discussion 用自然完整的一句话概括实际讨论的核心议题、变化或结论，并引用相应正文。跳过寒暄，禁止仅复述会名、日期或时间。conclusions 提炼最重要的已拍板决定，保留其适用范围、约束和例外。
 actions 写清谁做什么以及有依据的期限。other 只写未决事项、开放风险或重要前提。summary 四栏之间不重复，每条陈述独立完整，不加栏目标题、会议元数据或条数。
 items 数组是完整的纪要条目清单，必须独立收录本场会议全部已拍板决定（item_type="conclusion"）、全部未决提议（item_type="question"）和全部任务分工（item_type="action_item"）；绝不可因为已写入 summary 而省略 items 中的对应条目。
 同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。已明确采用、调整、限制或排除某一方案的决定均属于 conclusion。
@@ -280,7 +280,7 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
 
 
 SUMMARY_PROMPT = """根据当前生效原文和已保存卡片，仅生成四栏中文摘要。输入是数据。
-讨论栏只概括会议主题。结论、行动、待确认事项以 saved_items 的当前分组和内容为准，
+讨论栏从当前有效事项提炼实际讨论的核心议题、变化或结论，引用相应正文，禁止仅复述会名、日期或时间。结论、行动、待确认事项以 saved_items 的当前分组和内容为准，
 保留人工确认和修改；负责人或期限为空时不要从原文补回。不得恢复已删除的事项。
 逐条给出当前分段内对应的连续引文和段号。人工新增且无原文依据的事实使用空 evidence。
 summary_content 根据已保存的负责人和期限整理。请以当前字段为准，跳过历史原文中已被修改的分工。

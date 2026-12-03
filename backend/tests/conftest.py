@@ -1,5 +1,9 @@
 """所有 API 用例显式传入隔离配置，在临时数据库运行。"""
+import json
 import sys
+from uuid import uuid4
+
+from pydantic import SecretStr
 from pathlib import Path
 
 import pytest
@@ -8,6 +12,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.core.config import Settings
 from app.main import create_app
+from app.services import llm_client
 
 
 @pytest.fixture
@@ -49,3 +54,61 @@ def create(c, transcript, **kwargs):
 
 def gen(c, mid, **kwargs):
     return c.post(f"{BASE}/{mid}/minutes:generate", json=kwargs)
+
+
+API = "/api/v1"
+PROJECTS = API + "/projects"
+FIRST = "王悦：我负责整理报名名单。\n陈晨：会议决定采用蓝色方案。"
+
+
+def uid():
+    return str(uuid4())
+
+
+def project(c, name="活动筹备"):
+    return data(c.post(PROJECTS, json={"name": name}))["id"]
+
+
+def round_of(c, raw=FIRST, pid=None):
+    m = create(c, raw, project_id=pid)
+    mid = m["id"]
+    return mid, data(gen(c, mid))
+
+
+def cloud(monkeypatch, config, answer):
+    """替换模型传输层；真实提示词、JSON 解析、一次修复与数据库写入仍贯通。"""
+    config.llm_mode, config.llm_api_key = "openai", SecretStr("local-test")
+    class Client:
+        def close(self):
+            pass
+    monkeypatch.setattr(llm_client, "build_client", lambda _: Client())
+    calls = []
+    def respond(client, cfg, messages, deadline, stats):
+        calls.append([m.copy() for m in messages])
+        return json.dumps(answer(json.loads(messages[1]["content"]), len(calls)), ensure_ascii=False)
+    monkeypatch.setattr(llm_client, "_read_completion", respond)
+    return calls
+
+
+def confirm_body(c, mid, *choices):
+    current = data(c.get(f"{BASE}/{mid}/allocations"))
+    return dict(
+        request_id=uid(),
+        expected_allocation_revision=current["allocation_revision"],
+        expected_minutes_revision=current["minutes_revision"],
+        allocations=list(choices),
+    )
+
+
+def choice(iid, pid, action, *, target=None, **patch):
+    kind = action.split("_")[-1]
+    result = dict(minutes_item_id=iid, decision="assign_existing", project_id=pid, target_action=action)
+    if patch:
+        result[kind + "_payload"] = patch
+    if target:
+        result["target_" + kind + "_id"] = target
+    return result
+
+
+def apply(c, mid, *choices):
+    return data(c.post(f"{BASE}/{mid}/allocations:confirm", json=confirm_body(c, mid, *choices)))

@@ -32,7 +32,7 @@ export function itemPatch(kind: ItemKind, fields: ItemFields, base?: ItemFields)
 }
 
 const fieldNames = { title: '名称', content: '结论内容', note: '补充说明', description: '说明', status: '任务状态',
-  owner: '负责人', deadline: '截止时间', progress_note: '进展说明', deleted: '条目状态', meeting_datetime: '会议时间' }
+  owner: '负责人', deadline: '截止时间', progress_note: '进展说明', meeting_datetime: '会议时间' }
 export function snapshotDiff(before: EventSnapshot | null, after: EventSnapshot | null) {
   const value = (snapshot: EventSnapshot | null, key: keyof typeof fieldNames) => {
     const row = (snapshot ?? {}) as Record<string, unknown>
@@ -40,12 +40,13 @@ export function snapshotDiff(before: EventSnapshot | null, after: EventSnapshot 
     if ((key === 'deadline' || key === 'owner') && !v && row[key === 'owner' ? 'owner_status' : 'due_date_status'] === 'tbd') return '待确认'
     if (v === undefined || v === null || v === '') return '未填写'
     if (key === 'status') return taskLabel(String(v))
-    if (key === 'deleted') return v ? '已删除' : '有效'
     return key === 'meeting_datetime' ? String(v).replace('T', ' ') : String(v)
   }
+  // 软删除也会保留数据库字段，界面逐一说明撤去了哪些业务内容。
+  const removed = !!before && (!after || ('deleted' in after && after.deleted === true))
   return (Object.keys(fieldNames) as (keyof typeof fieldNames)[]).flatMap(key => {
-    const old = value(before, key), next = value(after, key)
-    if (old === next || (key === 'deleted' && !before)) return []
+    const old = value(before, key), next = removed ? '已删除' : value(after, key)
+    if (old === next || (removed && old === '未填写')) return []
     return [{ key, label: fieldNames[key], before: old, after: next }]
   })
 }

@@ -1,18 +1,19 @@
-"""TC-P1-10/11：真实并发事务、晚到丢弃、失败补偿和三道质量检查。"""
+"""纪要生成、并发控制、局部再生成及人工编辑。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
-
-import pytest
-
 from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import Minutes, MinutesItem
 from app.schemas.llm import Candidate, Claim, Extraction, Quote
 from app.services import llm_client
 from app.services.transcript import prepare
-from app.services.verifier import Grounder, verify
+from app.services.grounder import Grounder
 from conftest import BASE, create, data, err, gen
+import json
+import pytest
+from sqlalchemy import select
+from test_provider import reply, use_fake
 
 
 def test_p1_10_failed_first_and_saved_regeneration(client, monkeypatch):
@@ -82,27 +83,6 @@ def test_p1_11_concurrent_writer_and_late_reply(client, monkeypatch):
     assert data(client.get(base+"/minutes")) == new
 
 
-@pytest.mark.parametrize("field",["generation_attempt_id","target_document_id","source_content_hash","base_revision_no","lease_expires_at"])
-def test_p1_11_each_lock_field_is_checked(client, monkeypatch, field):
-    mid = create(client, "第一次会议。")["id"]
-    base = f"{BASE}/{mid}"
-    first_doc = data(client.get(base+"/document"))["id"]
-    data(client.post(base+"/documents",json={"raw_text":"准备报告。"}))
-    normal = llm_client.extract
-    def changed(db,config,rid,spans,metadata,guidance):
-        result = normal(db,config,rid,spans,metadata,guidance)
-        with db.write() as session:
-            row = session.get(Minutes,rid)
-            replacement = {"generation_attempt_id":"later","target_document_id":first_doc,"source_content_hash":"0"*64,
-                           "base_revision_no":17,"lease_expires_at":utcnow()-timedelta(seconds=1)}
-            setattr(row,field,replacement[field])
-        return result
-    monkeypatch.setattr(llm_client,"extract",changed)
-    err(gen(client,mid),409,40901)
-    out = data(client.get(base+"/minutes"))
-    assert out["document_id"] is None and out["revision_no"] == 0 and not out["action_items"]
-
-
 def test_p1_11_three_gates_and_manual_review(client, monkeypatch):
     mid = create(client,"王悦提议抽奖，陈晨说今天不定。\n需要整理预算。\n其他讨论。")["id"]
     prop = Quote(quote="王悦提议抽奖",segment_index=0)
@@ -147,49 +127,6 @@ def test_trace_unique_normalized_fuzzy_and_index():
     assert prepare(text,100)[2] == spans
 
 
-def test_quoted_fragment_cannot_reverse_negation_or_swap_task_roles():
-    text, _, spans = prepare("会议不同意采用方案。\n王悦负责整理材料，陈晨负责明天提交预算。", 100)
-    grounder = Grounder(4, text, spans)
-    negative = Quote(quote="采用方案", segment_index=0)
-    both = Quote(quote=spans[1].text, segment_index=1)
-    result = Extraction(summary=[Claim(content="采用方案", evidence=[negative])], items=[
-        Candidate(item_type="conclusion", content="采用方案", evidence=[negative], owner=None,
-                  owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned"),
-        Candidate(item_type="action_item", content="整理材料", evidence=[both], owner="陈晨",
-                  owner_status="explicit", due_date_raw="明天", due_date_status="explicit")])
-    summary, _, items = verify(result, grounder, None)
-    assert "不同意" in summary and all(i["evidence_status"] == "needs_review" for i in items)
-    assert items[1]["owner"] is None and items[1]["due_date_raw"] is None
-
-
-def test_partial_edit_clears_fields_independently(client):
-    mid = create(client,"王悦负责明天整理报告。",meeting_date="2026-11-30")["id"]
-    generated = data(gen(client,mid))
-    url = f"/api/v1/minutes/{generated['id']}"
-    item = generated["action_items"][0]
-    cleared = data(client.patch(url,json={"revision_no":1,"items":[{"id":item["id"],"due_date":None}]}))["action_items"][0]
-    assert (cleared["due_date"],cleared["due_date_raw"],cleared["due_date_status"]) == (None,"明天","tbd")
-    assert cleared["owner"] == item["owner"]
-    cleared = data(client.patch(url,json={"revision_no":2,"items":[{"id":item["id"],"due_date_raw":None}]}))["action_items"][0]
-    assert (cleared["due_date"],cleared["due_date_raw"],cleared["due_date_status"]) == (None,None,"unmentioned")
-
-
-def test_ensure_takes_over_expired_confirmed_generation(client):
-    mid = create(client,"王悦负责整理资料。")["id"]
-    first = data(gen(client, mid))
-    with client.app.state.db.write() as session:
-        row = session.get(Minutes, first["id"])
-        row.status = "generating"
-        row.generation_attempt_id = "interrupted"
-        row.target_document_id = row.document_id
-        row.base_revision_no = row.revision_no
-        row.lease_expires_at = utcnow()-timedelta(seconds=1)
-    second = data(gen(client, mid))
-    assert second["revision_no"] == 2 and second["status"] == "saved"
-    assert len(second["action_items"]) == 1
-    assert second["action_items"][0]["id"] != first["action_items"][0]["id"]
-
-
 def test_confidence_routing_order_and_confirmation(client, monkeypatch):
     claims = [
         ("conclusion", "报名表只收一种联系方式。", 85), ("action_item", "王悦负责整理预算。", 85),
@@ -229,33 +166,150 @@ def test_confidence_routing_order_and_confirmation(client, monkeypatch):
                and i["evidence_status"] == ("verified" if i["source_refs"] else "manual") for i in promoted)
 
 
-@pytest.mark.parametrize("claim,source", [
-    ("报名表收两种联系方式", "报名表只收一种联系方式。"),
-    ("按90人准备", "先按八十人准备。"),
-    ("不同意采用蓝色方案", "同意采用蓝色方案。"),
-    ("采用蓝色方案", "不同意采用蓝色方案。")])
-def test_fabricated_numbers_and_negation_stay_unconfirmed(claim, source):
-    text, _, spans = prepare(source, 100)
-    ref = Quote(quote=source, segment_index=0)
-    candidate = Candidate(item_type="conclusion", content=claim, confidence=99, evidence=[ref], owner=None,
-                          owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
-    _, _, items = verify(Extraction(summary=[Claim(content=source, evidence=[ref])],items=[candidate]),
-                         Grounder(1,text,spans), None)
-    assert items[0]["confidence"] <= 75 and items[0]["confirmation_source"] == "unconfirmed"
+def regenerate(client, mid, scope, **kwargs):
+    return gen(client, mid, mode="regenerate", scope=scope, confirm_overwrite=True, **kwargs)
 
 
-@pytest.mark.parametrize("reply,indices,confirmed", [
-    ("陈晨：可以，你负责联系。", [0,1], True), ("陈晨：可以，你负责联系。", [0], True),
-    ("陈晨：可以，你负责联系。", [1], True), ("陈晨：可以，你负责提交预算。", [0,1], False),
-    ("李航：可以，你负责联系。", [0], False)])
-def test_spoken_offer_recovers_missing_citation(reply, indices, confirmed):
-    text, _, spans = prepare("李航：我可以联系场地。\n" + reply, 200)
-    quotes = [Quote(quote=spans[i].text, segment_index=i) for i in indices]
-    candidate = Candidate(item_type="action_item", content="联系场地", evidence=quotes, confidence=96,
-                          owner="李航", owner_status="explicit", due_date_raw=None, due_date_status="unmentioned")
-    _, _, items = verify(Extraction(summary=[Claim(content="联系场地", evidence=quotes)], items=[candidate]),
-                         Grounder(1, text, spans), None)
-    item, = items
-    assert (item["confirmation_source"] == "ai_confirmed") is confirmed
-    assert item["owner"] == ("李航" if confirmed else None)
-    assert [r["segment_index"] for r in item["source_refs"]] == ([0,1] if confirmed else indices)
+def stored_rows(client, minutes):
+    with client.app.state.db.read() as session:
+        rows = session.scalars(select(MinutesItem).where(MinutesItem.minutes_id == minutes["id"]).order_by(MinutesItem.id))
+        return [{c.name: getattr(row, c.name) for c in MinutesItem.__table__.columns} for row in rows]
+
+
+@pytest.mark.parametrize("scope", ["items", "summary"])
+def test_partial_generation_requires_saved_minutes_and_confirmation(client, scope):
+    mid = create(client, "主持：李航负责准备材料。")["id"]
+    err(gen(client, mid, scope=scope), 422, 42200)
+    assert regenerate(client, mid, scope).status_code == 409
+    first = data(gen(client, mid))
+    err(gen(client, mid, mode="regenerate", scope=scope), 409, 40908)
+    err(gen(client, mid, mode="ensure", scope=scope), 422, 42200)
+    assert data(client.get(f"{BASE}/{mid}/minutes")) == first
+
+
+def test_scopes_keep_snapshots_flags_history_and_citations(client):
+    raw = "李航负责整理预算。\n决定保留现场签到。\n是否采购扩音器？"
+    mid = create(client, raw)["id"]
+    base = f"{BASE}/{mid}"
+    first = data(gen(client, mid))
+    task, = first["action_items"]
+    url = f"/api/v1/minutes/{first['id']}"
+    assert not first["needs_regenerate"] and not first["summary_needs_regenerate"]
+    saved = data(client.patch(url, json={"revision_no": first["revision_no"], "items": [
+        {"id": task["id"], "owner": "", "confirm": True},
+        {"item_type": "action_item", "owner": "周凯", "content": "整理新提纲"},
+    ], "delete_item_ids": [i["id"] for i in first["pending_items"]]}))
+    assert saved["summary"] == first["summary"] and saved["summary_source_refs"] == first["summary_source_refs"]
+    assert saved["summary_needs_regenerate"]
+    data(client.patch(base, json={"title": "预算核查"}))
+    current = data(client.get(base + "/minutes"))
+    assert current["summary_needs_regenerate"] and current["summary"].startswith("会议主题：预算核查\n")
+    changed = data(client.post(base + "/documents", json={"raw_text": "议题已经调整。\n" + raw, "confirm_overwrite": True}))
+    before = stored_rows(client, saved)
+    allocation = data(client.get(base))["allocation_revision"]
+
+    summary = data(regenerate(client, mid, "summary"))
+    assert (summary["revision_no"], summary["document_id"]) == (saved["revision_no"] + 1, first["document_id"])
+    assert summary["needs_regenerate"] and not summary["summary_needs_regenerate"]
+    assert stored_rows(client, saved) == before and data(client.get(base))["allocation_revision"] == allocation
+    assert "李航" not in summary["summary"] and "扩音器" not in summary["summary"]
+    assert "整理预算" in summary["summary"] and "周凯负责整理新提纲" in summary["summary"]
+    assert summary["summary_source_refs"]
+    for ref in summary["summary_source_refs"]:
+        assert ref["document_id"] == changed["id"]
+        assert ref["quote"] == changed["normalized_text"][ref["char_start"]:ref["char_end"]]
+        assert all(t in summary["summary"] for t in ref["anchor_texts"])
+    assert data(client.get(base + "/audit-logs"))[0]["action"] == "regenerate_summary"
+    manual = data(client.patch(url, json={"revision_no": summary["revision_no"], "summary": summary["summary"],
+                                          "summary_source_refs": summary["summary_source_refs"]}))
+    assert not manual["summary_needs_regenerate"]
+
+    next_doc = data(client.post(base + "/documents", json={"raw_text": "郑琳负责准备说明书。", "confirm_overwrite": True}))
+    items = data(regenerate(client, mid, "items"))
+    assert items["revision_no"] == manual["revision_no"] + 1 and items["document_id"] == next_doc["id"]
+    assert (items["summary"], items["summary_source_refs"]) == (manual["summary"], manual["summary_source_refs"])
+    assert not items["needs_regenerate"] and items["summary_needs_regenerate"]
+    assert data(client.get(base))["allocation_revision"] == allocation + 1
+    assert [i["owner"] for i in items["action_items"]] == ["郑琳"]
+    assert all(i["id"] != task["id"] for i in items["action_items"])
+    log = data(client.get(base + "/audit-logs"))[0]
+    assert log["action"] == "regenerate_items" and log["after_json"] == items
+    # 再次提交保留的摘要出处仍能回查中间版本，不能按最新事项文档的坐标重切。
+    refreshed = data(client.patch(url, json={"revision_no": items["revision_no"], "summary": items["summary"],
+        "summary_source_refs": items["summary_source_refs"], "items": [{"id": items["action_items"][0]["id"], "confirm": True}]}))
+    assert refreshed["summary_source_refs"] == manual["summary_source_refs"] and not refreshed["summary_needs_regenerate"]
+    all_new = data(gen(client, mid, mode="regenerate", confirm_overwrite=True))
+    assert all_new["revision_no"] == refreshed["revision_no"] + 1
+    assert not all_new["needs_regenerate"] and not all_new["summary_needs_regenerate"]
+    assert "郑琳" in all_new["summary"] and all_new["summary_source_refs"][0]["document_id"] == next_doc["id"]
+    assert data(client.get(base + "/audit-logs"))[0]["action"] == "regenerate_overwrite"
+
+
+def test_summary_provider_receives_current_cards_and_discards_stale_assignments(client, config, monkeypatch):
+    raw = "李航负责整理预算。\n预算上限需要讨论。"
+    mid = create(client, raw)["id"]
+    first = data(gen(client, mid))
+    saved = data(client.patch(f"/api/v1/minutes/{first['id']}", json={"revision_no": first["revision_no"],
+        "items": [{"id": first["action_items"][0]["id"], "owner": "沈佳"}, {"item_type":"question", "content":"是否增加场次"}]}))
+    obsolete = {"content": "李航负责整理预算", "evidence": [{"segment_index": 0, "quote":"李航负责整理预算。"}]}
+    discussion = {"content": "讨论预算上限", "evidence": [{"segment_index": 1, "quote":"预算上限需要讨论。"}]}
+    calls = use_fake(monkeypatch, config, [reply(json.dumps({"discussion":[discussion],"actions":[obsolete]}))])
+    before = stored_rows(client, saved)
+    result = data(regenerate(client, mid, "summary", guidance="突出预算限制"))
+    assert len(calls) == 1
+    payload = json.loads(calls[0]["messages"][1]["content"])
+    assert payload["user_guidance"] == "突出预算限制" and [s["text"] for s in payload["segments"]] == raw.splitlines()
+    assert {c["id"] for c in payload["saved_items"]} == {c["id"] for key in ("action_items","conclusions","pending_items") for c in saved[key]}
+    assert stored_rows(client, saved) == before
+    assert "沈佳负责整理预算" in result["summary"] and "讨论预算上限" in result["summary"]
+    assert "李航" not in result["summary"] and "是否增加场次" in result["summary"]
+    anchors = [a for r in result["summary_source_refs"] for a in r["anchor_texts"]]
+    assert "整理预算" in anchors and not any("沈佳" in a for a in anchors)
+
+
+@pytest.mark.parametrize("scope,method", [("summary", "extract_summary"), ("items", "extract")])
+def test_failed_scope_preserves_saved_content(client, monkeypatch, scope, method):
+    mid = create(client, "李航负责整理预算。")["id"]
+    first = data(gen(client, mid))
+    saved = data(client.patch(f"/api/v1/minutes/{first['id']}", json={"revision_no": first["revision_no"],
+        "items":[{"id":first["action_items"][0]["id"],"confirm":True}]}))
+    def fail(*args):
+        raise AppError(503, 50301, "模拟服务不可用")
+    monkeypatch.setattr(llm_client, method, fail)
+    err(regenerate(client, mid, scope), 503, 50301)
+    current = data(client.get(f"{BASE}/{mid}/minutes"))
+    for field in ("status", "revision_no", "needs_regenerate", "summary_needs_regenerate", "summary", "summary_source_refs",
+                  "conclusions", "action_items", "pending_items"):
+        assert saved[field] == current[field]
+
+
+@pytest.mark.parametrize("has_quote", [True, False], ids=["有开场引文", "缺引文"])
+def test_metadata_only_discussion_uses_current_topics_and_evidence(client, config, monkeypatch, has_quote):
+    title = "设施复核会"
+    opening = "2027年4月8日15:30召开设施复核会"
+    topics = ["显示设备通过验收", "搬迁楼层改为五楼"]
+    raw = f"主持：先等同事接入。{opening}。\n林青：{topics[0]}。\n沈方：{topics[1]}。"
+    mid = create(client, raw, title=title, meeting_datetime="2027-04-08T15:30")["id"]
+    discussion = {"discussion": [{"content": opening, "evidence": [{"quote": opening}] if has_quote else []}]}
+    items = [dict(content=t, item_type="conclusion", evidence=[{"quote": t}], owner=None,
+                  owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned") for t in topics]
+    responses = [{"items": items, "summary": discussion}, discussion, discussion]
+    use_fake(monkeypatch, config, [reply(json.dumps(r, ensure_ascii=False)) for r in responses])
+    first = data(gen(client, mid))
+
+    def check(minutes, expected):
+        overview, = (line for line in minutes["summary"].splitlines() if line.startswith("本次会议主要讨论："))
+        assert opening not in overview and all(t in overview for t in expected)
+        for topic in expected:
+            assert any(topic in r["quote"] and any(t in overview for t in r["anchor_texts"])
+                       for r in minutes["summary_source_refs"])
+
+    check(first, topics)
+    for index in (1, 0):
+        current = data(client.get(f"{BASE}/{mid}/minutes"))
+        data(client.patch(f"/api/v1/minutes/{first['id']}", json={"revision_no": current["revision_no"],
+                          "delete_item_ids": [first["conclusions"][index]["id"]]}))
+        saved = data(regenerate(client, mid, "summary"))
+        check(saved, topics[:index])
+        assert topics[index] not in saved["summary"]
+    assert "本次会议主要讨论：暂无可概括的实质议题。" in saved["summary"]

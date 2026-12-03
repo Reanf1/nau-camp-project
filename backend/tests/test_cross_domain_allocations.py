@@ -1,13 +1,8 @@
 """使用新编研发和设备运维会议，从原文、归属建议到撤回均通过公开 API。"""
 
-from uuid import uuid4
-
 import pytest
-from sqlalchemy import select
 
-from app.models.projects import MeetingItemAllocation
-from conftest import BASE, data, gen
-from test_stage2_projects import PROJECTS, cloud
+from conftest import BASE, PROJECTS, choice, cloud, data, gen, uid
 
 
 def minutes(c, title, clock, raw):
@@ -28,27 +23,11 @@ def accept(c, mid, result, *, task_title=None):
         patch = row["proposed_payload"].copy()
         if task_title and action == "create_task":
             patch["title"] = task_title
-        choice = dict(
-            minutes_item_id=row["minutes_item_id"],
-            decision="assign_existing",
-            project_id=row["project_id"],
-            target_action=action,
-            **{kind + "_payload": patch},
-        )
-        if action.startswith("update_"):
-            choice["target_" + kind + "_id"] = row["target_" + kind + "_id"]
-        choices.append(choice)
-    return data(
-        c.post(
-            f"{BASE}/{mid}/allocations:confirm",
-            json={
-                "request_id": str(uuid4()),
-                "allocations": choices,
-                "expected_minutes_revision": result["minutes_revision"],
-                "expected_allocation_revision": result["allocation_revision"],
-            },
-        )
-    )
+        choices.append(choice(row["minutes_item_id"], row["project_id"], action,
+                              target=row["target_" + kind + "_id"], **patch))
+    body = dict(request_id=uid(), allocations=choices, expected_minutes_revision=result["minutes_revision"],
+                expected_allocation_revision=result["allocation_revision"])
+    return data(c.post(f"{BASE}/{mid}/allocations:confirm", json=body))
 
 
 @pytest.mark.parametrize("use_model", [False, True], ids=["maintenance-offline", "release-model-protocol"])
@@ -80,36 +59,17 @@ def test_cross_domain_meeting_lifecycle(client, config, monkeypatch, use_model):
             decisions = []
             for item in ctx["items"]:
                 assert item["quotes"] and any(q in plan + outcome for q in item["quotes"])
+                row = dict(minutes_item_id=item["id"], project_id=chosen["id"])
                 if chosen["tasks"]:
                     (task,) = chosen["tasks"]
                     assert task["title"] == subject and task["status"] == "todo"
-                    decisions.append(
-                        dict(
-                            minutes_item_id=item["id"],
-                            project_id=chosen["id"],
-                            target_action="update_task",
-                            target_task_id=task["id"],
-                            proposed_payload={"status": "done", "progress_note": item["content"]},
-                        )
-                    )
+                    row.update(target_action="update_task", target_task_id=task["id"],
+                               proposed_payload={"status": "done", "progress_note": item["content"]})
                 elif item["item_type"] == "action_item":
-                    decisions.append(
-                        dict(
-                            minutes_item_id=item["id"],
-                            project_id=chosen["id"],
-                            target_action="create_task",
-                            proposed_payload={"title": subject},
-                        )
-                    )
+                    row.update(target_action="create_task", proposed_payload={"title": subject})
                 else:
-                    decisions.append(
-                        dict(
-                            minutes_item_id=item["id"],
-                            project_id=chosen["id"],
-                            target_action="create_conclusion",
-                            proposed_payload={"content": item["content"]},
-                        )
-                    )
+                    row.update(target_action="create_conclusion", proposed_payload={"content": item["content"]})
+                decisions.append(row)
             return {"allocations": decisions}
 
         calls = cloud(monkeypatch, config, answer)
@@ -176,47 +136,17 @@ def test_model_new_project_requires_a_sourced_name(client, config, monkeypatch, 
     name = "脉冲计量溯源"
     text = "会议决定独立启动脉冲计量溯源项目。" if explicit else "会议决定维持现用规程。"
     mid, _ = minutes(client, name, "2027-05-03T11:04", "顾朗：" + text)
-    cloud(
-        monkeypatch,
-        config,
-        lambda ctx, n: {
-            "allocations": [
-                dict(
-                    minutes_item_id=ctx["items"][0]["id"],
-                    proposed_new_project_name=name,
-                    draft_key="metrology",
-                    target_action="create_conclusion",
-                    proposed_payload={"content": text},
-                )
-            ]
-        },
-    )
+    def model(ctx, _):
+        row = dict(minutes_item_id=ctx["items"][0]["id"], proposed_new_project_name=name, draft_key="metrology",
+                   target_action="create_conclusion", proposed_payload={"content": text})
+        return {"allocations": [row]}
+
+    cloud(monkeypatch, config, model)
     (rec,) = suggest(client, mid)["allocations"]
     assert rec["proposed_new_project_name"] == (name if explicit else None)
     assert rec["draft_key"] == ("metrology" if explicit else None)
     assert rec["target_action"] == ("create_conclusion" if explicit else None)
     assert not data(client.get(PROJECTS))
-
-
-def test_get_ignores_persisted_recommendation_on_confirmed_row(client):
-    pid = data(client.post(PROJECTS, json={"name": "窑炉余热回收"}))["id"]
-    mid, _ = minutes(client, "工艺评审", "2027-05-06T12:25", "童川：我负责窑炉余热回收的旁路核验。")
-    (saved,) = accept(client, mid, suggest(client, mid))["allocations"]
-    with client.app.state.db.write() as session:
-        row = session.scalar(select(MeetingItemAllocation).filter_by(meeting_id=mid))
-        # 模拟升级前写进数据库、现已过时的模型推荐。
-        row.suggestion = {
-            **saved,
-            "project_id": None,
-            "proposed_new_project_name": "已撤销的研究方向",
-            "draft_key": "obsolete",
-        }
-    (actual,) = data(client.get(f"{BASE}/{mid}/allocations"))["allocations"]
-    assert actual["suggestion"] is None and actual["project_id"] == pid
-    assert (
-        actual["target_task_id"] == saved["applied_task_id"]
-        and actual["proposed_payload"] == saved["proposed_payload"]
-    )
 
 
 def test_measurements_and_negation_are_grounded_without_industry_vocabulary():

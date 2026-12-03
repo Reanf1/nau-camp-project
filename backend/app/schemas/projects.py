@@ -3,7 +3,9 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, StringConstraints, model_validator
+
+from pydantic.json_schema import SkipJsonSchema
 
 from .api import Input, Out, Presence, ProofFields, LinkedProjectSummary, ProjectRef, Timed, Title, MeetingTime, UtcTime
 
@@ -18,8 +20,6 @@ RequestId = Annotated[str, AfterValidator(canonical_uuid)]
 DraftKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 TaskStatus = Literal["todo", "in_progress", "done", "cancelled"]
-FactStatus = Literal["active", "resolved", "conflict", "archived"]
-FactType = Literal["arrangement", "metric", "risk", "scope"]
 
 
 class ProjectCreate(Input):
@@ -28,8 +28,8 @@ class ProjectCreate(Input):
 
 
 class ProjectEdit(Input):
-    name: Title | None = None
-    description: str | None = None
+    name: Title | SkipJsonSchema[None] = None
+    description: str | SkipJsonSchema[None] = None
 
     @model_validator(mode="after")
     def provided(self):
@@ -157,16 +157,7 @@ class AllocationsOut(Out):
     allocations: list[AllocationOut]
 
 
-class FactPayload(Input):
-    title: Title | None = None
-    fact_type: FactType | None = None
-    metric_key: str | None = Field(None, max_length=128)
-    current_value: str | None = None
-    status: FactStatus | None = None
-    conflict_notes: str | None = None
-
-
-class EntityOut(Timed):
+class TaskOut(Timed):
     id: int
     project_id: int
     title: str
@@ -175,9 +166,6 @@ class EntityOut(Timed):
     last_source_meeting_id: int | None
     last_source_meeting_title: str | None
     last_source_meeting_deleted: bool
-
-
-class TaskOut(EntityOut):
     deleted: bool = False
     task_code: str
     description: str | None
@@ -189,126 +177,6 @@ class TaskOut(EntityOut):
     due_date_status: Presence
     due_time_display: str | None
     progress_note: str | None
-
-
-class FactOut(EntityOut):
-    fact_code: str
-    fact_type: FactType
-    metric_key: str | None
-    current_value: str
-    status: FactStatus
-    conflict_notes: str | None
-
-
-class Suggestion(Input):
-    source_minutes_item_id: int
-    evidence_ids: list[int]
-    change_reason: Reason
-
-
-class TaskSuggestion(Suggestion):
-    change_type: Literal["create", "progress_update", "complete", "modify", "cancel"]
-    target_task_id: int | None = None
-    candidate_ids: list[int] = Field(default_factory=list)
-    proposed_payload: TaskPayload
-
-
-class FactSuggestion(Suggestion):
-    risk_fully_resolved: bool | None = None
-    change_type: Literal["create", "update", "resolve", "mark_conflict", "archive"]
-    target_fact_id: int | None = None
-    candidate_ids: list[int] = Field(default_factory=list)
-    proposed_payload: FactPayload
-
-
-class Proposals(Input):
-    task_changes: list[TaskSuggestion]
-    fact_changes: list[FactSuggestion]
-
-
-class ChangeOut(Out):
-    id: int
-    entity_type: Literal["task", "fact"]
-    review_id: int | None
-    project_id: int
-    ordinal: int
-    source_minutes_item_id: int | None
-    source_refs: list[ProjectRef]
-    change_type: str
-    change_reason: str
-    proposed_payload: dict
-    candidates_json: list[dict]
-    needs_target_selection: bool
-    target_task_id: int | None = None
-    target_fact_id: int | None = None
-    before_snapshot: dict | None
-    after_snapshot: dict | None
-    status: str
-    resolved_at: UtcTime | None
-
-
-class ReviewOut(Out):
-    id: int
-    project_id: int
-    meeting_id: int
-    minutes_revision: int
-    allocation_revision: int
-    base_state_revision: int
-    expected_state_revision: int
-    status: str
-    task_changes: list[ChangeOut]
-    fact_changes: list[ChangeOut]
-
-
-class Decision(Input):
-    change_id: int
-    decision: Literal["apply_existing", "create_new", "reject"]
-
-
-class TaskDecision(Decision):
-    target_task_id: int | None = None
-    payload_override: TaskPayload | None = None
-
-
-class FactDecision(Decision):
-    target_fact_id: int | None = None
-    payload_override: FactPayload | None = None
-
-
-class Resolve(Input):
-    request_id: RequestId
-    task_decisions: list[TaskDecision] = Field(default_factory=list)
-    fact_decisions: list[FactDecision] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def nonempty(self):
-        if not (self.task_decisions or self.fact_decisions):
-            raise ValueError("请选择要处理的建议")
-        return self
-
-
-class Manual(Input):
-    request_id: RequestId
-    expected_state_revision: int
-    entity_type: Literal["task", "fact"]
-    target_id: int | None = None
-    payload: TaskPayload | FactPayload
-    change_reason: Reason
-
-    @model_validator(mode="after")
-    def typed_payload(self):
-        model = TaskPayload if self.entity_type == "task" else FactPayload
-        self.payload = model.model_validate(self.payload.model_dump(exclude_unset=True))
-        return self
-
-
-class Migrate(Input):
-    request_id: RequestId
-    target_project_id: int
-    expected_source_state_revision: int
-    expected_target_state_revision: int
-    expected_task_revision: int
-    change_reason: Reason
 
 
 class SpeechConfirm(ProofFields):
@@ -377,7 +245,7 @@ class EventOut(Out):
     id: int
     project_id: int
     action: EventAction
-    source_kind: Literal["meeting", "manual"]
+    source_kind: Literal["meeting", "manual", "system"]
     created_at: UtcTime
     target_type: Literal["task", "conclusion", "meeting"]
     target_id: int
@@ -397,12 +265,14 @@ class EventOut(Out):
 
 
 class TaskProgress(TaskPayload):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     id: int
     task_code: str
     steps: list[EventOut]
 
 
 class ConclusionProgress(ConclusionPayload):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     id: int
     conclusion_code: str
     steps: list[EventOut]

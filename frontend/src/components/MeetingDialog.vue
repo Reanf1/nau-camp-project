@@ -4,7 +4,7 @@ import { ApiError, errorText } from '../api/client'
 import { createMeeting, extractMeetingMetadata, updateMeeting } from '../api/stage1'
 import type { Meeting, MeetingFields } from '../types/stage1'
 import { askDraft } from '../utils/decisions'
-import { meetingParts, serverFieldErrors, validateMeeting, type FieldErrors } from '../utils/meetingForm'
+import { meetingParts, meetingTime, serverFieldErrors, validateMeeting, type FieldErrors } from '../utils/meetingForm'
 import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 import AudioProofreadPanel from './AudioProofreadPanel.vue'
 import AppDialog from './AppDialog.vue'
@@ -23,6 +23,15 @@ const errors = ref<FieldErrors>({}), failure = ref(''), saving = ref(false), ext
 const busy = computed(() => saving.value || extracting.value || source.value.reading || !!audioPanel.value?.busy)
 const actionsDisabled = computed(() => busy.value || (source.value.mode === 'audio' && !audioPanel.value?.ready))
 const notice = ref('')
+const extractedTime = ref<ReturnType<typeof meetingParts>>()
+function adoptTime() {
+  if (!extractedTime.value) return
+  const { meeting_date, meeting_hour } = extractedTime.value
+  if (meeting_date) { date.value = meeting_date; delete errors.value.meeting_date }
+  if (meeting_hour) { hour.value = meeting_hour; delete errors.value.meeting_hour }
+  extractedTime.value = undefined
+  notice.value = '已采用原文提取的会议时间。'
+}
 const fields = computed<MeetingFields>(() => ({
   title: title.value.trim(), meeting_date: date.value, meeting_hour: hour.value,
   participants: [...new Set(participants.value.split(/[、,，;；\n]/).map(name => name.trim()).filter(Boolean))],
@@ -35,11 +44,15 @@ const dirty = computed(() => initial ? Object.keys(changes.value).length > 0 :
 
 async function focusInvalid() {
   await nextTick()
-  fieldset.value?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
+  const fields = fieldset.value
+  if (!fields) return
+  const visible = (selector: string) => Array.from(fields.querySelectorAll<HTMLElement>(selector)).find(el => el.getClientRects().length)
+  visible('[aria-invalid="true"]')?.focus({ preventScroll: true })
+  visible('.field-error')?.scrollIntoView({ block: 'center' })
 }
 function clearSourceError() {
   delete errors.value.transcript
-  failure.value = ''; notice.value = ''
+  failure.value = ''; notice.value = ''; extractedTime.value = undefined
 }
 function editedSource() {
   // 三种输入都以当前可见的校对稿建会；录音额外携带绑定和校对信息。
@@ -54,25 +67,34 @@ async function extract() {
     const transcript = editedSource()
     if (!transcript) return
     const result = await extractMeetingMetadata({ raw_text: transcript.raw_text })
-    if (result.title) { title.value = result.title; delete errors.value.title }
-    if (result.meeting_date) { date.value = result.meeting_date; delete errors.value.meeting_date }
-    if (result.meeting_hour) { hour.value = result.meeting_hour; delete errors.value.meeting_hour }
+    if (!title.value.trim() && result.title) { title.value = result.title; delete errors.value.title }
+    const time = meetingParts(result)
+    // 日期和时分一起核对，避免把原文中的另一场会议时间拼入手填日期。
+    if ((date.value && time.meeting_date && date.value !== time.meeting_date) ||
+        (hour.value && time.meeting_hour && hour.value !== time.meeting_hour)) extractedTime.value = time
+    else {
+      if (!date.value && time.meeting_date) { date.value = time.meeting_date; delete errors.value.meeting_date }
+      if (!hour.value && time.meeting_hour) { hour.value = time.meeting_hour; delete errors.value.meeting_hour }
+    }
     // 原文改回匿名署名后撤回旧的自动名单，保留用户自行填写的姓名。
-    if (result.participants.length || participants.value === lastExtractedParticipants) {
+    if (!participants.value.trim() || participants.value === lastExtractedParticipants) {
       lastExtractedParticipants = result.participants.join('、')
       participants.value = lastExtractedParticipants
       delete errors.value.participants
     }
-    notice.value = '已提取，可继续修改'
+    notice.value = '已核对原文信息，可继续修改。'
   } catch (cause) {
     if (cause instanceof ApiError) failure.value = errorText(cause)
     else errors.value.transcript = errorText(cause)
-  } finally { extracting.value = false }
+  } finally {
+    extracting.value = false
+    if (errors.value.transcript) await focusInvalid()
+  }
 }
 
 async function submit(next: 'close' | 'open' | 'generate') {
   if (busy.value) return false
-  failure.value = ''; notice.value = ''
+  failure.value = ''; notice.value = ''; extractedTime.value = undefined
   errors.value = validateMeeting(fields.value)
   let transcript
   if (!initial) {
@@ -111,7 +133,7 @@ defineExpose({ dirty, busy, save: () => submit('close') })
 </script>
 
 <template>
-  <AppDialog :title="initial ? '编辑主题' : '新建会议'" :wide="!initial" @cancel="close">
+  <AppDialog :title="initial ? '编辑主题' : '新建会议'" :wide="!initial" :close-disabled="busy" @cancel="close">
     <fieldset ref="fieldset" :disabled="busy" class="meeting-fields">
       <fieldset>
         <label><span class="meeting-field-title">会议主题 <b class="required">*</b></span>
@@ -133,8 +155,12 @@ defineExpose({ dirty, busy, save: () => submit('close') })
         <template #audio><AudioProofreadPanel ref="audioPanel" /></template>
       </TranscriptInput>
     </fieldset>
-    <p v-if="notice" role="status" class="notice success">{{ notice }}</p>
-    <p v-if="failure" role="alert" class="notice error">{{ failure }}</p>
+    <template #feedback>
+      <p v-if="failure" role="alert" class="dialog-feedback notice error">{{ failure }}</p>
+      <p v-else-if="extractedTime" role="status" class="dialog-feedback notice amber">已保留所填会议时间。原文提取的时间为 {{ meetingTime(extractedTime) }}。
+        <button type="button" :disabled="busy" @click="adoptTime">采用提取时间</button></p>
+      <p v-else-if="notice" role="status" class="dialog-feedback notice success">{{ notice }}</p>
+    </template>
     <template #actions>
       <button :disabled="busy" @click="close">取消</button>
       <button v-if="initial" class="primary" :disabled="busy" @click="submit('close')">保存会议信息</button>

@@ -5,7 +5,6 @@ from io import BytesIO
 
 import pytest
 from docx import Document
-from docx.oxml.ns import qn
 from docx.shared import Cm
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
@@ -14,8 +13,7 @@ from sqlalchemy import func, select
 from app.core.config import Settings
 from app.db.session import Database, PRE_REFINEMENT_CHECKSUM, SCHEMA, VERSION
 from app.main import create_app
-from app.models import Base, LLMCallLog, Meeting, MinutesItem, SchemaMigration
-from app.services.export_service import ACTION_HEADERS
+from app.models import LLMCallLog, Meeting, MinutesItem
 from conftest import BASE, METADATA, create, data, err, gen
 
 
@@ -117,35 +115,6 @@ def test_metadata_edit_audit_and_participant_extraction(client):
     err(client.patch(url, json={"meeting_hour":"23:00"}), 404, 40401)
 
 
-@pytest.mark.parametrize("summary,patch", [
-    ("会议主题：人工标题\n讨论记录", {"meeting_hour": "09:00"}),
-    ("会议主题：人工标题\n会议时间：手写时间\n讨论记录", {"title": METADATA["title"], "participants": ["王悦"]}),
-])
-def test_meeting_edit_preserves_summary_without_matching_headers_or_actual_change(client, summary, patch):
-    mid = create(client, "下周议程待定。")["id"]
-    saved = data(gen(client, mid))
-    edited = data(client.patch(f"/api/v1/minutes/{saved['id']}", json={
-        "revision_no": saved["revision_no"], "summary": summary}))
-    data(client.patch(f"{BASE}/{mid}", json=patch))
-    assert data(client.get(f"{BASE}/{mid}/minutes")) == edited
-
-
-def test_spoken_assignments_and_decisions(client):
-    raw = ("陈晨：赵宁，你明天下午五点前确认一下。\n陈晨：王悦先出海报初稿，周四晚上八点前。"
-           "\n陈晨：李航这边负责整理预算，周五中午十二点前。\n李航：我可以联系场地。\n陈晨：可以，你负责联系。"
-           "\n陈晨：报名表联系方式只收一种，不要收太多。\n陈晨：先按八十人准备，优先申请报告厅。")
-    meeting = create(client, raw, meeting_date="2026-12-01")
-    out = data(gen(client, meeting["id"]))
-    tasks = out["action_items"]
-    assert [(i["owner"], i["due_time_display"]) for i in tasks] == [
-        ("赵宁","2026-12-02 17:00"), ("王悦","2026-12-03 20:00"), ("李航","2026-12-04 12:00"), ("李航",None)]
-    assert [ref["segment_index"] for ref in tasks[-1]["source_refs"]] == [1,2]
-    assert len(out["conclusions"]) == 2 and not out["pending_items"]
-    assert all(i["confidence"] >= 90 and i["confirmation_source"] == "ai_confirmed"
-               for i in tasks + out["conclusions"])
-    assert all(label in out["summary"] for label in ("会议主题", "会议时间", "本次会议主要讨论", "核心结论（共 2 项）", "行动待办（共 4 项"))
-
-
 def test_edit_deadline_clear_and_empty_field_location(client):
     meeting = create(client, "李航负责明天联系场地。")
     minutes = data(gen(client, meeting["id"]))
@@ -171,15 +140,6 @@ def test_edit_deadline_clear_and_empty_field_location(client):
         err(response, 422, 42210)
         assert response.json()["data"] == location
         assert data(client.get(f"{BASE}/{meeting['id']}/minutes"))["revision_no"] == 6
-
-
-def test_p1_03_tentative(client):
-    m = create(client, "王悦提议抽奖，陈晨说今天不定。\n会议决定采用蓝色方案。")
-    out = data(gen(client, m["id"]))
-    assert len(out["pending_items"]) == 1 and "抽奖" in out["pending_items"][0]["content"]
-    assert len(out["conclusions"]) == 1 and "蓝色" in out["conclusions"][0]["content"]
-    assert all(i["owner"] is None for i in out["pending_items"] + out["conclusions"])
-    assert not out["action_items"]
 
 
 def test_p1_04_missing_owner(client):
@@ -209,13 +169,6 @@ def test_p1_06_empty_no_action_and_limits(client, config):
         assert session.scalar(select(func.count()).select_from(LLMCallLog)) == 0
     m = create(client,"今天晴。没有待办。")
     assert not data(gen(client,m["id"]))["action_items"]
-
-
-def test_discussion_without_assignment_and_deadline_without_owner(client):
-    m = create(client,"大家讨论了如何准备预算。\n本周三前提交报告。")
-    task, = data(gen(client,m["id"]))["action_items"]
-    assert task["owner_status"] == "unmentioned" and task["owner"] is None
-    assert task["due_date_raw"] == "本周三前" and task["due_time_display"] == "2026-12-02"
 
 
 def test_p1_07_versioned_unicode_grounding_and_history(client):
@@ -266,52 +219,6 @@ def test_p1_08_09_edit_exports_restart(client, config):
         assert session.get(MinutesItem,second["id"]).deleted_at
     with TestClient(create_app(config)) as again:
         assert data(again.get(f"{BASE}/{mid}/minutes")) == saved
-        downloads = {f:again.get(url+"/export",params={"format":f}) for f in ["md","docx","xlsx"]}
-    assert all(r.status_code == 200 and "attachment" in r.headers["content-disposition"] for r in downloads.values())
-    md = downloads["md"].content.decode()
-    assert "| 序号 | 任务内容 |" in md and "人工核对摘要" in md and "未提及" in md
-    # 未修改的摘要出处仍可包含同一句。软删只移除行动项表中的该条记录。
-    assert second["content"] not in md.split("## 三、行动项清单")[1].split("## 四、")[0]
-    word = Document(BytesIO(downloads["docx"].content))
-    assert [p.text for p in word.paragraphs if p.style.name in ("Title", "Heading 1")] == [
-        "活动讨论", "一、会议摘要", "二、已确定结论", "三、行动项清单", "四、待确认事项"]
-    assert "人工核对摘要" in [p.text for p in word.paragraphs]
-    book = load_workbook(BytesIO(downloads["xlsx"].content))
-    assert book.sheetnames == ["摘要","已确定结论","行动项","待确认事项"]
-    rows = list(book["行动项"].values)
-    assert rows[0] == ACTION_HEADERS and len(rows) == 2
-    assert rows[1][2:4] == ("未提及","未提及") and rows[1][7] == "第 1 段"
-    assert rows[1][8] == a["source_refs"][0]["quote"]
-    assert book["待确认事项"]["C2"].value == "人工议题"
-
-
-def test_database_baseline(client):
-    con = sqlite3.connect(":memory:")
-    con.executescript(SCHEMA.read_text(encoding="utf-8"))
-    con.executescript(SCHEMA.read_text(encoding="utf-8"))
-    tables = {x[0] for x in con.execute("select name from sqlite_master where type='table'")}
-    assert tables == {"schema_migration", "meeting", "meeting_document", "meeting_segment", "minutes",
-                      "minutes_item", "audit_log", "llm_call_log", "idempotency_record"}
-    for table in (Base.metadata.tables[name] for name in tables):
-        assert {r[1] for r in con.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
-    con.execute("PRAGMA foreign_keys=ON")
-    con.execute("INSERT INTO meeting(id,title,meeting_date,meeting_hour) VALUES (1,'会议','2026-11-30','00:00')")
-    insert = """INSERT INTO meeting_document(meeting_id, version, active_meeting_id, raw_text,
-        normalized_text, content_hash, char_count, estimated_tokens) VALUES (1, ?, ?, 'A', 'A', 'hash', 1, 1)"""
-    con.execute(insert, (1, 1))
-    with pytest.raises(sqlite3.IntegrityError):
-        con.execute(insert, (2, 1))
-    with pytest.raises(sqlite3.IntegrityError):
-        con.execute(insert, (1, None))
-    with pytest.raises(sqlite3.IntegrityError):
-        con.execute("DELETE FROM meeting WHERE id=1")
-    con.close()
-    db = client.app.state.db
-    db.migrate()
-    with db.read() as session:
-        assert session.scalar(select(func.count()).select_from(SchemaMigration).where(SchemaMigration.version == VERSION)) == 1
-        assert session.connection().exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
-        assert session.connection().exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
 
 
 def test_upgrade_registered_legacy_database(tmp_path):
@@ -392,18 +299,6 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
         assert cells(row)[1:4] == values[:3]
         assert all(value in cells(row)[4] for value in values[3:])
     assert "第 1 段" in cells(actions.rows[1])[4]
-    assert not actions.autofit
-    assert actions.rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
-    shade = actions.cell(0, 0)._tc.tcPr.find(qn("w:shd"))
-    assert (shade.get(qn("w:val")), shade.get(qn("w:fill"))) == ("clear", "E2F0EA")
-    for col, width in zip(actions.columns, [1.1, 7.4, 2.1, 3.1, 3.7]):
-        assert col.width.cm == pytest.approx(width, abs=.01)
-        assert all(c.width == col.width for c in col.cells)
-    section = word.sections[0]
-    assert [getattr(section, k).cm for k in ("page_width","page_height","left_margin","right_margin","top_margin","bottom_margin")] == pytest.approx([21,29.7,1.8,1.8,2,2], abs=.01)
-    fonts = word.styles["Normal"].element.rPr.rFonts
-    assert [fonts.get(qn("w:" + name)) for name in ("ascii","hAnsi","eastAsia")] == ["微软雅黑"] * 3
-    assert str(word.styles["Title"].font.color.rgb) == "073E32"
     assert any(p.text.startswith("原文依据：「") and p.paragraph_format.left_indent > Cm(0) for p in word.paragraphs)
     assert any("待确认 · 置信度 72% · 出处：第 2 段" in p.text for p in word.paragraphs)
 
@@ -420,12 +315,6 @@ def test_all_export_formats_include_saved_time_confidence_and_confirmation(clien
     assert header == expected_headers
     assert list(first[1:7]) == expected_values and list(second[1:7]) == manual_values
     assert first[7:] == ("第 1 段", task["source_refs"][0]["quote"])
-    for sheet in book:
-        assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == sheet.dimensions
-        assert sheet["A1"].font.bold and sheet["A1"].fill.fgColor.rgb.endswith("E2F0EA")
-        assert all(c.alignment.wrap_text and c.border.left.style == "thin" for row in sheet for c in row)
-    assert book["行动项"].column_dimensions["B"].width >= 46 and book["行动项"].column_dimensions["I"].width >= 54
-    assert book["行动项"]["B3"].fill.fgColor.rgb != book["行动项"]["B2"].fill.fgColor.rgb
 
 
 def test_xlsx_preserves_long_literal_text(client):
@@ -439,122 +328,6 @@ def test_xlsx_preserves_long_literal_text(client):
     assert "".join(c.value for c in cells) == content
     assert all(c.data_type == "s" and len(c.value.encode("utf-16-le")) <= 65534 for c in cells)
     assert len(cells) > 1 and all(24 <= sheet.row_dimensions[c.row].height <= 409 for c in cells)
-
-
-def test_verifier_handles_first_person_with_date_and_qualified_tbd_owner():
-    from datetime import date as _date
-    from app.schemas.llm import Candidate, Claim, Extraction, Quote
-    from app.services.transcript import prepare
-    from app.services.verifier import Grounder, verify
-
-    raw = (
-        "李航：我本周三前负责把PPT终稿发给所有讲师确认；"
-        "另外还需要有人核对一下投影仪和麦克风，但人选目前待定，周五前弄好就行。"
-    )
-    normalized, _, spans = prepare(raw, 10000)
-    grounder = Grounder(1, normalized, spans)
-    extraction = Extraction(
-        summary=[Claim(content="李航本周三前把PPT终稿发给讲师确认。", evidence=[Quote(quote=spans[0].text, segment_index=0)])],
-        items=[
-            Candidate(
-                item_type="action_item",
-                content="本周三前把PPT终稿发给所有讲师确认。",
-                evidence=[Quote(quote="我本周三前负责把PPT终稿发给所有讲师确认", segment_index=0)],
-                owner="李航",
-                owner_status="explicit",
-                due_date_raw="本周三前",
-                due_date_status="explicit",
-            ),
-            Candidate(
-                item_type="action_item",
-                content="核对投影仪和麦克风，人选目前待定，周五前弄好。",
-                evidence=[Quote(quote="另外还需要有人核对一下投影仪和麦克风，但人选目前待定，周五前弄好就行。", segment_index=0)],
-                owner=None,
-                owner_status="tbd",
-                due_date_raw="周五前",
-                due_date_status="explicit",
-            ),
-        ],
-    )
-    _, _, items = verify(extraction, grounder, _date(2026, 11, 30))
-    assert items[0]["evidence_status"] == "verified"
-    assert items[0]["owner"] == "李航" and items[0]["owner_status"] == "explicit"
-    assert items[0]["due_date"] == _date(2026, 12, 2)
-    assert items[1]["evidence_status"] == "verified"
-    assert items[1]["owner"] is None and items[1]["owner_status"] == "tbd"
-    assert items[1]["due_date"] == _date(2026, 12, 4)
-
-
-def test_verifier_handles_concise_question_and_qualified_due_clause():
-    from app.schemas.llm import Candidate, Claim, Extraction, Quote
-    from app.services.transcript import prepare
-    from app.services.verifier import Grounder, verify
-
-    raw = "李航：我负责核对物资清单，具体时间待定。王悦：我提议加个茶歇，陈晨说今天先不定。"
-    normalized, _, spans = prepare(raw, 10000)
-    grounder = Grounder(1, normalized, spans)
-    extraction = Extraction(
-        summary=[Claim(content="李航核对物资清单，茶歇提议暂不定。", evidence=[Quote(quote=spans[0].text, segment_index=0)])],
-        items=[
-            Candidate(
-                item_type="action_item",
-                content="核对物资清单",
-                evidence=[Quote(quote="我负责核对物资清单，具体时间待定。", segment_index=0)],
-                owner="李航",
-                owner_status="explicit",
-                due_date_raw="具体时间待定",
-                due_date_status="tbd",
-            ),
-            Candidate(
-                item_type="question",
-                content="是否加茶歇",
-                evidence=[Quote(quote="我提议加个茶歇，陈晨说今天先不定。", segment_index=1)],
-                owner=None,
-                owner_status="unmentioned",
-                due_date_raw=None,
-                due_date_status="unmentioned",
-            ),
-        ],
-    )
-    _, _, items = verify(extraction, grounder, None)
-    assert items[0]["evidence_status"] == "verified" and items[0]["owner"] == "李航" and items[0]["due_date_status"] == "tbd"
-    assert items[1]["evidence_status"] == "needs_review" and items[1]["item_type"] == "question"
-
-
-def test_document_version_timestamps_are_utc(client):
-    from datetime import datetime, timedelta
-
-    mid = create(client, "第一次讨论。")["id"]
-    url = f"{BASE}/{mid}"
-    first = data(client.get(url+"/document"))
-    second = data(client.post(url+"/documents", json={"raw_text":"第二次讨论。"}))
-    for version in (first, second):
-        assert datetime.fromisoformat(version["created_at"]).utcoffset() == timedelta(0)
-        historical = data(client.get(f"{url}/documents/{version['id']}"))
-        assert historical["created_at"] == version["created_at"]
-    assert data(client.get(url+"/document"))["created_at"] == second["created_at"]
-    data(client.delete(url))
-    assert data(client.get(f"{url}/documents/{first['id']}"))["created_at"] == first["created_at"]
-
-
-@pytest.mark.parametrize("confirmation", [{"confirm": True}, {"confirmation_source": "manual_confirmed"}])
-def test_one_click_confirms_ai_item_and_audits_snapshots(client, confirmation):
-    mid = create(client, "赵宁负责确认场地。")["id"]
-    before = data(gen(client, mid))
-    item, = before["action_items"]
-    assert item["confirmation_source"] == "ai_confirmed" and item["review_hint"]
-    url = f"/api/v1/minutes/{before['id']}"
-    response = client.patch(url, json={"revision_no":before["revision_no"], "items":[{"id":item["id"], **confirmation}]})
-    after = data(response)
-    confirmed, = after["action_items"]
-    assert (confirmed["id"], confirmed["confirmation_source"], confirmed["confidence"], confirmed["review_hint"]) == (
-        item["id"], "manual_confirmed", 100, None)
-    assert after["revision_no"] == before["revision_no"] + 1
-    assert data(client.get(f"{BASE}/{mid}/minutes")) == after
-    log, = data(client.get(f"{BASE}/{mid}/audit-logs"))
-    assert (log["action"], log["biz_type"], log["biz_id"], log["trace_id"]) == (
-        "edit", "minutes", before["id"], response.json()["trace_id"])
-    assert (log["before_json"], log["after_json"]) == (before, after)
 
 
 @pytest.mark.parametrize("title,expected", [

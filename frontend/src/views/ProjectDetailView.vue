@@ -46,6 +46,9 @@ async function removeProject() {
   catch (cause) { error.value = errorText(cause) }
   finally { busy.value = false }
 }
+function isOpened(row: TaskOut | ConclusionOut) {
+  return opened.value?.id === row.id && opened.value.kind === ('task_code' in row ? 'task' : 'conclusion')
+}
 function show(kind: ItemKind, entryId: number) {
   const next = kind === 'task' ? 'tasks' : 'conclusions'
   const same = tab.value === next && opened.value?.kind === kind && opened.value.id === entryId
@@ -112,15 +115,16 @@ async function removeMeeting(meeting: ProjectMeeting) {
       <template v-for="group in tab === 'tasks' ? groups.map(g => ({ label: g.label, rows: g.tasks })) : [{ label: '', rows: conclusions }]" :key="group.label">
         <h3 v-if="group.rows.length && group.label">{{ group.label }} <span class="count">{{ group.rows.length }}</span></h3>
         <article v-for="row in group.rows" :key="row.id" class="entry">
-          <div class="section-head"><button class="item-link" :aria-expanded="opened?.id === row.id && opened.kind === ('task_code' in row ? 'task' : 'conclusion')"
-            @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">{{ 'task_code' in row ? row.task_code + ' · ' + row.title : row.conclusion_code + ' · ' + row.content }}</button>
+          <div class="section-head"><button class="item-link" :aria-expanded="isOpened(row)"
+            @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">{{ 'task_code' in row ? row.task_code + ' · ' + row.title : row.conclusion_code + ' · ' + row.content }}
+              <span class="history-hint">{{ isOpened(row) ? '▾ 收起发展过程' : '▸ 查看发展过程' }}</span></button>
             <div class="toolbar-actions"><button @click="editingItem = { kind: 'task_code' in row ? 'task' : 'conclusion', item: row }">编辑</button>
               <button class="quiet delete" :disabled="busy" @click="removeItem('task_code' in row ? 'task' : 'conclusion', row)">删除</button></div></div>
           <TaskDetails v-if="'task_code' in row" :task="row" /><p v-else-if="row.note" class="read-content">补充说明：{{ row.note }}</p>
           <span v-if="row.last_source_meeting_deleted" class="meta">来源会议已删除（{{ row.last_source_meeting_title || '原名未记录' }}）</span>
           <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="'/meetings/' + row.last_source_meeting_id">来源会议 · {{ row.last_source_meeting_title }}</RouterLink>
           <span v-else class="meta">项目内修改</span>
-          <div v-if="opened?.id === row.id && opened.kind === ('task_code' in row ? 'task' : 'conclusion')"><h3>发展过程</h3>
+          <div v-if="isOpened(row)"><h3>发展过程</h3>
             <ProjectHistory :project-id="id" :task-id="'task_code' in row ? row.id : undefined" :conclusion-id="'task_code' in row ? undefined : row.id" :revision="project.state_revision" /></div>
         </article>
       </template>

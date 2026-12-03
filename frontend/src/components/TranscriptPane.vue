@@ -67,12 +67,16 @@ function chooseVersion(id: number) {
   emit('changeVersion')
   void display(id)
 }
-defineExpose({ display, startPicking, clearHighlight })
+// 窄屏先把标题和返回入口带入视口，段落已由 display 在原文内部定位。
+function scrollToSource() {
+  panel.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+defineExpose({ display, startPicking, clearHighlight, scrollToSource })
 </script>
 
 <template>
   <aside ref="panel" class="paper transcript-pane">
-    <div class="section-head"><h2>会议原文</h2><button v-if="!readonly" :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
+    <div class="section-head"><h2>会议原文</h2><slot name="navigation" /><button v-if="!readonly" :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
     <div v-if="!readonly && ((boundId && boundId !== latest.id) || isHistory)" class="switcher version-switch">
       <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="chooseVersion(latest.id)">最新原文</button>
       <button v-if="boundId && boundId !== latest.id" :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">原纪要对应原文</button>

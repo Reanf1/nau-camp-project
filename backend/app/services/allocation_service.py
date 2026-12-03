@@ -14,7 +14,7 @@ from app.models.projects import (
 from app.schemas.projects import AllocationsOut
 from . import project_ledger as ledger, project_llm
 from .meeting_service import audit, meeting_row, minutes_row
-from .project_store import invalid, invalidate, project_row, refs_with_meetings, remember, replay, stale
+from .project_store import invalid, project_row, refs_with_meetings, remember, replay, stale
 
 
 def current(session, meeting):
@@ -367,9 +367,8 @@ def confirm(db, mid, body):
             row.minutes_revision = minutes.revision_no
             session.add(row)
         meeting.allocation_revision += 1
+        meeting.updated_at = utcnow()
         for p in projects.values():
             p.state_revision += 1
-            invalidate(session, project_id=p.id)
-        invalidate(session, meeting_id=mid)
         audit(session, "meeting", mid, "allocation_update", None, body.model_dump(mode="json"))
         return remember(session, scope, body, digest, output(session, meeting))

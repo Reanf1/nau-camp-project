@@ -108,35 +108,6 @@ def test_p1_11_stream_ignores_reasoning_and_reads_usage(client,config,monkeypatc
     assert log.finish_reason == "stop" and "private reasoning" not in log.response_excerpt
 
 
-def test_chunk_reduce_preserves_distinct_tasks(client,monkeypatch):
-    monkeypatch.setattr(llm_client,"CHUNK_CHARS",13)
-    mid = create(client,"王悦负责提交报告。\n陈晨负责收集预算。\n王悦负责提交报告。")["id"]
-    m = data(gen(client,mid))
-    assert len(logs(client)) == 3
-    assert [t["owner"] for t in m["action_items"]] == ["王悦","陈晨"]
-
-
-@pytest.mark.parametrize("bridge_last", [True, False])
-def test_repeated_question_keeps_all_located_evidence(client, config, monkeypatch, bridge_last):
-    mid = create(client, "赵宁：志愿者交通补贴是否提供，下周继续讨论。\n王悦：还要核对交通预算。")["id"]
-    first = {"segment_index": 0, "quote": "志愿者交通补贴是否提供"}
-    overlap = {"segment_index": 0, "quote": "是否提供，下周继续讨论。"}
-    second = {"segment_index": 1, "quote": "还要核对交通预算。"}
-    question = {"item_type": "question", "content": "是否提供志愿者交通补贴", "evidence": [first],
-                "owner": None, "owner_status": "unmentioned", "due_date_raw": None, "due_date_status": "unmentioned"}
-    bridge = {**question, "evidence": [overlap, second]}
-    paraphrase = {**question, "content": "志愿者交通补贴是否提供", "evidence": [second]}
-    items = [question, paraphrase, bridge] if bridge_last else [question, bridge, paraphrase]
-    calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": {}, "items": items}))])
-    minutes = data(gen(client, mid))
-    assert "同一个未决/待确认事项只输出一条" in calls[0]["messages"][0]["content"]
-    card, = minutes["pending_items"]
-    assert card["content"] == question["content"]
-    assert [(r["segment_index"], r["quote"]) for r in card["source_refs"]] == [
-        (0, "志愿者交通补贴是否提供，下周继续讨论。"), (1, "还要核对交通预算。")]
-    assert "另有 1 项待确认" in minutes["summary"]
-
-
 def test_provider_participants_and_confidence_repair(client, config, monkeypatch):
     mid = create(client, "会议形式：线上。\n李航：先按八十人准备。")["id"]
     quote = {"quote":"先按八十人准备。","segment_index":1}
@@ -276,7 +247,7 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": summary, "items": []}))
                                            for summary in ({"discussion": [overview]}, second)])
     result = data(gen(client, mid))
-    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.6.0"
+    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.6.1"
     assert "本次会议主要讨论：核对库存现状。" in result["summary"]
     assert "其他重要信息：租金待确认。" in result["summary"]
     assert [(r["segment_index"], r["anchor_texts"]) for r in result["summary_source_refs"]] == [

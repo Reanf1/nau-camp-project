@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 from urllib.request import urlopen
 
 from app.core.config import BACKEND_DIR
@@ -45,21 +44,19 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 53
-        assert "post" in paths["/api/v1/speech/transcribe"]
-        assert "post" in paths["/api/v1/meetings/parse-document"]
-        create_json = paths["/api/v1/meetings"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-        assert {"speech_job_id", "speaker_map", "uncertain_segments"} <= create_json["properties"].keys()
-        assert "patch" in paths["/api/v1/meetings/{meeting_id}"]
+        guide = (BACKEND_DIR.parent / "docs" / "stage2-api.md").read_text(encoding="utf-8")
+        documented = re.findall(r"^\| (GET|POST|PATCH|DELETE) (/[^ （|]+)", guide, re.M)
+        assert {(op.upper(), p.removeprefix("/api/v1")) for p, ops in paths.items() for op in ops} == set(documented)
         metadata_url = "/api/v1/meetings/extract-metadata"
-        schema = paths[metadata_url]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
         schemas = contract["components"]["schemas"]
-        envelope = schemas[schema["$ref"].split("/")[-1]]
-        metadata = schemas[envelope["properties"]["data"]["$ref"].split("/")[-1]]
-        assert set(metadata["required"]) == {"title", "meeting_date", "meeting_hour", "participants"}
-        stamp = schemas["DocumentOut"]["properties"]["created_at"]
-        assert (stamp["type"], stamp["format"]) == ("string", "date-time")
-        assert "anchor_texts" in schemas["Ref"]["properties"]
+        interfaces = dict(re.findall(r"^interface (\w+) \{(.*?)^\}", guide, re.M | re.S))
+        for name, model in schemas.items():
+            if not name.startswith(("Envelope", "Body_")):
+                fields = re.findall(r"^  (\w+)(\??):", interfaces[name], re.M)
+                assert {k for k, _ in fields} == set(model["properties"]), name
+                assert {k for k, opt in fields if not opt} == set(model.get("required", [])), name
+        assert set(schemas["MetadataExtractOut"]["required"]) == {"title", "meeting_date", "meeting_hour", "participants"}
+        assert schemas["DocumentOut"]["properties"]["created_at"]["format"] == "date-time"
         for url in ["/api/v1/meetings", metadata_url, "/api/v1/meetings/{meeting_id}/documents"]:
             content = paths[url]["post"]["requestBody"]["content"]
             meta = {"title"} if url.endswith("/meetings") else set()
