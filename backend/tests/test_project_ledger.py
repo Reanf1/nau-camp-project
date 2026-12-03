@@ -1,0 +1,403 @@
+"""通过真实 HTTP 契约核对会议时间轴、直接归属、人工修改与逐项撤回。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from threading import Barrier
+
+from docx import Document
+from openpyxl import load_workbook
+import pytest
+
+from app.schemas.api import utc_iso
+from conftest import BASE, create, data, err, gen
+from test_stage2_projects import API, PROJECTS, FIRST, cloud, project, round_of, uid
+
+
+def confirm_body(c, mid, *choices):
+    current = data(c.get(f"{BASE}/{mid}/allocations"))
+    return dict(
+        request_id=uid(),
+        expected_allocation_revision=current["allocation_revision"],
+        expected_minutes_revision=current["minutes_revision"],
+        allocations=list(choices),
+    )
+
+
+def choice(iid, pid, action, *, target=None, **patch):
+    kind = action.split("_")[-1]
+    result = dict(minutes_item_id=iid, decision="assign_existing", project_id=pid, target_action=action)
+    if patch:
+        result[kind + "_payload"] = patch
+    if target:
+        result["target_" + kind + "_id"] = target
+    return result
+
+
+def apply(c, mid, *choices):
+    return data(c.post(f"{BASE}/{mid}/allocations:confirm", json=confirm_body(c, mid, *choices)))
+
+
+def progress(c, mid, pid=None):
+    return data(c.get(f"{BASE}/{mid}/project-progress", params={} if pid is None else {"project_id": pid}))
+
+
+def card(minutes, kind):
+    return minutes["action_items" if kind == "task" else "conclusions"][0]["id"]
+
+
+def test_minute_clock_and_export(client, config):
+    payload = {"title": "筹备会", "meeting_datetime": "2026-12-03T23:34", "raw_text": FIRST}
+    m = data(client.post(BASE, json=payload))
+    assert (m["meeting_date"], m["meeting_hour"], m["meeting_datetime"]) == (
+        "2026-12-03",
+        "23:34",
+        payload["meeting_datetime"],
+    )
+    mid = m["id"]
+    for incorrect in ("2026-02-29T10:08", "2026-12-03T24:00", "2026-12-03T23:60", "2026-12-03T23:34:00"):
+        err(client.patch(f"{BASE}/{mid}", json={"meeting_datetime": incorrect}), 422, 42200)
+    m = data(
+        client.patch(
+            f"{BASE}/{mid}", json={"meeting_date": "2026-12-02", "meeting_datetime": "2026-12-04T15:30"}
+        )
+    )
+    assert m["meeting_date"] == "2026-12-04" and m["meeting_hour"] == "15:30"
+    minutes = data(gen(client, mid))
+    url = f"{API}/minutes/{minutes['id']}/export"
+    assert "15:30" in client.get(url, params={"format": "md"}).text
+    doc = Document(BytesIO(client.get(url, params={"format": "docx"}).content))
+    assert "15:30" in doc.element.xml
+    book = load_workbook(BytesIO(client.get(url, params={"format": "xlsx"}).content))
+    assert any("15:30" in str(c) for sheet in book for row in sheet.values for c in row)
+    second = data(
+        client.post(
+            BASE,
+            data={"title": "表单会", "meeting_datetime": "2026-12-04T00:01"},
+            files={"file": ("会议.txt", FIRST.encode())},
+        )
+    )
+    assert second["meeting_hour"] == "00:01"
+    assert config.llm_model == "deepseek-v4.1-flash-1017"
+    assert data(client.get(API + "/system/capabilities"))["llm"]["model"] == config.llm_model
+    assert (
+        utc_iso(datetime(2026, 12, 3, 15, 30, tzinfo=timezone(timedelta(hours=8))))
+        == "2026-12-03T07:30:00+00:00"
+    )
+    assert all(m[k].endswith("+00:00") for k in ("created_at", "updated_at"))
+
+
+def test_manual_crud_sorted_tasks_and_history(client):
+    p = project(client)
+    base = f"{PROJECTS}/{p}"
+    for status in ("cancelled", "todo", "done", "in_progress"):
+        data(client.post(base + "/tasks", json={"title": status, "status": status}))
+    rows = data(client.get(base + "/tasks"))
+    assert [r["status"] for r in rows] == ["in_progress", "done", "todo", "cancelled"]
+    task_url = base + "/tasks/" + str(rows[0]["id"])
+    edited = data(
+        client.patch(task_url, json={"owner": "赵宁", "due_date": "2026-12-05", "progress_note": "开始联络"})
+    )
+    assert (edited["owner_status"], edited["due_date_status"], edited["due_time_display"]) == (
+        "explicit",
+        "explicit",
+        "2026-12-05",
+    )
+    assert data(client.delete(task_url))["deleted"]
+    assert len(data(client.get(base + "/tasks"))) == 3
+    entries = data(client.get(f"{API}/tasks/{edited['id']}/history"))
+    assert [e["action"] for e in entries] == ["delete_task", "update_task", "create_task"]
+    con = data(client.post(base + "/conclusions", json={"content": "确认蓝色", "note": "主色调"}))
+    assert con["conclusion_code"] == "C-001"
+    cid = con["id"]
+    url = base + f"/conclusions/{cid}"
+    assert data(client.patch(url, json={"content": "确认绿色", "note": None}))["revision_no"] == 2
+    assert data(client.delete(url))["deleted"] and not data(client.get(base + "/conclusions"))
+    records = data(client.get(f"{API}/conclusions/{cid}/history"))
+    assert [r["action"] for r in records] == ["delete_conclusion", "update_conclusion", "create_conclusion"]
+    assert (
+        records[1]["before_snapshot"]["content"] == "确认蓝色"
+        and records[1]["after_snapshot"]["content"] == "确认绿色"
+    )
+    assert all(
+        r["source_kind"] == "manual"
+        and r["meeting_id"] is None
+        and r["source_refs"] == []
+        and r["created_at"].endswith("+00:00")
+        for r in records + entries
+    )
+    wrong = project(client, "其他项目")
+    err(client.patch(f"{PROJECTS}/{wrong}/conclusions/{cid}", json={"content": "不可改"}), 404, 40401)
+
+
+@pytest.mark.parametrize("mode", ["remove_meeting", "delete_meeting"])
+def test_time_cutoff_and_nested_withdrawal(client, mode):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}"
+
+    # 创建顺序和业务时间相反。第三、第四场同一分钟，用 ID 定序。
+    def dated(clock):
+        m = create(client, FIRST, meeting_datetime=clock)
+        return m["id"], data(gen(client, m["id"]))
+
+    b, bm = dated("2026-10-02T12:30")
+    a, am = dated("2026-10-01T23:34")
+    c, cm = dated("2026-10-02T12:30")
+    d, _ = dated("2026-10-03T14:01")
+    assert progress(client, a)["selected_project_id"] is None
+    first = apply(
+        client,
+        a,
+        choice(card(am, "task"), pid, "create_task", title="制作海报", owner="陈晨"),
+        choice(card(am, "conclusion"), pid, "create_conclusion", content="采用蓝色"),
+    )
+    action = next(r for r in first["allocations"] if r["item_type"] == "action_item")
+    tid, cid = action["applied_task_id"], data(client.get(base + "/conclusions"))[0]["id"]
+    assert action["confirmed_at"].endswith("+00:00")
+    assert action["owner"] == "王悦" and action["applied_payload"]["owner"] == "陈晨"
+    data(client.patch(base + f"/tasks/{tid}", json={"description": "仅供项目页", "owner": "人工负责人"}))
+    data(client.patch(base + f"/conclusions/{cid}", json={"note": "人工备注"}))
+    data(client.post(base + "/tasks", json={"title": "人工独有"}))
+    data(client.post(base + "/meetings", json={"meeting_id": d}))
+    apply(
+        client,
+        b,
+        choice(
+            card(bm, "conclusion"), pid, "update_task", target=tid, status="done", progress_note="海报已发布"
+        ),
+        choice(card(bm, "task"), pid, "create_task", title="安排发布"),
+    )
+    apply(client, c, choice(card(cm, "conclusion"), pid, "update_conclusion", target=cid, content="采用绿色"))
+    assert [m["id"] for m in data(client.get(base))["meetings"]] == [a, b, c, d]
+    early = progress(client, a)
+    assert early["linked_projects"][0]["id"] == pid and early["selected_project_id"] == pid
+    assert early["before_meeting"] == dict(prior_meetings=[], tasks=[], conclusions=[])
+    assert early["current_meeting_changes"]["task_changes"][0]["after_snapshot"]["status"] == "todo"
+    before = progress(client, c)["before_meeting"]
+    assert [m["id"] for m in before["prior_meetings"]] == [a, b]
+    task = next(t for t in before["tasks"] if t["id"] == tid)
+    assert len(before["tasks"]) == 2 and (task["status"], task["owner"], task["description"]) == (
+        "done",
+        "陈晨",
+        None,
+    )
+    assert [s["meeting_id"] for s in task["steps"]] == [a, b]
+    changes = progress(client, b)["current_meeting_changes"]["task_changes"]
+    update = next(e for e in changes if e["action"] == "update_task")
+    assert update["source_item_type"] == "conclusion" and update["source_refs"][0]["meeting_id"] == b
+    assert update["before_snapshot"]["owner"] == "陈晨" and update["meeting_datetime"] == "2026-10-02T12:30"
+    assert before["conclusions"][0]["content"] == "采用蓝色" and before["conclusions"][0]["note"] is None
+    assert progress(client, d)["before_meeting"]["conclusions"][0]["content"] == "采用绿色"
+    # 重新修订最早会议的归属，覆盖该会议自身贡献，维持后续会议和人工补丁。
+    apply(client, a, choice(card(am, "task"), pid, "create_task", title="制作新版海报"))
+    live = next(t for t in data(client.get(base + "/tasks")) if t["id"] == tid)
+    assert (live["status"], live["title"], live["owner"]) == ("done", "制作新版海报", "人工负责人")
+    assert (
+        progress(client, a)["current_meeting_changes"]["task_changes"][0]["after_snapshot"]["owner"] == "陈晨"
+    )
+    if mode == "delete_meeting":
+        data(client.delete(f"{BASE}/{b}"))
+    else:
+        data(client.delete(base + f"/meetings/{b}"))
+    event = data(client.get(base + "/history"))[0]
+    assert event["action"] == mode and event["meeting_deleted"] == (mode == "delete_meeting")
+    assert {i["disposition"] for i in event["affected_items"]} == {"reverted", "deleted"}
+    assert {i["id"] for i in event["affected_items"]} == {r["target_id"] for r in changes}
+    hist = data(client.get(f"{API}/tasks/{tid}/history"))
+    assert hist[0]["after_snapshot"]["status"] == "todo" and hist[0]["before_snapshot"]["status"] == "done"
+    assert progress(client, c)["before_meeting"]["tasks"][0]["status"] == "todo"
+    assert [m["id"] for m in data(client.get(base))["meetings"]] == [a, c, d]
+    for mid in (a, c, d):
+        data(client.delete(base + f"/meetings/{mid}"))
+    assert data(client.get(base))["meetings"] == []
+    card_after = data(client.get(f"{BASE}/{a}/minutes"))["action_items"][0]
+    assert card_after == am["action_items"][0]
+
+
+def test_reassignment_unassign_idempotence_and_atomic_failure(client):
+    pid, other = project(client), project(client, "宣传")
+    mid, minutes = round_of(client)
+    iid, cid = card(minutes, "task"), card(minutes, "conclusion")
+    allocate = f"{BASE}/{mid}/allocations:confirm"
+    body = confirm_body(
+        client,
+        mid,
+        choice(iid, pid, "create_task", title="原任务"),
+        choice(cid, pid, "create_conclusion", content="原决定"),
+    )
+    start = Barrier(2)
+
+    def submit(_):
+        start.wait(timeout=5)
+        return data(client.post(allocate, json=body))
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(submit, range(2))
+    assert a == b and len(data(client.get(f"{PROJECTS}/{pid}/tasks"))) == 1
+    first = next(r for r in a["allocations"] if r["minutes_item_id"] == iid)["applied_task_id"]
+    target = data(client.post(f"{PROJECTS}/{other}/tasks", json={"title": "原有任务"}))["id"]
+    wrong = confirm_body(
+        client,
+        mid,
+        choice(iid, other, "update_task", target=target, status="done"),
+        choice(cid, pid, "update_task", target=target, status="done"),
+    )
+    err(client.post(allocate, json=wrong), 404, 40401)
+    assert data(client.get(f"{PROJECTS}/{pid}/tasks"))[0]["id"] == first
+    assert not data(client.get(f"{PROJECTS}/{other}"))["meetings"]
+    apply(client, mid, choice(iid, other, "update_task", target=target, status="done"))
+    assert (
+        not data(client.get(f"{PROJECTS}/{pid}/tasks"))
+        and data(client.get(f"{PROJECTS}/{other}/tasks"))[0]["status"] == "done"
+    )
+    result = apply(client, mid, {"minutes_item_id": iid, "decision": "unassign"})
+    assert next(r for r in result["allocations"] if r["minutes_item_id"] == iid)["applied_task_id"] is None
+    assert data(client.get(f"{PROJECTS}/{other}/tasks"))[0]["status"] == "todo"
+    assert all(e["active"] for e in data(client.get(f"{PROJECTS}/{pid}/history")))
+    err(client.post(allocate, json={**body, "request_id": uid()}), 409, 40903)
+    assert progress(client, mid, other)["current_meeting_changes"]["task_changes"] == []
+    assert len(progress(client, mid)["linked_projects"]) == 2
+    err(client.get(f"{BASE}/{mid}/project-progress", params={"project_id": 999}), 422, 42213)
+
+
+@pytest.mark.parametrize("use_cloud", [True, False])
+def test_suggestion_matches_conclusion_to_task(client, config, monkeypatch, use_cloud):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}"
+    target = data(client.post(base + "/tasks", json={"title": "制作海报"}))["id"]
+    dead = data(client.post(base + "/tasks", json={"title": "海报草稿"}))["id"]
+    data(client.delete(base + f"/tasks/{dead}"))
+    con = data(client.post(base + "/conclusions", json={"content": "场地在学校"}))
+    mid, minutes = round_of(client, "陈晨：会议决定海报已定稿发布。")
+    iid = card(minutes, "conclusion")
+    if use_cloud:
+
+        def answer(ctx, n):
+            assert [e["id"] for e in ctx["projects"][0]["tasks"]] == [target]
+            assert ctx["projects"][0]["conclusions"][0]["id"] == con["id"] and ctx["items"][0]["quotes"]
+            return {
+                "allocations": [
+                    dict(
+                        minutes_item_id=iid,
+                        project_id=pid,
+                        target_action="update_task",
+                        target_task_id=dead if n == 1 else target,
+                        proposed_payload={"status": "done"},
+                    )
+                ]
+            }
+
+        calls = cloud(monkeypatch, config, answer)
+    suggested = data(client.post(f"{BASE}/{mid}/allocations:suggest"))["allocations"][0]
+    assert suggested["allocation_status"] == "suggested" and suggested["applied_task_id"] is None
+    assert (
+        suggested["target_action"],
+        suggested["target_task_id"],
+        suggested["proposed_payload"]["status"],
+    ) == ("update_task", target, "done")
+    if use_cloud:
+        assert len(calls) == 2 and str(target) in calls[1][-1]["content"]
+    assert (
+        data(client.get(base + "/tasks"))[0]["status"] == "todo"
+        and progress(client, mid)["linked_projects"] == []
+    )
+    apply(client, mid, choice(iid, pid, "update_task", target=target, **suggested["proposed_payload"]))
+    assert data(client.get(f"{BASE}/{mid}/minutes"))["conclusions"][0]["project_sync"]["task_id"] == target
+    assert data(client.get(base + "/tasks"))[0]["status"] == "done"
+
+
+def test_confirmed_proposal_does_not_move_live_entry(client, config, monkeypatch):
+    pid, other = project(client), project(client, "展览")
+    mid, minutes = round_of(client, "王悦：我负责整理报名名单。")
+    iid = card(minutes, "task")
+    original = apply(client, mid, choice(iid, pid, "create_task", title="报名名单"))["allocations"][0]
+    cloud(
+        monkeypatch,
+        config,
+        lambda ctx, n: {
+            "allocations": [
+                dict(
+                    minutes_item_id=iid,
+                    project_id=other,
+                    target_action="create_task",
+                    proposed_payload={"title": "展览名单"},
+                )
+            ]
+        },
+    )
+    rec = data(client.post(f"{BASE}/{mid}/allocations:suggest"))["allocations"][0]
+    assert (rec["project_id"], rec["applied_project_id"], rec["applied_task_id"]) == (
+        other,
+        pid,
+        original["applied_task_id"],
+    )
+    saved = data(client.get(f"{BASE}/{mid}/allocations"))["allocations"][0]
+    assert (saved["project_id"], saved["suggestion"]["project_id"], saved["allocation_status"]) == (
+        pid,
+        other,
+        "confirmed",
+    )
+    assert not data(client.get(f"{PROJECTS}/{other}/meetings/{mid}/reviews/latest"))
+    assert not data(client.get(f"{PROJECTS}/{other}/tasks"))
+    assert len(progress(client, mid)["linked_projects"]) == 1
+
+
+def test_batch_retargets_to_an_entry_freed_in_same_request(client):
+    pid = project(client)
+    mid, m = round_of(client, "王悦：我负责整理名单。\n李航：我负责联系场地。")
+    first, second = [item["id"] for item in m["action_items"]]
+    rows = apply(client, mid, choice(first, pid, "create_task"), choice(second, pid, "create_task"))[
+        "allocations"
+    ]
+    targets = {r["minutes_item_id"]: r["applied_task_id"] for r in rows}
+    result = apply(
+        client,
+        mid,
+        choice(first, pid, "update_task", target=targets[second], title="安排现场"),
+        choice(second, pid, "update_task", target=targets[first], title="联系场地"),
+    )
+    assert {r["minutes_item_id"]: r["applied_task_id"] for r in result["allocations"]} == {
+        first: targets[second],
+        second: targets[first],
+    }
+    assert {r["title"] for r in data(client.get(f"{PROJECTS}/{pid}/tasks"))} == {"安排现场", "联系场地"}
+
+
+def test_manual_delete_preserves_meeting_projection_and_explicit_recreation(client):
+    pid = project(client)
+    mid, m = round_of(client, "王悦：我负责整理名单。")
+    iid = card(m, "task")
+    same = choice(iid, pid, "create_task")
+    first = apply(client, mid, same)["allocations"][0]["applied_task_id"]
+    original = progress(client, mid)
+    data(client.delete(f"{PROJECTS}/{pid}/tasks/{first}"))
+    saved = data(client.get(f"{BASE}/{mid}/allocations"))["allocations"][0]
+    assert saved["applied_task_id"] is None and progress(client, mid) == original
+    assert data(client.get(f"{BASE}/{mid}/minutes"))["action_items"][0]["project_sync"] is None
+    assert apply(client, mid, same)["allocations"][0]["applied_task_id"] != first
+
+
+def test_late_validation_rolls_back_new_project_and_its_history(client):
+    mid, m = round_of(client)
+    body = confirm_body(
+        client,
+        mid,
+        {
+            "minutes_item_id": card(m, "conclusion"),
+            "decision": "assign_new",
+            "draft_key": "exhibit",
+            "target_action": "create_conclusion",
+            "conclusion_payload": {"content": "确定展位"},
+        },
+        {
+            "minutes_item_id": card(m, "task"),
+            "decision": "assign_new",
+            "draft_key": "exhibit",
+            "target_action": "create_task",
+            "task_payload": {"status": None},
+        },
+    )
+    body["new_projects"] = [{"draft_key": "exhibit", "name": "展览"}]
+    err(client.post(f"{BASE}/{mid}/allocations:confirm", json=body), 422, 42213)
+    assert not data(client.get(PROJECTS)) and progress(client, mid)["linked_projects"] == []
+    assert data(client.get(f"{BASE}/{mid}/allocations"))["allocation_revision"] == 0

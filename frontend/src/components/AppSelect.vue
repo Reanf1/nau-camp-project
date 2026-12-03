@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 const props = defineProps<{
   modelValue?: T
   label: string
+  placeholder?: string
   options: readonly { value: T; label: string; disabled?: boolean; title?: string }[]
   disabled?: boolean
 }>()
@@ -93,7 +94,7 @@ onBeforeUnmount(stopListening)
   <button ref="trigger" type="button" class="app-select" role="combobox" :aria-label="label" aria-haspopup="listbox"
     :aria-controls="open ? listId : undefined" :aria-expanded="open" :aria-activedescendant="open && active >= 0 ? listId + '-' + active : undefined"
     :disabled="disabled" @keydown="keydown" @click="open ? open = false : expand()">
-    <span>{{ options[selected]?.label ?? '请选择' }}</span>
+    <span>{{ options[selected]?.label ?? placeholder ?? '请选择' }}</span>
   </button>
   <Teleport to="body" :disabled="inDialog">
     <div v-if="open" :id="listId" ref="panel" :popover="inDialog ? 'manual' : undefined" class="select-list" role="listbox" :aria-label="label" :style="position">

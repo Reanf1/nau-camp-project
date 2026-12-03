@@ -19,9 +19,11 @@ def inputs(session, project, meeting):
     minutes, items = current(session, meeting)
     linked = session.scalar(select(MeetingProject.id).filter_by(meeting_id=meeting.id, project_id=project.id,
                                                                relation_source="confirmed"))
-    assigned = session.scalars(select(MeetingItemAllocation.minutes_item_id).filter_by(
+    allocations = session.scalars(select(MeetingItemAllocation).filter_by(
         meeting_id=meeting.id, project_id=project.id, status="confirmed")).all()
-    items = [items[i] for i in assigned if i in items]
+    if allocations and all(a.target_action for a in allocations):
+        raise AppError(409, 40903, "这些事项已写入项目，可在事项归属中直接修改")
+    items = [items[a.minutes_item_id] for a in allocations if a.minutes_item_id in items and not a.target_action]
     if not linked or not items:
         raise AppError(422, 42215, "请先确认本项目的事项归属")
     context = {"items": [], "project_name": project.name}
@@ -35,7 +37,7 @@ def inputs(session, project, meeting):
         context["items"].append(dict(id=item.id, item_type=item.item_type, content=item.content, owner=item.owner,
                                      due_time_display=item.due_time_display, evidence=evidence))
     for kind, (entity, _, _) in ENTITY.items():
-        context[kind + "s"] = [snapshot(e) for e in session.scalars(select(entity).filter_by(project_id=project.id))]
+        context[kind + "s"] = [snapshot(e) for e in session.scalars(select(entity).filter_by(project_id=project.id, deleted=False))]
     return minutes, context, refs
 
 
@@ -154,7 +156,7 @@ def resolve(db, rid, body):
                         raise conflict()
                     target = session.get(entity, tid)
                     revision = candidates.get(tid) if tid in candidates else getattr(change, "expected_" + kind + "_revision")
-                    if not target or target.project_id != pid or target.revision_no != revision:
+                    if not target or target.deleted or target.project_id != pid or target.revision_no != revision:
                         raise stale()
                 if kind == "fact":
                     key = payload.get("metric_key") or (target.metric_key if target else None)

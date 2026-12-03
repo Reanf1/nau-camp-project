@@ -160,7 +160,7 @@ def test_metadata_mock_validates_and_accepts_utf8_file(client, config):
            "背景：筹备。\n参会人员：赵宁、李航、赵宁。\n李航：收到。")
     result = client.post(url, files={"file": ("会议.txt", raw.encode("utf-8-sig"))})
     assert data(result) == {"title": "活动筹备", "meeting_date": "2026-11-30",
-                            "meeting_hour": "15:00", "participants": ["赵宁", "李航"]}
+                            "meeting_hour": "15:30", "participants": ["赵宁", "李航"]}
     record, = logs(client)
     assert (record.biz_type, record.biz_id, record.minutes_id, record.trace_id, record.status) == (
         "metadata_extract", 0, None, result.json()["trace_id"], "success")
@@ -218,7 +218,7 @@ def test_metadata_fast_request_retry_repair_and_filtering(client, config, monkey
 
 
 @pytest.mark.parametrize("day,hour,expected", [("2026-02-29","24:00",None), ("","15:69",None),
-                                               ("明天","15:30","15:00"), (None," 0:01 ","00:00")])
+                                               ("明天","15:30","15:30"), (None," 0:01 ","00:01")])
 def test_metadata_normalizes_nullable_fields(client, config, monkeypatch, day, hour, expected):
     result = {"title":"  ", "meeting_date":day, "meeting_hour":hour, "participants":[]}
     config.llm_provider = "openai"

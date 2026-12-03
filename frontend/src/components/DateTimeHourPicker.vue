@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { containsPointer } from '../utils/dialogPointer'
-import { calendarDate, calendarDays, currentMeetingTime, hours, meetingTime, parseMeetingDate, parseMeetingHour } from '../utils/meetingForm'
+import { calendarDate, calendarDays, currentMeetingTime, hours, minutes, meetingTime, parseMeetingDate, parseMeetingHour } from '../utils/meetingForm'
 
 defineProps<{ invalid?: boolean }>()
 const date = defineModel<string>('date', { required: true })
 const hour = defineModel<string>('hour', { required: true })
 const field = ref<HTMLElement>(), panel = ref<HTMLElement>(), trigger = ref<HTMLButtonElement>()
 const dateInput = ref<HTMLInputElement>(), hourInput = ref<HTMLInputElement>()
-const id = useId(), open = ref(false), tab = ref<'date' | 'hour'>('date')
+const id = useId(), open = ref(false), tab = ref<'date' | 'hour' | 'minute'>('date')
 const dateText = ref(''), hourText = ref(''), month = ref(new Date()), hint = ref('')
 const days = computed(() => calendarDays(month.value))
 const display = computed(() => meetingTime({ meeting_date: date.value, meeting_hour: hour.value }))
@@ -38,7 +38,7 @@ function close(restoreFocus = true) {
   open.value = false
   if (restoreFocus) trigger.value?.focus({ preventScroll: true })
 }
-// 浮层和触发框共同组成一个控件，切换日期、整点或手输时均保持打开。
+// 浮层和触发框共同组成一个控件，切换日期、时分或手输时均保持打开。
 function outsidePress(event: PointerEvent) {
   const path = event.composedPath()
   if (!field.value || !panel.value || path.includes(field.value) || path.includes(panel.value)) return
@@ -68,6 +68,12 @@ function pickDate(value: string) {
   if (parsed) month.value = parsed
   hint.value = ''
 }
+function pickTime(value: string) {
+  const [h, m] = (parseMeetingHour(hourText.value) ?? '00:00').split(':')
+  if (tab.value === 'hour') { hourText.value = value + ':' + m; tab.value = 'minute' }
+  else hourText.value = h + ':' + value
+  hint.value = ''
+}
 function now() {
   const current = currentMeetingTime()
   pickDate(current.meeting_date); hourText.value = current.meeting_hour
@@ -75,7 +81,7 @@ function now() {
 function confirm() {
   const parsed = parseMeetingDate(dateText.value.trim()), chosenHour = parseMeetingHour(hourText.value)
   if (!parsed || !chosenHour) {
-    hint.value = !parsed ? '请输入有效日期，例如 2026-12-01' : '请选择整点，例如 15:00'
+    hint.value = !parsed ? '请输入有效日期，例如 2026-12-01' : '请输入有效时间，例如 15:30'
     const input = !parsed ? dateInput : hourInput
     input.value?.focus()
     return
@@ -103,15 +109,15 @@ onBeforeUnmount(stopTracking)
   <div ref="field" class="hour-picker">
     <div class="hour-field">
       <button ref="trigger" type="button" class="hour-trigger" aria-haspopup="dialog" :aria-controls="id"
-        :aria-expanded="open" :aria-invalid="!!invalid" :aria-label="'会议时间，' + (display || '请选择日期和整点')"
-        @click="toggle"><span aria-hidden="true">◷</span>{{ display || '请选择日期和整点' }}</button>
+        :aria-expanded="open" :aria-invalid="!!invalid" :aria-label="'会议时间，' + (display || '请选择日期和时间')"
+        @click="toggle"><span aria-hidden="true">◷</span>{{ display || '请选择日期和时间' }}</button>
       <button v-if="display" type="button" class="hour-clear" aria-label="清空会议时间" @click="clear">×</button>
     </div>
-    <div :id="id" ref="panel" popover="manual" role="dialog" aria-label="选择会议日期和整点" class="hour-panel">
+    <div :id="id" ref="panel" popover="manual" role="dialog" aria-label="选择会议日期和时间" class="hour-panel">
       <div class="picker-inputs">
         <input ref="dateInput" :value="dateText" aria-label="会议日期" placeholder="年-月-日"
           @focus="tab = 'date'" @click="tab = 'date'" @input="pickDate(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="confirm" />
-        <input ref="hourInput" v-model="hourText" aria-label="会议整点" placeholder="选择整点"
+        <input ref="hourInput" v-model="hourText" aria-label="会议时分" placeholder="如 23:34"
           @focus="tab = 'hour'" @click="tab = 'hour'" @input="hint = ''" @keydown.enter.prevent="confirm" />
       </div>
       <div class="picker-body">
@@ -127,13 +133,16 @@ onBeforeUnmount(stopTracking)
             <span v-for="weekday in '日一二三四五六'" :key="weekday">{{ weekday }}</span>
             <button v-for="day in days" :key="day.value" type="button" :class="{ adjacent: !day.inMonth }"
               :aria-label="day.value" :aria-pressed="dateText === day.value" :disabled="!parseMeetingDate(day.value)"
-              @click="pickDate(day.value)">{{ day.day }}</button>
+              @click="pickDate(day.value); tab = 'hour'">{{ day.day }}</button>
           </div>
         </template>
-        <div v-else class="hours-grid">
-          <button v-for="value in hours" :key="value" type="button" :aria-pressed="value === parseMeetingHour(hourText)"
-            @click="hourText = value; hint = ''">{{ value }}</button>
-        </div>
+        <template v-else>
+          <div class="time-steps"><button type="button" :aria-pressed="tab === 'hour'" @click="tab = 'hour'">小时</button>
+            <button type="button" :aria-pressed="tab === 'minute'" @click="tab = 'minute'">分钟</button></div>
+          <div class="hours-grid"><button v-for="value in tab === 'hour' ? hours : minutes" :key="tab + value" type="button"
+            :aria-label="value + (tab === 'hour' ? ' 时' : ' 分')" :aria-pressed="value === hourText.split(':')[tab === 'hour' ? 0 : 1]"
+            @click="pickTime(value)">{{ value }}</button></div>
+        </template>
       </div>
       <p v-if="hint" class="field-error" role="alert">{{ hint }}</p>
       <div class="picker-actions"><button type="button" class="quiet" @click="now">此刻</button>
@@ -164,7 +173,8 @@ onBeforeUnmount(stopTracking)
 .calendar-grid span { padding-block: .35rem; color: var(--muted); font-size: .8rem; border-bottom: 1px solid var(--line); }
 .calendar-grid button { width: 2rem; justify-self: center; border-radius: 50%; }
 .calendar-grid .adjacent { color: #77837a; }
-.hours-grid { grid-template-columns: repeat(4, 1fr); margin-top: .6rem; }
+.time-steps { display: flex; gap: .35rem; margin-top: .5rem; }
+.hours-grid { grid-template-columns: repeat(6, 1fr); margin-top: .6rem; }
 .hour-panel button[aria-pressed="true"] { color: white; background: var(--ink); }
 .picker-actions { justify-content: flex-end; margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--line); }
 .picker-actions button { min-height: 1.9rem; }

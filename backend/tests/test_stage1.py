@@ -64,7 +64,7 @@ def test_p1_02_task_owners_dates_do_not_bleed(client):
 @pytest.mark.parametrize("field,value", [
     ("title", None), ("title", " \u3000 "), ("meeting_date", None), ("meeting_date", "2026-02-30"),
     ("meeting_date", "2026-1-01"), ("meeting_date", "2026-12-01T00:00:00"), ("meeting_date", 1704067200),
-    ("meeting_hour", None), ("meeting_hour", "9:00"), ("meeting_hour", "23:01"), ("meeting_hour", "24:00")])
+    ("meeting_hour", None), ("meeting_hour", "9:00"), ("meeting_hour", "23:60"), ("meeting_hour", "24:00")])
 def test_invalid_meeting_fields(client, multipart, field, value):
     fields = dict(METADATA)
     if value is None:

@@ -209,7 +209,7 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
 
 
 METADATA_PROMPT = """只根据提供的会议原文提取元数据，以 JSON 返回 title、meeting_date、meeting_hour、participants。
-标题要简短。日期仅用 YYYY-MM-DD，开会整点仅用 HH:00（00:00 到 23:00）。未知值用 null。
+标题要简短。日期仅用 YYYY-MM-DD，开会时间用 HH:mm，保留原文分钟（00:00 到 23:59）。未知值用 null。
 不要把行动截止时间当成开会时间。participants 只采纳明确的参会人或出席人员名单、行首真实发言人署名（如“陈晨：”），
 或叙述稿中明确说明某人出席本次会议的句子。禁止把正文里仅被提及、讨论或联系的人（包括外部嘉宾、未到场同事）列为参会人。
 说话人 1、发言人 1、Speaker 1、SPEAKER_01 等匿名标签不能作为姓名。若没有名单且发言人全部匿名，participants 必须返回 []。
@@ -230,8 +230,8 @@ def _parse_metadata(raw, text, spans):
             fields["meeting_date"] = None
     if "meeting_hour" in fields:
         value = fields["meeting_hour"]
-        clock = re.fullmatch(r"([0-9]|[01][0-9]|2[0-3]):[0-5][0-9]", value.strip()) if isinstance(value, str) else None
-        fields["meeting_hour"] = f"{int(clock[1]):02d}:00" if clock else None
+        clock = re.fullmatch(r"([0-9]|[01][0-9]|2[0-3]):([0-5][0-9])", value.strip()) if isinstance(value, str) else None
+        fields["meeting_hour"] = f"{int(clock[1]):02d}:{clock[2]}" if clock else None
     if isinstance(fields.get("participants"), list):
         names = distinct_names(n for n in fields["participants"] if isinstance(n, str))
         fields["participants"] = metadata_participants(text, spans, names)

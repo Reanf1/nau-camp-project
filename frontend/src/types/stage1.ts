@@ -34,6 +34,7 @@ export interface MetadataExtractOut {
 }
 
 export interface Meeting extends Stamp {
+  meeting_datetime: string
   id: number
   title: string
   meeting_date: string
@@ -153,6 +154,9 @@ export interface MinutesPatch {
 
 // 用互斥的两种原文输入决定 JSON 或 multipart，避免同时提交文本和文件。
 export type Transcript = { raw_text: string } | { file: File }
+export type MeetingTimeInput = { meeting_datetime: string; meeting_date?: string; meeting_hour?: string } |
+  { meeting_date: string; meeting_hour: string; meeting_datetime?: string }
+
 export interface MeetingFields {
   title: string
   meeting_date: string

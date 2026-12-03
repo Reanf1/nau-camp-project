@@ -4,7 +4,7 @@ import { ApiError, errorText } from '../api/client'
 import { createMeeting, extractMeetingMetadata, updateMeeting } from '../api/stage1'
 import type { Meeting, MeetingFields } from '../types/stage1'
 import { askDraft } from '../utils/decisions'
-import { serverFieldErrors, validateMeeting, type FieldErrors } from '../utils/meetingForm'
+import { meetingParts, serverFieldErrors, validateMeeting, type FieldErrors } from '../utils/meetingForm'
 import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 import AudioProofreadPanel from './AudioProofreadPanel.vue'
 import AppDialog from './AppDialog.vue'
@@ -14,7 +14,7 @@ import TranscriptInput from './TranscriptInput.vue'
 const props = defineProps<{ meeting?: Meeting; defaultProjectId?: number }>()
 const emit = defineEmits<{ close: []; saved: [meeting: Meeting, next: 'close' | 'open' | 'generate'] }>()
 const initial = props.meeting
-const title = ref(initial?.title ?? ''), date = ref(initial?.meeting_date ?? ''), hour = ref(initial?.meeting_hour ?? '')
+const title = ref(initial?.title ?? ''), date = ref(meetingParts(initial).meeting_date), hour = ref(meetingParts(initial).meeting_hour)
 const participants = ref(initial?.participants.join('、') ?? ''), source = ref(newTranscript())
 let lastExtractedParticipants: string | undefined
 const audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
@@ -29,7 +29,7 @@ const fields = computed<MeetingFields>(() => ({
 }))
 // 编辑主题仅提交确实改过的字段，避免覆盖另一窗口刚回填的参会人。
 const changes = computed(() => Object.fromEntries(Object.entries(fields.value).filter(([key, value]) =>
-  !initial || JSON.stringify(initial[key as keyof MeetingFields]) !== JSON.stringify(value))))
+  !initial || JSON.stringify(({ ...initial, ...meetingParts(initial) })[key as keyof MeetingFields]) !== JSON.stringify(value))))
 const dirty = computed(() => initial ? Object.keys(changes.value).length > 0 :
   Boolean(title.value || date.value || hour.value || participants.value || source.value.text || source.value.file || audioPanel.value?.hasFile))
 

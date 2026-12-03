@@ -3,10 +3,16 @@ import { userErrorText } from './errorText.ts'
 
 export type MeetingField = keyof MeetingFields | 'transcript'
 export type FieldErrors = Partial<Record<MeetingField, string>>
-export const hours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0') + ':00')
-export const meetingTime = (meeting: Pick<MeetingFields, 'meeting_date' | 'meeting_hour'>) =>
-  [meeting.meeting_date, meeting.meeting_hour].filter(Boolean).join(' ')
+export const hours = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'))
+export const minutes = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, '0'))
 
+// 会议时间是当地墙上时钟时间，组合字段优先，不能按 UTC 再转换一次。
+export function meetingParts(meeting?: { meeting_datetime?: string; meeting_date?: string | null; meeting_hour?: string | null }) {
+  const [date, time] = meeting?.meeting_datetime?.split('T') ?? []
+  return { meeting_date: date || meeting?.meeting_date || '', meeting_hour: time?.slice(0, 5) || meeting?.meeting_hour || '' }
+}
+export const meetingTime = (meeting: Parameters<typeof meetingParts>[0]) =>
+  Object.values(meetingParts(meeting)).filter(Boolean).join(' ')
 const pad = (value: number) => String(value).padStart(2, '0')
 export const calendarDate = (date: Date) =>
   [String(date.getFullYear()).padStart(4, '0'), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
@@ -18,8 +24,8 @@ export function parseMeetingDate(value: string) {
 }
 
 export function parseMeetingHour(value: string) {
-  const match = /^(\d{1,2})(?::00)?$/.exec(value.trim())
-  return match ? hours[Number(match[1])] ?? null : null
+  const match = /^(\d{1,2})(?::([0-5]\d))?$/.exec(value.trim())
+  return match && Number(match[1]) < 24 ? pad(Number(match[1])) + ':' + (match[2] ?? '00') : null
 }
 
 // 月历从周日开始，补齐前后月份，始终显示完整的六周。
@@ -39,12 +45,12 @@ export function localMinute(timestamp: string) {
   return Number.isNaN(date.getTime()) ? '未记录' : calendarDate(date) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
 }
 
-// 会议日期和整点按北京时间填写，导入与修改时间则按查看者本地时间显示。
+// 会议日期和时分按北京时间填写，导入与修改时间则按查看者本地时间显示。
 export function currentMeetingTime(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric',
-    month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(now)
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now)
   const get = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)!.value
-  return { meeting_date: [get('year'), get('month'), get('day')].join('-'), meeting_hour: get('hour') + ':00' }
+  return { meeting_date: [get('year'), get('month'), get('day')].join('-'), meeting_hour: get('hour') + ':' + get('minute') }
 }
 
 export function validateMeeting(fields: MeetingFields): FieldErrors {
@@ -52,7 +58,7 @@ export function validateMeeting(fields: MeetingFields): FieldErrors {
   if (!fields.title.trim()) errors.title = '请填写会议主题'
   else if (Array.from(fields.title.trim()).length > 255) errors.title = '会议主题最多 255 个字符'
   if (!parseMeetingDate(fields.meeting_date)) errors.meeting_date = '请选择会议日期'
-  if (!hours.includes(fields.meeting_hour)) errors.meeting_hour = '请选择会议整点时间'
+  if (!/^\d{2}:\d{2}$/.test(fields.meeting_hour) || !parseMeetingHour(fields.meeting_hour)) errors.meeting_hour = '请输入有效的小时和分钟'
   if (fields.participants?.some(name => Array.from(name).length > 128)) errors.participants = '每位参会人的姓名最多 128 个字符'
   return errors
 }
@@ -63,9 +69,9 @@ export function serverFieldErrors(data: unknown): FieldErrors {
   for (const problem of data) {
     if (typeof problem?.field !== 'string') continue
     const field = problem.field.replace(/^body\./, '').split('.')[0]
-    const key = field === 'raw_text' || field === 'file' ? 'transcript' : field
+    const key = field === 'meeting_datetime' ? 'meeting_hour' : field === 'raw_text' || field === 'file' ? 'transcript' : field
     if (!['title', 'meeting_date', 'meeting_hour', 'participants', 'transcript'].includes(key)) continue
-    const defaults = { title: '请检查会议主题', meeting_date: '请检查会议日期', meeting_hour: '请选择有效整点',
+    const defaults = { title: '请检查会议主题', meeting_date: '请检查会议日期', meeting_hour: '请输入有效的小时和分钟',
       participants: '请检查参会人姓名', transcript: '请检查会议原文' }
     errors[key as MeetingField] = userErrorText(problem.message ?? '', 0, defaults[key as MeetingField])
   }

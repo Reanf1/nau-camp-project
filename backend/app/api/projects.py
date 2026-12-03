@@ -8,10 +8,13 @@ from starlette.responses import FileResponse
 
 from app.api.routes import error_responses
 from app.core.errors import AppError, ok
-from app.models.projects import Project, ProjectReview, ProjectTask
+from app.models.projects import Project, ProjectReview
 from app.schemas.api import DocumentOut, Envelope
-from app.schemas.projects import (AllocationConfirm, AllocationsOut, ChangeOut, FactOut, Manual, Migrate, ProjectCreate,
+from app.schemas.projects import (AllocationConfirm, AllocationsOut, FactOut, Manual, Migrate, ProjectCreate,
     ProjectDetail, ProjectEdit, ProjectOut, RequestId, Resolve, ReviewOut, SpeechConfirm, SpeechOut, TaskOut)
+from app.services import project_ledger as ledger, project_cleanup, meeting_progress
+from app.schemas.projects import ConclusionOut, ConclusionPayload, EventOut, LinkMeeting, ProjectProgress, TaskPayload
+from app.models.projects import MeetingProject
 from app.services import allocation_service, project_changes, project_store, review_service, speech_service
 from app.services.meeting_service import meeting_jobs, meeting_row
 
@@ -115,8 +118,10 @@ def delete_project(request: Request, project_id: int):
 def entities(request, pid, kind):
     with request.app.state.db.read() as session:
         project_store.project_row(session, pid)
+        if kind in ledger.MODELS:
+            return ok(ledger.list_entities(session,pid,kind))
         model = project_store.ENTITY[kind][0]
-        rows = session.scalars(select(model).filter_by(project_id=pid).order_by(model.id))
+        rows = session.scalars(select(model).filter_by(project_id=pid,deleted=False).order_by(model.id))
         return ok([project_store.entity_out(session, kind, e) for e in rows])
 
 
@@ -130,21 +135,108 @@ def facts(request: Request, project_id: int):
     return entities(request, project_id, "fact")
 
 
-@router.get("/tasks/{task_id}/history", response_model=Envelope[list[ChangeOut]])
-def task_history(request: Request, task_id: int):
+@router.get("/projects/{project_id}/conclusions", response_model=Envelope[list[ConclusionOut]])
+def conclusions(request: Request, project_id: int):
+    return entities(request,project_id,"conclusion")
+
+
+def edit_entity(request, pid, kind, eid, payload, deleting=False):
+    with request.app.state.db.write() as session:
+        project = project_store.project_row(session,pid,lock=True)
+        target = ledger.get_entity(session,project,kind,eid) if eid is not None else None
+        entity,_ = ledger.write(session,project,kind,target,payload.model_dump(mode="json",exclude_unset=True) if payload else {},
+                                deleting=deleting)
+        project.state_revision += 1
+        project_store.invalidate(session,project_id=pid)
+        return ok(ledger.public(session,kind,entity))
+
+
+@router.post("/projects/{project_id}/tasks", response_model=Envelope[TaskOut])
+def create_task(request: Request, project_id: int, body: TaskPayload):
+    return edit_entity(request,project_id,"task",None,body)
+
+
+@router.patch("/projects/{project_id}/tasks/{task_id}", response_model=Envelope[TaskOut])
+def edit_task(request: Request, project_id: int, task_id: int, body: TaskPayload):
+    return edit_entity(request,project_id,"task",task_id,body)
+
+
+@router.delete("/projects/{project_id}/tasks/{task_id}", response_model=Envelope[TaskOut])
+def delete_task(request: Request, project_id: int, task_id: int):
+    return edit_entity(request,project_id,"task",task_id,None,True)
+
+
+@router.post("/projects/{project_id}/conclusions", response_model=Envelope[ConclusionOut])
+def create_conclusion(request: Request, project_id: int, body: ConclusionPayload):
+    return edit_entity(request,project_id,"conclusion",None,body)
+
+
+@router.patch("/projects/{project_id}/conclusions/{conclusion_id}", response_model=Envelope[ConclusionOut])
+def edit_conclusion(request: Request, project_id: int, conclusion_id: int, body: ConclusionPayload):
+    return edit_entity(request,project_id,"conclusion",conclusion_id,body)
+
+
+@router.delete("/projects/{project_id}/conclusions/{conclusion_id}", response_model=Envelope[ConclusionOut])
+def delete_conclusion(request: Request, project_id: int, conclusion_id: int):
+    return edit_entity(request,project_id,"conclusion",conclusion_id,None,True)
+
+
+@router.post("/projects/{project_id}/meetings", response_model=Envelope[ProjectDetail])
+def add_meeting(request: Request, project_id: int, body: LinkMeeting):
+    with request.app.state.db.write() as session:
+        meeting = meeting_row(session,body.meeting_id,lock=True)
+        project = project_store.project_row(session,project_id,lock=True)
+        if ledger.link(session,project,meeting,"manual"):
+            project.state_revision += 1
+            meeting.allocation_revision += 1
+            project_store.invalidate(session,meeting_id=meeting.id)
+            project_store.invalidate(session,project_id=project.id)
+        return ok(project_store.detail(session,project))
+
+
+@router.delete("/projects/{project_id}/meetings/{meeting_id}", response_model=Envelope[ProjectDetail])
+def remove_meeting(request: Request, project_id: int, meeting_id: int):
+    with request.app.state.db.write() as session:
+        meeting = meeting_row(session,meeting_id,lock=True)
+        project = project_store.project_row(session,project_id,lock=True)
+        if not session.scalar(select(MeetingProject.id).filter_by(project_id=project_id,meeting_id=meeting_id)):
+            raise AppError(404,40401,"此会议未关联该项目")
+        project_cleanup.unlink(session,project,meeting,"remove_meeting")
+        meeting.allocation_revision += 1
+        project_store.invalidate(session,meeting_id=meeting.id)
+        return ok(project_store.detail(session,project))
+
+
+def item_history(request,kind,eid):
     with request.app.state.db.read() as session:
-        task = session.get(ProjectTask, task_id)
-        if not task:
-            raise AppError(404, 40401, "任务不存在")
-        project_store.project_row(session, task.project_id)
-        return ok(project_store.history(session, tid=task_id))
+        entity = session.get(ledger.MODELS[kind],eid)
+        if not entity:
+            raise AppError(404,40401,"项目条目不存在")
+        project_store.project_row(session,entity.project_id)
+        return ok(ledger.history(session,entity.project_id,kind,eid))
 
 
-@router.get("/projects/{project_id}/history", response_model=Envelope[list[ChangeOut]])
+@router.get("/tasks/{task_id}/history", response_model=Envelope[list[EventOut]])
+def task_history(request: Request, task_id: int):
+    return item_history(request,"task",task_id)
+
+
+@router.get("/conclusions/{conclusion_id}/history", response_model=Envelope[list[EventOut]])
+def conclusion_history(request: Request, conclusion_id: int):
+    return item_history(request,"conclusion",conclusion_id)
+
+
+@router.get("/projects/{project_id}/history", response_model=Envelope[list[EventOut]])
 def history(request: Request, project_id: int):
     with request.app.state.db.read() as session:
-        project_store.project_row(session, project_id)
-        return ok(project_store.history(session, pid=project_id))
+        project_store.project_row(session,project_id)
+        return ok(ledger.history(session,project_id))
+
+
+@router.get("/meetings/{meeting_id}/project-progress", response_model=Envelope[ProjectProgress])
+def progress(request: Request, meeting_id: int, project_id: int | None = None):
+    with request.app.state.db.read() as session:
+        return ok(meeting_progress.get(session,meeting_row(session,meeting_id),project_id))
 
 
 @router.post("/meetings/{meeting_id}/allocations:suggest", response_model=Envelope[AllocationsOut])

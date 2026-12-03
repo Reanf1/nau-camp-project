@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     llm_provider: str = "dashscope"
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_api_key: SecretStr = SecretStr("")
-    llm_model: str = "deepseek-v4.1-flash"
+    llm_model: str = "deepseek-v4.1-flash-1017"
     llm_decision_model: str = ""
     llm_enable_thinking: bool = False
     llm_decision_enable_thinking: bool = True

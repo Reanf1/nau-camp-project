@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import AppSelect from '../components/AppSelect.vue'
-import { namedOptions } from '../utils/selectOptions'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 import 'element-plus/es/components/dropdown/style/css'
@@ -12,10 +10,8 @@ import {
 import type { Document, ExportFormat, Meeting, Minutes, RegenerateScope, Ref as Source } from '../types/stage1'
 import AudioProofreadPanel from '../components/AudioProofreadPanel.vue'
 import AllocationPanel from '../components/AllocationPanel.vue'
-import ProjectReviewPanel from '../components/ProjectReviewPanel.vue'
-import { getAllocations, listProjects } from '../api/stage2'
+import ProjectProgressPanel from '../components/ProjectProgressPanel.vue'
 import { querySource } from '../utils/project'
-import type { ProjectOut } from '../types/stage2'
 import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
@@ -49,13 +45,9 @@ async function closeAudio() {
   }
   audioOpened.value = false
 }
-const assignedProjects = ref<ProjectOut[]>([]), projectId = ref<number>()
-const progressLoading = ref(false), progressError = ref(''), progressRetry = ref(0)
-function assigned(projects: ProjectOut[]) {
-  assignedProjects.value = projects
-  const wanted = Number(route.query.project) || projectId.value
-  projectId.value = projects.some(p => p.id === wanted) ? wanted : projects[0]?.id
-}
+// 查看出处只切换页签，保留已打开的归属表单及字段草稿。
+const allocationOpened = ref(false)
+watch(tab, value => { if (value === 'projects') allocationOpened.value = true }, { immediate: true })
 const sourceQuery = computed(() => querySource(route.query))
 const limits = inject(limitsKey)
 const meeting = ref<Meeting>(), latest = ref<Document>(), minutes = ref<Minutes | null>(null), draft = ref<MinutesDraft>()
@@ -89,20 +81,6 @@ function hasSavedCopy(value: Minutes | null) {
   return value && (value.status === 'saved' || (value.document_id !== null && value.revision_no > 0))
 }
 const saved = computed(() => Boolean(hasSavedCopy(minutes.value)))
-// 单独打开项目进度也能读取当前已确认归属，候选关联不会进入比对列表。
-watch([tab, saved, () => minutes.value?.revision_no, () => minutes.value?.needs_regenerate, progressRetry],
-  async (_, __, onCleanup) => {
-    if (tab.value !== 'progress' || !saved.value || minutes.value?.needs_regenerate) return
-    let current = true
-    onCleanup(() => { current = false })
-    progressLoading.value = true; progressError.value = ''
-    try {
-      const [data, projects] = await Promise.all([getAllocations(id), listProjects()])
-      const ids = new Set(data.allocations.filter(row => row.status === 'confirmed').map(row => row.project_id))
-      if (current) assigned(projects.filter(project => ids.has(project.id)))
-    } catch (cause) { if (current) progressError.value = errorText(cause) }
-    finally { if (current) progressLoading.value = false }
-  }, { immediate: true })
 const submission = computed(() => minutes.value && draft.value ? buildSubmission(minutes.value, draft.value) : null)
 const dirty = computed(() => Boolean(submission.value && Object.keys(submission.value.patch).length > 1))
 watch(dirty, changed => { if (changed && message.value === '修改已保存') message.value = '' })
@@ -455,21 +433,13 @@ async function exportFile(format: ExportFormat) {
       <AudioProofreadPanel ref="audioPanel" :meeting-id="id" :latest="latest"
         @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
     </AppDialog>
-    <div v-if="tab === 'projects'" class="panel-stack">
+    <div v-if="allocationOpened" v-show="tab === 'projects'" class="panel-stack">
       <template v-if="saved && !minutes?.needs_regenerate">
-        <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要纳入比对的修改。</p>
-        <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" :action-items="minutes?.action_items ?? []" />
+        <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要归入项目的修改。</p>
+        <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="refreshSyncedMinutes" />
       </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
     </div>
-    <div v-if="tab === 'progress'" class="panel-stack">
-      <template v-if="saved && !minutes?.needs_regenerate">
-        <p v-if="progressLoading" role="status" class="meta">正在读取已归属项目…</p>
-        <p v-else-if="progressError" role="alert" class="notice error">{{ progressError }} <button @click="progressRetry++">重试</button></p>
-        <template v-else-if="assignedProjects.length"><label class="project-picker">选择要比对的项目<AppSelect v-model="projectId" label="选择要比对的项目" :options="namedOptions(assignedProjects)" /></label>
-          <ProjectReviewPanel v-if="projectId" :key="projectId" :project-id="projectId" :meeting-id="id" @resolved="refreshSyncedMinutes" />
-        </template><p v-else class="meta">暂无已确认归属的项目，可前往「事项归属」确认。</p>
-      </template><p v-else class="notice amber">请先生成与最新原文对应的纪要。</p>
-    </div>
+    <ProjectProgressPanel v-if="tab === 'progress'" :meeting-id="id" @allocate="switchTab('projects')" />
     <div v-show="tab === 'minutes'">
     <p v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="notice amber">
       请先在原录音中确认校对稿，再生成纪要。</p>

@@ -26,10 +26,10 @@ async function render(name, prepare, props = {}, path = '/test/2') {
     const { ID_INJECTION_KEY, ZINDEX_INJECTION_KEY } = await vite.ssrLoadModule('element-plus')
     app.provide(ID_INJECTION_KEY, { prefix: 1, current: 0 })
     app.provide(ZINDEX_INJECTION_KEY, { current: 0 })
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:section/:id?', component }] })
-    app.use(router)
-    await router.push(path)
   }
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:section/:id?', component }] })
+  app.use(router)
+  await router.push(path)
   app.provide(limitsKey, ref(limits))
   const checks = []
   app.mixin({ serverPrefetch() {
@@ -93,10 +93,10 @@ test('草稿录音自动转写，失败按任务重试，提交多次替换姓�
     const body = JSON.parse(data)
     if (url.endsWith('/extract-metadata')) {
       assert.deepEqual(body, { raw_text: draft.raw_text })
-      return { code: 0, data: { title: '筹备会', meeting_date: '2026-12-01', meeting_hour: '09:00', participants: ['李明'] } }
+      return { code: 0, data: { title: '筹备会', meeting_date: '2026-12-01', meeting_hour: '15:30', participants: ['李明'] } }
     }
     assert.equal(url, '/v1/meetings')
-    assert.deepEqual(body, { ...draft, title: '筹备会', meeting_date: '2026-12-01', meeting_hour: '09:00', participants: ['李明'] })
+    assert.deepEqual(body, { ...draft, title: '筹备会', meeting_date: '2026-12-01', meeting_hour: '15:30', participants: ['李明'] })
     return { code: 0, data: { id: 3 } }
   }
   try {
@@ -168,50 +168,37 @@ test('上传 Word 后展示完整原文，编辑后提取信息和建会均使�
   assert.deepEqual(calls, ['/v1/meetings/parse-document', '/v1/meetings/extract-metadata', '/v1/meetings'])
 })
 
-test('归属弹窗立即创建真实项目并刷新列表，同组建议选中新项目后按已有项目确认', async () => {
-  const rows = [1, 2, 3].map(id => ({ minutes_item_id: id, draft_key: id < 3 ? 'g' : null,
-    proposed_new_project_name: id < 3 ? '物资借还' : null, item_type: id === 2 ? 'action_item' : 'conclusion', project_id: null, content: '事项' + id }))
+test('归属弹窗创建项目后自动选中，目标列表按项目缓存，其他事项不随之入账', async () => {
+  const rows = [1, 2].map(id => ({ minutes_item_id: id, item_type: id === 2 ? 'action_item' : 'conclusion', content: '事项' + id,
+    item_status: 'in_progress', owner: '李明', owner_status: 'explicit', due_date_status: 'tbd', source_refs: [] }))
   const allocations = { minutes_revision: 2, allocation_revision: 1, allocations: rows }
-  const projects = [], calls = []
+  const project = { id: 8, name: '物资借还', description: '社团物资' }, calls = []
   respond = ({ url, method, data }) => {
     calls.push(method + ' ' + url)
-    if (url === '/v1/projects') {
-      if (method === 'get') return { code: 0, data: [...projects] }
-      const project = { id: 8, ...JSON.parse(data) }
-      projects.push(project)
-      return { code: 0, data: project }
-    }
-    return { code: 0, data: allocations }
+    if (url.endsWith('/allocations')) return { code: 0, data: allocations }
+    if (method === 'post') { assert.equal(JSON.parse(data).name, project.name); return { code: 0, data: project } }
+    return { code: 0, data: [] }
   }
   let panel
   const html = await render('AllocationPanel', async (name, state) => {
     if (name === 'AllocationPanel') {
       panel = state
-      await panel.load()
-      state.changeDecision(rows[2], 'assign_existing')
-      state.changeDecision(rows[2], 'assign_new')
-      assert.deepEqual(state.creating.ids, [3])
-      assert.equal(state.choices[3].decision, 'assign_existing')
-      state.creating = undefined
-      state.createSuggested(rows[0])
+      await state.load()
+      state.changeDecision(rows[0], 'assign_new')
+      assert.equal(state.creating.minutes_item_id, 1)
+      assert.equal(state.choices[1].decision, 'unassign')
     } else if (name === 'ProjectEditDialog') {
-      assert.equal(state.name, '物资借还')
-      state.description = '社团物资'
-      await state.save()
+      state.name = project.name; state.description = project.description; await state.save()
     }
-  }, { meetingId: 2, actionItems: [{ id: 2, owner: '李明', owner_status: 'explicit', due_time_display: null, due_date_status: 'tbd', status: 'in_progress' }] })
-  assert.match(html, /role="combobox" aria-label="目标项目"/)
-  const cards = html.match(/<article[\s\S]*?<\/article>/g)
-  assert.doesNotMatch(cards[0], /目标项目|action-meta/)
-  assert.match(cards[1], /事项2[\s\S]*负责人<\/dt><dd>李明[\s\S]*截止时间<\/dt><dd>待确认[\s\S]*任务状态<\/dt><dd>进行中[\s\S]*归属决定/)
-  assert.match(cards[0], /class="form-grid allocation-fields"/)
-  assert.doesNotMatch(html, /<button\b[^>]*>\s*＋?\s*新建项目\s*<\/button>/)
-  assert.deepEqual(panel.projects, [{ id: 8, name: '物资借还', description: '社团物资' }])
+  }, { meetingId: 2 })
+  assert.match(html, /事项2[\s\S]*负责人<\/dt><dd>李明[\s\S]*截止时间<\/dt><dd>待确认[\s\S]*任务状态<\/dt><dd>进行中/)
+  assert.deepEqual(panel.changed, [1])
   assert.equal(panel.creating, undefined)
-  assert.deepEqual(panel.choices[1], { decision: 'assign_existing', projectId: 8 })
-  assert.deepEqual(panel.choices[2], panel.choices[1])
-  assert.equal(panel.choices[3].decision, 'assign_existing')
-  assert.deepEqual(calls, ['get /v1/projects', 'get /v1/meetings/2/allocations', 'post /v1/projects', 'get /v1/projects'])
+  assert.equal(panel.choices[1].projectId, 8)
+  await panel.selectProject(rows[1], 8)
+  assert.equal(calls.filter(c => c.endsWith('/tasks')).length, 1)
+  assert.equal(calls.filter(c => c.endsWith('/conclusions')).length, 1)
+  assert.ok(!calls.some(c => c.includes(':confirm')))
 })
 
 test('下拉面板在窗口底部仍向下定位，滚动后同步坐标，键盘跳过禁用选项', async () => {
@@ -396,20 +383,18 @@ test('编辑原文认领同一录音，覆盖取消保留草稿，确认后刷�
   assert.match(html, /原文已改，待重新生成/)
 })
 
-test('会议工作台三个页签平级，只有项目进度包含比对面板', async () => {
+test('会议工作台三个页签平级，项目进度始终提供查看项目菜单', async () => {
   for (const tab of ['projects', 'progress']) {
     const html = await render('MeetingWorkbenchView', (name, state) => {
       if (name !== 'MeetingWorkbenchView') return
       state.loading = false
       state.meeting = { title: '例会', participants: [], meeting_date: '2026-12-03', meeting_hour: '09:00' }
       state.minutes = { status: 'saved', revision_no: 1, document_id: 2, action_items: [] }
-      state.assignedProjects = [{ id: 4, name: '活动' }]
-      state.projectId = 4
     }, {}, '/meetings/2?tab=' + tab)
     const tabs = html.match(/<div class="work-tabs meeting-tabs"[^>]*>(.*?)<\/div>/s)[1]
     assert.deepEqual([...tabs.matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(m => m[1]), ['会议纪要', '事项归属', '项目进度'])
     assert.equal(html.includes('AI 识别归属建议'), tab === 'projects')
-    assert.equal(html.includes('选择要比对的项目') && html.includes('项目更新比对'), tab === 'progress')
+    assert.equal(html.includes('aria-label="查看项目"') && html.includes('前往事项归属'), tab === 'progress')
   }
 })
 
@@ -429,10 +414,10 @@ test('项目卡片与详情均显示创建和最后修改时间，编辑入口�
   }
 })
 
-test('归属网格固定两列并在窄屏折行，逐段核听与下拉面板独立滚动', () => {
+test('归属网格保持两列，逐段核听与下拉面板独立滚动', () => {
   const css = readFileSync(new URL('../src/styles/main.css', import.meta.url), 'utf8')
   assert.match(css, /\.allocation-fields\s*\{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
-  assert.match(css, /@media \(max-width: 640px\)\s*\{\s*\.allocation-fields\s*\{\s*grid-template-columns: minmax\(0, 1fr\)/)
+  assert.doesNotMatch(css, /\.allocation-fields\s*\{\s*grid-template-columns: minmax\(0, 1fr\)/)
   for (const cls of ['proof-turns', 'select-list']) {
     const rule = css.match(new RegExp('\\.' + cls + '\\s*\\{([^}]+)'))[1]
     assert.match(rule, /max-height: 240px/)
@@ -492,4 +477,200 @@ test('所有 Vue 页面和组件统一使用自定义下拉框', () => {
   for (const file of globSync('**/*.vue', { cwd: root })) {
     assert.doesNotMatch(readFileSync(new URL(file, root), 'utf8'), /<select\b/i, file)
   }
+})
+
+const event = {
+  id: 1, action: 'update_task', source_kind: 'meeting', created_at: '2026-12-03T01:34:00+00:00', target_type: 'task',
+  target_id: 5, target_code: 'T-005', target_title: '制作海报', meeting_id: 2, meeting_title: '宣传会', meeting_datetime: '2026-12-03T09:33',
+  source_item_type: 'conclusion', source_refs: [{ meeting_id: 6, document_id: 12, segment_index: 3, char_start: 5, char_end: 8, quote: '已发布' }],
+  before_snapshot: { status: 'in_progress', owner: '李明' }, after_snapshot: { status: 'done', owner: '陈晨' }, affected_items: [], active: true,
+}
+test('会议进度只读，单项目默认选中，多项目切换重新读取，结论推进保留跨会出处', async () => {
+  const ids = []
+  respond = ({ url, method, params }) => {
+    assert.equal(url, '/v1/meetings/2/project-progress'); assert.equal(method, 'get')
+    ids.push(params.project_id)
+    return { code: 0, data: { linked_projects: [{ id: 7, name: '宣传' }, { id: 8, name: '物资' }], selected_project_id: params.project_id ?? 7,
+      before_meeting: { prior_meetings: [], tasks: [], conclusions: [] },
+      current_meeting_changes: { project_created_in_meeting: true, meeting_linked: true, conclusion_changes: [], task_changes: [event] } } }
+  }
+  const html = await render('ProjectProgressPanel', async (name, state) => {
+    if (name !== 'ProjectProgressPanel') return
+    await state.load()
+    assert.equal(state.selected, 7)
+    await state.load(8)
+    assert.equal(state.selected, 8)
+  }, { meetingId: 2 })
+  assert.deepEqual(ids, [undefined, 8])
+  for (const label of ['查看项目', '截止本次会议前，该项目暂无更早的会议进展', '本场会议新建了该项目', '由结论推进', '进行中', '已完成', '李明', '陈晨']) assert.ok(html.includes(label), label)
+  assert.match(html, /href="\/meetings\/6\?doc=12&amp;seg=3&amp;start=5&amp;end=8"/)
+})
+test('移除或删除关联会议时嵌套展示每条撤回结果，已删会议保留原名', async () => {
+  for (const action of ['remove_meeting', 'delete_meeting']) {
+    const e = { ...event, action, source_kind: 'manual', meeting_deleted: true, source_refs: [], target_type: 'meeting', active: false,
+      affected_items: [{ entity_type: 'task', id: 1, code: 'T-001', title: '联系场地', disposition: 'deleted' },
+        { entity_type: 'conclusion', id: 1, code: 'C-001', title: '活动地点', disposition: 'reverted' }] }
+    const html = await render('ProjectEvents', () => {}, { events: [e] })
+    assert.match(html, /<ul class="affected-items"[^>]*>[\s\S]*任务 T-001 · 联系场地[\s\S]*已删除[\s\S]*结论 C-001 · 活动地点[\s\S]*已回滚[\s\S]*<\/ul>/)
+    assert.match(html, /来源会议已删除（宣传会）/); assert.doesNotMatch(html, /href="\/meetings\/2"/)
+    assert.match(html, /已撤回/); assert.match(html, /项目内修改/)
+  }
+})
+test('任务和结论维护按条目地址提交修改字段，手工新增的任务默认未开始', async () => {
+  const calls = []
+  respond = ({ url, method, data }) => { calls.push([url, method, JSON.parse(data)]); return { code: 0, data: {} } }
+  for (const [kind, item] of [['task', undefined], ['task', { id: 4, title: '任务', status: 'in_progress', owner: '张三' }],
+    ['conclusion', undefined], ['conclusion', { id: 6, content: '旧结论', note: '原说明' }]]) {
+    await render('ProjectItemDialog', async (name, state) => {
+      if (name !== 'ProjectItemDialog') return
+      if (kind === 'task') { if (item) state.fields.status = 'done'; else state.fields.title = '联系场地' }
+      else if (item) state.fields.note = ''
+      else state.fields.content = '安排线下活动'
+      await state.save()
+    }, { projectId: 9, kind, item })
+  }
+  assert.deepEqual(calls, [
+    ['/v1/projects/9/tasks', 'post', { title: '联系场地', status: 'todo' }],
+    ['/v1/projects/9/tasks/4', 'patch', { status: 'done' }],
+    ['/v1/projects/9/conclusions', 'post', { content: '安排线下活动' }],
+    ['/v1/projects/9/conclusions/6', 'patch', { note: null }],
+  ])
+})
+test('会议信息编辑可按小时再选分钟，也可提交手输时分', async () => {
+  const changes = []
+  await render('DateTimeHourPicker', (name, state) => {
+    if (name !== 'DateTimeHourPicker') return
+    state.dateText = '2026-12-01'; state.hourText = ''; state.tab = 'hour'
+    state.pickTime('23'); assert.equal(state.tab, 'minute')
+    state.pickTime('34'); state.confirm()
+    state.hourText = '09:07'; state.confirm()
+  }, { date: '2026-12-01', hour: '00:00', 'onUpdate:hour': v => changes.push(v) })
+  assert.deepEqual(changes, ['23:34', '09:07'])
+})
+
+test('AI 同组建议可调整项目说明及条目，提交失败保留草稿，重试复用相同请求', async () => {
+  const rows = [1, 2].map(id => ({ minutes_item_id: id, item_type: 'conclusion', item_status: 'open', content: '会议结论' + id, source_refs: [],
+    applied_project_id: null, target_action: null, applied_payload: null }))
+  const suggestion = { draft_key: 'group', proposed_new_project_name: '宣传', project_id: null, target_action: 'create_conclusion',
+    proposed_payload: { note: '建议说明' } }
+  const proposed = rows.map(row => ({ ...row, suggestion }))
+  const result = allocations => ({ minutes_revision: 1, allocation_revision: 3, allocations })
+  const submissions = []
+  let suggested = false
+  respond = ({ url, method, data }) => {
+    if (url.endsWith(':suggest')) { suggested = true; return { code: 0, data: result(proposed) } }
+    if (url.endsWith('/allocations')) return { code: 0, data: result(suggested ? proposed : rows) }
+    if (url.endsWith(':confirm')) {
+      submissions.push(JSON.parse(data))
+      return submissions.length === 1 ? { code: 50301, message: '稍后重试' } : { code: 0, data: result(rows) }
+    }
+    assert.equal(method, 'get')
+    return { code: 0, data: [] }
+  }
+  await render('AllocationPanel', async (name, state) => {
+    if (name !== 'AllocationPanel') return
+    await state.load(true)
+    assert.deepEqual(state.changed, [1, 2])
+    assert.equal(state.choices[1].fields.note, '建议说明')
+    state.choices[1].fields.note = '人工核对'
+    state.openGroup(proposed[0]); assert.equal(state.group.name, '宣传')
+    state.prepareGroup({ draft_key: 'group', name: '宣传筹备', description: '负责宣传物料' })
+    await state.confirm()
+    assert.ok(state.error)
+    assert.equal(state.choices[1].fields.note, '人工核对')
+    await state.confirm()
+    assert.deepEqual(state.changed, [])
+  }, { meetingId: 2 })
+  assert.equal(submissions.length, 2)
+  assert.deepEqual(submissions[0], submissions[1])
+  assert.deepEqual(submissions[0].new_projects, [{ draft_key: 'group', name: '宣传筹备', description: '负责宣传物料' }])
+  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['人工核对', '建议说明'])
+})
+
+test('从项目详情关联已有会议，移除时先确认，再重新读取任务与结论', async () => {
+  const { answer, decision } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const meeting = { id: 3, title: '筹备会', meeting_datetime: '2026-12-03T08:03', relation_source: 'confirmed' }
+  const extra = { ...meeting, id: 6, title: '宣传会', meeting_datetime: '2026-12-03T09:31' }
+  let project = { id: 2, name: '活动', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 1, meetings: [meeting] }
+  const calls = []
+  respond = ({ method, url, data }) => {
+    calls.push(method + ' ' + url)
+    if (url === '/v1/meetings') return { code: 0, data: [meeting, extra] }
+    if (url.endsWith('/meetings') && method === 'post') {
+      assert.deepEqual(JSON.parse(data), { meeting_id: 6 }); project = { ...project, meetings: [meeting, extra] }
+    }
+    if (url.endsWith('/meetings/3') && method === 'delete') project = { ...project, meetings: [extra] }
+    return { code: 0, data: url.endsWith('/projects') ? [project] : /\/(tasks|conclusions)$/.test(url) ? [] : project }
+  }
+  const html = await render('ProjectDetailView', async (name, state) => {
+    if (name !== 'ProjectDetailView') return
+    await state.load()
+    await state.openLink(); assert.deepEqual(state.available.map(v => v.value), [6])
+    state.selectedMeeting = 6; await state.addMeeting()
+    assert.deepEqual(state.related.map(m => m.id), [3, 6])
+    const remove = state.removeMeeting(meeting)
+    assert.match(decision.value.message, /撤回.*任务和结论.*原会议与本项目均保留/)
+    answer('accept'); await remove
+    assert.deepEqual(state.related.map(m => m.id), [6])
+  })
+  assert.match(html, /09:31 · 宣传会/)
+  assert.match(html, /href="\/meetings\/6"/)
+  assert.ok(calls.includes('delete /v1/projects/2/meetings/3'))
+  assert.equal(calls.filter(s => s.endsWith('/tasks')).length, 2)
+  assert.equal(calls.filter(s => s.endsWith('/conclusions')).length, 2)
+})
+
+test('从概览打开结论或任务的发展过程，请求对应条目历史并保留项目最新状态', async () => {
+  const project = { id: 2, name: '宣传', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 2, meetings: [] }
+  const calls = []
+  respond = ({ url }) => { calls.push(url); return { code: 0, data: [event] } }
+  for (const kind of ['task', 'conclusion']) {
+    const html = await render('ProjectDetailView', (name, state) => {
+      if (name !== 'ProjectDetailView') return
+      state.project = project; state.loading = false
+      state.tasks = [{ id: 5, task_code: 'T-005', title: '制作海报', status: 'done', owner: '陈晨', progress_note: '已发布' }]
+      state.conclusions = [{ id: 5, conclusion_code: 'C-005', content: '海报已定稿', note: '请存档' }]
+      state.show(kind, 5)
+    })
+    assert.match(html, /发展过程/)
+    assert.ok(html.includes(kind === 'task' ? '进展说明：已发布' : '补充说明：请存档'))
+  }
+  assert.deepEqual(calls, ['/v1/tasks/5/history', '/v1/conclusions/5/history'])
+})
+
+test('查看出处只切换会议页签，归属表单挂载条件和键均独立于出处查询参数', async () => {
+  const { parse } = await import('vue/compiler-sfc')
+  const ast = parse(readFileSync(new URL('../src/views/MeetingWorkbenchView.vue', import.meta.url), 'utf8')).descriptor.template.ast
+  function find(node, tag, parents = []) {
+    if (node.tag === tag) return [...parents, node]
+    for (const child of node.children ?? []) { const result = find(child, tag, [...parents, node]); if (result) return result }
+  }
+  const path = find(ast, 'AllocationPanel')
+  const dirs = path.flatMap(n => n.props ?? []).filter(p => p.exp).map(p => [p.name, p.exp.content])
+  assert.ok(dirs.some(([name, exp]) => name === 'show' && exp.includes("tab === 'projects'")))
+  assert.ok(!dirs.some(([name, exp]) => name === 'if' && /\b(tab|sourceQuery)\b/.test(exp)))
+  assert.ok(dirs.some(([name, exp]) => name === 'bind' && exp === 'minutes?.revision_no'))
+})
+
+test('已新建的条目也可选为建议更新的目标，切回原项目能恢复已确认的选择', async () => {
+  const task = { id: 4, task_code: 'T-004', title: '制作海报', status: 'in_progress' }
+  const row = { minutes_item_id: 7, item_type: 'action_item', content: '设计海报', target_action: 'create_task', applied_project_id: 8,
+    applied_task_id: 4, applied_payload: task, source_refs: [] }
+  respond = ({ url }) => ({ code: 0, data: url.endsWith('/allocations') ? { allocations: [row] } : url.endsWith('/tasks') ? [task] : [] })
+  await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    const d = s.choices[7]
+    assert.deepEqual(s.options(row, d).map(o => o.value), ['create_task', 'task:4'])
+    s.changeDecision(row, 'unassign'); await s.selectProject(row, 8)
+    assert.equal(d.target, 'create_task'); assert.equal(d.fields.title, task.title)
+    assert.deepEqual(s.changed, [])
+  }, { meetingId: 2 })
+})
+test('归属页的本场出处留在当前工作台，跨会出处另开原文保留草稿', async () => {
+  const ref = { document_id: 3, segment_index: 1, char_start: 4, char_end: 8, quote: '原文' }
+  const html = await render('ProjectSources', () => {}, { meetingId: 2, preserveDraft: true, refs: [ref, { ...ref, meeting_id: 6 }] })
+  const links = html.match(/<a\b[^>]+>/g)
+  assert.match(links[0], /href="\/meetings\/2\?doc=3/); assert.doesNotMatch(links[0], /target="_blank"/)
+  assert.match(links[1], /href="\/meetings\/6\?doc=3/); assert.match(links[1], /target="_blank"/)
 })

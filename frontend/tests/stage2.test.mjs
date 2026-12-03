@@ -3,9 +3,11 @@ import test from 'node:test'
 import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, timeLabel, validateAudio } from '../src/utils/audio.ts'
 import { actionStatusLabel, buildSubmission, draftFrom } from '../src/utils/minutesDraft.ts'
 import { codepoints, highlightSegment } from '../src/utils/codepoint.ts'
-import { metricLabel, proposedSnapshot, querySource, snapshotDiff, sourceLocation, suggestedGroup } from '../src/utils/project.ts'
+import { querySource, sourceLocation, statusOptions, taskLabel } from '../src/utils/project.ts'
 import { requestNumber } from '../src/utils/requestId.ts'
-import { allocationChoice, buildAllocations, buildDecisions, rowKey } from '../src/utils/projectReview.ts'
+import { allocationDraft, applySuggestion, buildAllocations, chooseTarget } from '../src/utils/allocations.ts'
+import { itemFields, itemPatch, snapshotDiff } from '../src/utils/projectFields.ts'
+import { meetingTime } from '../src/utils/meetingForm.ts'
 
 test('识别中英文声学标签与自定义标签，同一人只出现一次', () => {
   assert.deepEqual(speakerLabels('说话人 1：甲\n说话人 2：乙\nSpeaker 1: 丙\n说话人 3：丁\n说话人 4：戊\n说话人 1：己\n备注：结束', ['访谈员', null]),
@@ -64,84 +66,78 @@ test('跨会议的每条出处优先使用自己的会议，旧引文可用当�
   assert.equal(querySource({ ...link.query, end: '1' }), null)
   assert.equal(querySource({ ...link.query, seg: ['1'] }), null)
 })
-test('五种统计口径显示中文，其他口径用事实标题', () => {
-  assert.deepEqual(['planned_count','venue_capacity','registered_count','intent_count','total_budget','custom_count'].map(k => metricLabel(k, '实际到场人数')),
-    ['计划人数','场地容量','正式报名人数','意向人数','活动总预算','实际到场人数'])
-})
-test('建议只作为提示，创建成功后同组事项以已有项目编号提交', () => {
-  const rows = [1, 2, 3, 4].map(minutes_item_id => ({ minutes_item_id,
-    ...(minutes_item_id < 3 ? { draft_key: 'g', proposed_new_project_name: '活动' } : minutes_item_id === 3 ? { project_id: 9 } : {}) }))
-  const data = { minutes_revision: 4, allocation_revision: 2, allocations: rows }
-  const choices = Object.fromEntries(rows.map(r => [r.minutes_item_id, allocationChoice(r)]))
-  assert.deepEqual(choices[1], { decision: 'unassign' })
-  const group = suggestedGroup(rows, rows[0])
-  assert.deepEqual(group, [1, 2])
-  for (const id of group) choices[id] = allocationChoice({ project_id: 12 })
-  assert.deepEqual(buildAllocations(data, choices), { expected_minutes_revision: 4, expected_allocation_revision: 2,
-    allocations: [{ minutes_item_id: 1, decision: 'assign_existing', project_id: 12 }, { minutes_item_id: 2, decision: 'assign_existing', project_id: 12 },
-      { minutes_item_id: 3, decision: 'assign_existing', project_id: 9 }, { minutes_item_id: 4, decision: 'unassign' }] })
-  choices[4] = { decision: 'assign_existing' }
-  assert.throws(() => buildAllocations(data, choices), /请选择/)
-})
-test('同名不同组的建议分别处理，无分组标识时按建议名称归入', () => {
-  const rows = ['a', 'b', null, null].map((draft_key, minutes_item_id) =>
-    ({ minutes_item_id, draft_key, proposed_new_project_name: '社团物资借还工具' }))
-  assert.deepEqual(suggestedGroup(rows, rows[0]), [0])
-  assert.deepEqual(suggestedGroup(rows, rows[2]), [2, 3])
-})
 test('重发同参数复用标准小写请求编号，新版本使用新编号', () => {
   const next = requestNumber(), first = next({ revision: 2, items: [3] })
   assert.match(first, /^[0-9a-f-]{36}$/)
   assert.equal(next({ revision: 2, items: [3] }), first)
   assert.notEqual(next({ revision: 3, items: [3] }), first)
 })
-function change(id, kind, rest = {}) {
-  return { id, entity_type: kind, status: 'pending', change_type: 'create', candidates_json: [], proposed_payload: {}, ...rest }
-}
-const select = (decision, target, override = {}) => ({ decision, target, override })
-test('分次审批允许只处理一行，任务与事实同号互不影响，纯拒绝不携带目标或补丁', () => {
-  const task = change(1, 'task'), fact = change(1, 'fact')
-  const review = { task_changes: [task], fact_changes: [fact] }
-  assert.deepEqual(buildDecisions(review, { [rowKey(task)]: select('create_new', undefined, { progress_note: '已核准' }) }),
-    { task_decisions: [{ change_id: 1, decision: 'create_new', payload_override: { progress_note: '已核准' } }], fact_decisions: [] })
-  task.status = 'applied'
-  assert.deepEqual(buildDecisions(review, { [rowKey(task)]: select('create_new'), [rowKey(fact)]: select('reject', 2, { title: '不写入' }) }),
-    { task_decisions: [], fact_decisions: [{ change_id: 1, decision: 'reject' }] })
+const row = (id, type = 'conclusion', more = {}) => ({ minutes_item_id: id, item_type: type, content: '海报已定稿', item_status: 'open', ...more })
+const data = { minutes_revision: 3, allocation_revision: 7 }
+const task = { id: 4, title: '制作海报', status: 'in_progress', owner: '王悦', due_date: '2026-12-07', progress_note: '等待审稿' }
+const rec = (extra = {}) => ({ project_id: 8, target_action: 'update_task', target_task_id: 4, proposed_payload: { status: 'done' }, ...extra })
+test('分组建议在确认时一次创建项目，只提交本次选择的正式事项', () => {
+  const rows = [row(1), row(2, 'action_item'), row(3)]
+  const choices = Object.fromEntries(rows.map(r => [r.minutes_item_id, allocationDraft(r)]))
+  for (const r of rows.slice(0, 2)) applySuggestion(r, choices[r.minutes_item_id], rec({ project_id: null, proposed_new_project_name: '宣传', draft_key: 'poster',
+    target_action: r.item_type === 'conclusion' ? 'create_conclusion' : 'create_task', target_task_id: null, proposed_payload: {} }))
+  const result = buildAllocations(data, choices, [1, 2])
+  assert.deepEqual(result.new_projects, [{ draft_key: 'poster', name: '宣传' }])
+  assert.deepEqual(result.allocations.map(a => [a.decision, a.draft_key, a.target_action]), [
+    ['assign_new', 'poster', 'create_conclusion'], ['assign_new', 'poster', 'create_task']])
+  assert.deepEqual([result.expected_minutes_revision, result.expected_allocation_revision], [3, 7])
 })
-test('有多个候选时仅能选择候选中的目标，也能明确转为新建', () => {
-  const c = change(5, 'task', { change_type: 'modify', needs_target_selection: true, candidates_json: [{ id: 7 }, { id: 10 }] })
-  const review = { task_changes: [c], fact_changes: [] }
-  for (const target of [undefined, 99]) assert.throws(() => buildDecisions(review, { 'task-5': select('apply_existing', target) }), /候选/)
-  assert.deepEqual(buildDecisions(review, { 'task-5': select('apply_existing', 10) }).task_decisions, [{ change_id: 5, decision: 'apply_existing', target_task_id: 10 }])
-  assert.deepEqual(buildDecisions(review, { 'task-5': select('create_new') }).task_decisions, [{ change_id: 5, decision: 'create_new' }])
+test('结论推进任务时回显推荐字段，内容不覆盖任务名称，只提交推荐和人工修改', () => {
+  const r = row(5), draft = allocationDraft(r)
+  applySuggestion(r, draft, rec(), { tasks: [task], conclusions: [] })
+  assert.deepEqual([draft.target, draft.fields.title, draft.fields.status, draft.fields.owner], ['task:4', '制作海报', 'done', '王悦'])
+  draft.fields.progress_note = '海报已定稿发布'
+  assert.deepEqual(buildAllocations(data, { 5: draft }, [5]).allocations, [{ minutes_item_id: 5, decision: 'assign_existing', project_id: 8,
+    target_action: 'update_task', target_task_id: 4, task_payload: { status: 'done', progress_note: '海报已定稿发布' } }])
 })
-test('同目标的本次选择和前一批已生效行均能检测冲突', () => {
-  const a = change(1, 'task', { target_task_id: 7 }), b = change(2, 'task', { target_task_id: 7 })
-  const review = { task_changes: [a, b], fact_changes: [] }, choices = { 'task-1': select('apply_existing'), 'task-2': select('apply_existing') }
-  assert.throws(() => buildDecisions(review, choices), /同一个目标/)
-  a.status = 'applied'
-  assert.throws(() => buildDecisions(review, choices), /同一个目标/)
+test('已归属事项刷新后读取当前项目条目，重新编辑与取消归属使用原编号', () => {
+  const r = row(6, 'conclusion', { applied_project_id: 8, target_action: 'update_conclusion', applied_conclusion_id: 9, applied_payload: { content: '更新后的结论', note: '已复核' } })
+  const draft = allocationDraft(r)
+  assert.deepEqual([draft.projectId, draft.target, draft.fields.content, draft.fields.note], [8, 'conclusion:9', '更新后的结论', '已复核'])
+  draft.fields.note = ''
+  const submit = () => buildAllocations(data, { 6: draft }, [6]).allocations[0]
+  assert.deepEqual(submit().conclusion_payload, { note: null })
+  assert.equal(submit().target_conclusion_id, 9)
+  draft.decision = 'unassign'
+  assert.deepEqual(submit(), { minutes_item_id: 6, decision: 'unassign' })
 })
-test('同统计口径冲突按最终补丁计算，已有归档统计可恢复', () => {
-  const a = change(1, 'fact', { proposed_payload: { metric_key: 'planned_count' } }), b = change(2, 'fact')
-  const review = { task_changes: [], fact_changes: [a, b] }
-  assert.throws(() => buildDecisions(review, { 'fact-1': select('create_new'), 'fact-2': select('create_new', undefined, { metric_key: 'planned_count' }) }), /统计口径/)
-  const choice = { 'fact-1': select('create_new') }
-  assert.throws(() => buildDecisions(review, choice, [{ metric_key: 'planned_count', status: 'active' }]), /统计口径/)
-  assert.equal(buildDecisions(review, choice, [{ metric_key: 'planned_count', status: 'archived' }]).fact_decisions.length, 1)
+test('编辑该事项新建的任务保持创建动作与原编号，不覆盖其余会议更新', () => {
+  const r = row(7, 'action_item', { applied_project_id: 8, target_action: 'create_task', applied_task_id: 4, applied_payload: task })
+  const draft = allocationDraft(r)
+  assert.equal(draft.target, 'create_task')
+  draft.fields.owner = '陈晨'
+  assert.deepEqual(buildAllocations(data, { 7: draft }, [7]).allocations[0], {
+    minutes_item_id: 7, decision: 'assign_existing', project_id: 8, target_action: 'create_task', task_payload: { owner: '陈晨' } })
 })
-test('快照差异仅展示变化业务字段、四态中文及中文统计口径', () => {
-  const changes = snapshotDiff('task', { status: 'todo', title: '布置', revision_no: 1 }, { status: 'in_progress', title: '布置', revision_no: 2 })
-  assert.deepEqual(changes, [{ key: 'status', label: '状态', before: '未完成', after: '进行中' }])
-  const fact = snapshotDiff('fact', null, { title: '活动计划', fact_type: 'metric', metric_key: 'planned_count', status: 'active' })
-  assert.deepEqual(fact.map(f => f.after), ['活动计划', '统计数字', '计划人数', '有效'])
+test('切换已有条目重新读取表单，新选目标没有实际修改时不提交', () => {
+  const r = row(3), d = allocationDraft(r)
+  Object.assign(d, { decision: 'assign_existing', projectId: 8 })
+  chooseTarget(d, r, 'task:4', { tasks: [task], conclusions: [] })
+  assert.equal(d.fields.deadline, task.due_date)
+  assert.throws(() => buildAllocations(data, { 3: d }, [3]), /已有条目的修改/)
+  chooseTarget(d, r, 'conclusion:6', { tasks: [], conclusions: [{ id: 6, content: '旧结论', note: '确认过' }] })
+  assert.deepEqual([d.fields.title, d.fields.content, d.fields.note], ['', '旧结论', '确认过'])
 })
-test('拟变更体现完成动作及冲突保留原值，快照不被修改', () => {
-  const before = { current_value: '60人', status: 'active' }
-  const c = change(1, 'fact', { change_type: 'mark_conflict', proposed_payload: { current_value: '65人' }, change_reason: '数字有出入' })
-  assert.deepEqual(proposedSnapshot(c, before), { current_value: '60人', status: 'conflict', conflict_notes: '65人' })
-  assert.deepEqual(before, { current_value: '60人', status: 'active' })
-  assert.equal(proposedSnapshot(change(1, 'task', { change_type: 'complete' }), { status: 'todo' }).status, 'done')
+test('项目任务状态按固定顺序和中文显示，修改期限能同步清空旧日期', () => {
+  assert.deepEqual(statusOptions.map(s => s.label), ['进行中', '已完成', '未开始', '已取消'])
+  const base = itemFields(task)
+  assert.deepEqual(itemPatch('task', { ...base, deadline: '下周一' }, base), { due_time_display: '下周一', due_date: null, due_date_raw: '下周一' })
+  assert.deepEqual(itemPatch('task', { ...base, deadline: '' }, base), { due_time_display: null, due_date: null, due_date_raw: null })
+})
+test('项目事件前后快照只显示业务变化，状态和撤回结果使用中文', () => {
+  assert.deepEqual(snapshotDiff({ status: 'in_progress', owner: '陈晨' }, { status: 'done', owner: '陈晨' }),
+    [{ key: 'status', label: '任务状态', before: '进行中', after: '已完成' }])
+  assert.deepEqual(snapshotDiff({ content: '原结论', deleted: false }, { content: '原结论', deleted: true }),
+    [{ key: 'deleted', label: '条目状态', before: '有效', after: '已删除' }])
+})
+test('会议时间优先按组合字段显示原始时分，兼容拆分字段', () => {
+  assert.equal(meetingTime({ meeting_date: '2026-12-01', meeting_hour: '11:50', meeting_datetime: '2026-12-02T15:30' }), '2026-12-02 15:30')
+  assert.equal(meetingTime({ meeting_datetime: '2026-12-02T00:01' }), '2026-12-02 00:01')
 })
 
 test('Word 立即解析，提取和建会使用改过的全文，TXT 在本地校验编码和码点', async () => {
@@ -163,7 +159,7 @@ test('Word 立即解析，提取和建会使用改过的全文，TXT 在本地�
   assert.throws(() => validatedSource({ ...form, fileText: '', fileError: '文档损坏' }), /文档损坏/)
 })
 
-test('纪要模板保留结论原文，分别显示项目事实冲突、行动项进展和项目链接', async () => {
+test('纪要模板保留结论原文，分别显示项目结论与补充说明、行动项进展和项目链接', async () => {
   const { readFileSync } = await import('node:fs')
   const { createSSRApp } = await import('vue')
   const { parse } = await import('vue/compiler-sfc')
@@ -176,10 +172,19 @@ test('纪要模板保留结论原文，分别显示项目事实冲突、行动�
   const render = (sync) => renderToString(createSSRApp({
     template: '<section>' + content.loc.source + strip.loc.source + '</section>',
     components: { RouterLink: { props: ['to'], template: '<a :href="to"><slot/></a>' } },
-    setup: () => ({ row: { content: '会议决定按四十人筹备。', project_sync: { project_id: 8, project_name: '筹备组', ...sync } } }),
+    setup: () => ({ taskLabel, row: { content: '会议决定按四十人筹备。', project_sync: { project_id: 8, project_name: '筹备组', ...sync } } }),
   }))
-  const fact = await render({ entity_type: 'fact', fact_code: 'F-003', current_value: '45 人', conflict_notes: '与签到表不符' })
-  for (const text of ['会议决定按四十人筹备。', '项目最新状态 · 来自「筹备组」（F-003）：45 人', '存在冲突：与签到表不符', 'href="/projects/8"']) assert.ok(fact.includes(text), fact)
-  const task = await render({ entity_type: 'task', task_code: 'T-001', progress_note: '名单已复核' })
-  for (const text of ['项目同步 · 来自「筹备组」（T-001）', '最新进展：名单已复核', 'href="/projects/8"']) assert.ok(task.includes(text), task)
+  const fact = await render({ entity_type: 'conclusion', conclusion_code: 'C-003', status: 'active', current_value: '45 人', conflict_notes: '与签到表不符' })
+  for (const text of ['会议决定按四十人筹备。', '项目最新状态 · 来自「筹备组」（C-003）：45 人', '补充说明：与签到表不符', 'href="/projects/8"']) assert.ok(fact.includes(text), fact)
+  const task = await render({ entity_type: 'task', status: 'done', task_code: 'T-001', progress_note: '名单已复核' })
+  for (const text of ['项目同步 · 来自「筹备组」（T-001）', '最新进展：名单已复核', '项目任务状态：已完成', 'href="/projects/8"']) assert.ok(task.includes(text), task)
+})
+
+test('人工将建议改回原状态，提交时以屏幕上的最终值为准', () => {
+  const r = row(5), draft = allocationDraft(r)
+  applySuggestion(r, draft, rec({ proposed_payload: { status: 'done', due_date: '2026-12-21' } }), { tasks: [task], conclusions: [] })
+  assert.equal(draft.fields.deadline, '2026-12-21')
+  draft.fields.status = 'in_progress'
+  const body = buildAllocations(data, { 5: draft }, [5])
+  assert.deepEqual(body.allocations[0].task_payload, { status: 'in_progress', due_date: '2026-12-21' })
 })

@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import inspect, select
 
 from app.core.config import Settings
+from app.db.ledger_migration import LEDGER
 from app.db.session import Database, PHASE2, SCHEMA, VERSION
 from app.main import create_app
 from app.models import Base, Meeting, SchemaMigration
@@ -29,7 +30,7 @@ def verify_schema(db):
         assert set(table.columns.keys()) == {c["name"] for c in schema.get_columns(table.name)}
     with db.read() as session:
         assert {r.version:r.checksum for r in session.scalars(select(SchemaMigration))} == {
-            VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
+            LEDGER.stem:sha256(LEDGER.read_bytes()).hexdigest(), VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -115,6 +116,9 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
                 else:
                     verify_schema(client.app.state.db)
                 pid, mid, _ = seed(client)
+                clock = data(client.patch(f"{BASE}/{mid}",json={"meeting_datetime":"2026-12-01T23:34"}))
+                assert clock["meeting_hour"]=="23:34" and clock["updated_at"].endswith("+00:00")
+                assert data(client.get(f"{BASE}/{mid}/project-progress"))["current_meeting_changes"]["task_changes"]
                 manual(client,pid,"task",{"title":"人工任务"})
                 data(client.delete(f"{BASE}/{mid}"))
                 assert [e["title"] for e in data(client.get(f"{PROJECTS}/{pid}/tasks"))] == ["人工任务"]
@@ -169,8 +173,8 @@ def verify_early_projects(client):
     assert [(t["id"],t["task_code"],t["status"]) for t in tasks] == [(71,"T-004","done"),(72,"T-005","todo")]
     review = data(client.get(PROJECTS+"/40/meetings/41/reviews/latest"))
     assert (review["id"],review["base_state_revision"],review["expected_state_revision"]) == (81,5,6)
-    history, = data(client.get(PROJECTS+"/40/history"))
-    assert (history["id"],history["target_task_id"],history["after_snapshot"]) == (91,71,{"status":"done"})
+    history, = [event for event in data(client.get(PROJECTS+"/40/history")) if event["action"] == "update_task"]
+    assert (history["target_id"], history["after_snapshot"]["status"]) == (71, "done")
     assert history["source_refs"][0]["meeting_id"] == 41
     with client.app.state.db.read() as session:
         allocation = dict(session.execute(select(MeetingItemAllocation.minutes_item_id,MeetingItemAllocation.status)).all())
@@ -188,3 +192,40 @@ def test_sqlite_early_task_review_upgrade(tmp_path):
     with TestClient(create_app(settings)) as client:
         client.app.state.db.migrate()
         verify_early_projects(client)
+
+
+def test_existing_phase2_history_and_manual_edits_upgrade(client,config,tmp_path):
+    """复制真实旧审批数据到仅含 001/002 的独立库，再升级并核对源会议与人工字段。"""
+    from test_stage2_projects import batch, legacy_allocate, project, resolve, round_of
+
+    pid = project(client)
+    mid,_ = round_of(client)
+    legacy_allocate(client,mid,pid)
+    review = resolve(client,batch(client,pid,mid))
+    task = review["task_changes"][0]["target_task_id"]
+    manual(client,pid,"task",{"status":"done","progress_note":"人工复核"},task)
+    target = tmp_path/"old-phase2.db"
+    source = client.app.state.db.engine.url.database
+    with sqlite3.connect(target) as con:
+        con.executescript(SCHEMA.read_text())
+        con.executescript(PHASE2.read_text())
+        con.execute("ATTACH DATABASE ? AS seed",(source,))
+        tables = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+        for (table,) in tables:
+            fields = ",".join(row[1] for row in con.execute(f"PRAGMA table_info({table})"))
+            predicate = " WHERE version != '003_project_ledger'" if table=="schema_migration" else ""
+            con.execute(f"INSERT INTO main.{table} ({fields}) SELECT {fields} FROM seed.{table}"+predicate)
+    cfg = config.model_copy(update={"database_url":"sqlite:///"+str(target)})
+    with TestClient(create_app(cfg)) as upgraded:
+        verify_schema(upgraded.app.state.db)
+        live, = data(upgraded.get(f"{PROJECTS}/{pid}/tasks"))
+        assert (live["id"],live["status"],live["progress_note"])==(task,"done","人工复核")
+        rows = data(upgraded.get(f"{BASE}/{mid}/project-progress"))["current_meeting_changes"]
+        assert rows["task_changes"][0]["after_snapshot"]["status"]=="todo"
+        assert rows["conclusion_changes"][0]["source_refs"][0]["meeting_id"]==mid
+        assert data(upgraded.patch(f"{BASE}/{mid}",json={"meeting_datetime":"2026-12-01T23:34"}))["meeting_hour"]=="23:34"
+        assert data(upgraded.get(f"/api/v1/tasks/{task}/history"))[0]["source_kind"]=="manual"
+        data(upgraded.delete(f"{BASE}/{mid}"))
+        assert data(upgraded.get(f"{PROJECTS}/{pid}"))["meetings"]==[]
+        live, = data(upgraded.get(f"{PROJECTS}/{pid}/tasks"))
+        assert live["progress_note"]=="人工复核" and not data(upgraded.get(f"{PROJECTS}/{pid}/conclusions"))

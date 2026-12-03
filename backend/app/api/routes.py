@@ -50,6 +50,8 @@ def body_spec(model):
     if model is MeetingCreate:
         # 默认文本建会必须提供原文；只有录音壳可以省略。
         for target, field in ((schema, "raw_text"), (multipart, "file")):
+            target["required"] = [k for k in target["required"] if k not in ("meeting_date", "meeting_hour")]
+            target["anyOf"] = [{"required": ["meeting_datetime"]}, {"required": ["meeting_date", "meeting_hour"]}]
             target["allOf"] = [{"if": {"properties": {"input_mode": {"const": "audio"}}, "required": ["input_mode"]},
                                 "then": {}, "else": {"required": [field], "properties": {field: {"type": "string"}}}}]
     return {"requestBody": {"required": True, "content": {

@@ -23,7 +23,7 @@ async function remove(project: ProjectOut) {
 </script>
 <template>
   <section>
-    <div class="page-heading"><div><h1>项目跟进</h1><p>跨会议查看任务进展、关键数字和变更出处。</p></div>
+    <div class="page-heading"><div><h1>项目跟进</h1><p>查看项目结论、任务进展及相关会议。</p></div>
       <button class="primary" @click="open()">＋ 新建项目</button></div>
     <div class="list-toolbar"><h2>项目列表 <span class="count">{{ results.length }}</span></h2>
       <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input v-model="query" type="search" aria-label="搜索项目" placeholder="搜索项目名称或说明" /></label></div>

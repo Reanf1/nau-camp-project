@@ -3,14 +3,14 @@ import re
 from datetime import date, datetime, timezone
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, PlainSerializer, computed_field, field_validator, model_validator
 
 Kind = Literal["conclusion", "question", "action_item"]
 Presence = Literal["explicit", "tbd", "unmentioned"]
 Match = Literal["exact", "normalized", "fuzzy", "manual"]
 Confirmation = Literal["ai_confirmed", "manual_confirmed", "unconfirmed"]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
-Hour = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")]
+Hour = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
 Names = list[Annotated[str, Field(max_length=128)]]
 T = TypeVar("T")
 
@@ -77,21 +77,40 @@ class Capabilities(BaseModel):
     limits: Limits
 
 
-class CreatedOut(Out):
-    created_at: datetime = Field(json_schema_extra={"format": "date-time"})
+def utc_iso(value: datetime) -> str:
+    # 数据库中的无时区值是 UTC，外部传入的有时区值先换算到 UTC。
+    return (value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
-    @field_serializer("created_at")
-    def serialize_created(self, value: datetime) -> str:
-        utc_value = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return utc_value.isoformat()
+
+UtcTime = Annotated[datetime, PlainSerializer(utc_iso, return_type=str), Field(json_schema_extra={"format": "date-time"})]
+
+
+class CreatedOut(Out):
+    created_at: UtcTime
 
 
 class Timed(CreatedOut):
-    updated_at: datetime
+    updated_at: UtcTime
 
-    @field_serializer("updated_at")
-    def serialize_utc(self, value: datetime):
-        return value.replace(tzinfo=timezone.utc).isoformat()
+
+def split_meeting_datetime(data):
+    if isinstance(data, dict) and data.get("meeting_datetime") is not None:
+        value = data["meeting_datetime"]
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", value):
+            raise ValueError("会议时间须为 YYYY-MM-DDTHH:mm")
+        day, hour = value.split("T")
+        return {**data, "meeting_date": day, "meeting_hour": hour}
+    return data
+
+
+class MeetingTime(Out):
+    meeting_date: date
+    meeting_hour: Hour
+
+    @computed_field
+    @property
+    def meeting_datetime(self) -> str:
+        return f"{self.meeting_date}T{self.meeting_hour}"
 
 
 SpeakerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -105,6 +124,8 @@ class ProofFields(Input):
 
 
 class MeetingCreate(ProofFields):
+    meeting_datetime: str | None = None
+    _split_time = model_validator(mode="before")(split_meeting_datetime)
     speech_job_id: int | None = None
     title: Title
     meeting_date: MeetingDate
@@ -128,6 +149,8 @@ class MeetingCreate(ProofFields):
 
 
 class MeetingEdit(Input):
+    meeting_datetime: str | None = None
+    _split_time = model_validator(mode="before")(split_meeting_datetime)
     title: Title | None = None
     meeting_date: MeetingDate | None = None
     meeting_hour: Hour | None = None
@@ -244,7 +267,9 @@ class LinkedProjectSummary(Out):
 class ProjectItemSync(Out):
     project_id: int
     project_name: str
-    entity_type: Literal["task", "fact"]
+    entity_type: Literal["task", "conclusion", "fact"]
+    conclusion_id: int | None = None
+    conclusion_code: str | None = None
     status: str
     task_id: int | None = None
     task_code: str | None = None
@@ -255,7 +280,7 @@ class ProjectItemSync(Out):
     conflict_notes: str | None = None
 
 
-class MeetingOut(Timed):
+class MeetingOut(Timed, MeetingTime):
     projects: list[LinkedProjectSummary] = Field(default_factory=list)
     has_active_document: bool = False
     latest_speech_job_status: str | None = None
@@ -341,8 +366,4 @@ class AuditOut(Out):
     before_json: dict | None
     after_json: dict | None
     trace_id: str
-    created_at: datetime
-
-    @field_serializer("created_at")
-    def serialize_utc(self, value):
-        return value.replace(tzinfo=timezone.utc).isoformat()
+    created_at: UtcTime

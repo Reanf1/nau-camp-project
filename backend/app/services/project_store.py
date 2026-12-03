@@ -1,5 +1,4 @@
 """项目读模型、版本失效、出处及防重。同一项目的写入先锁项目行。"""
-from datetime import datetime
 from hashlib import sha256
 import json
 
@@ -7,9 +6,9 @@ from sqlalchemy import select, update
 
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes, MinutesItem
+from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes
 from app.models.projects import (FactChange, MeetingItemAllocation, MeetingProject, Project, ProjectFact,
-                                 ProjectReview, ProjectTask, TaskChange)
+                                 ProjectEvent, ProjectReview, ProjectTask, TaskChange)
 from app.schemas.api import ProjectItemSync, ProjectRef
 from app.schemas.projects import ChangeOut, FactOut, ProjectDetail, ProjectOut, ReviewOut, TaskOut
 
@@ -124,75 +123,61 @@ def review_out(session, review):
     return ReviewOut(**values)
 
 
-def sync_task(session, task):
-    if task.origin_minutes_item_id:
-        item = session.get(MinutesItem, task.origin_minutes_item_id)
-        if item.item_type != "action_item":
-            return
-        item.status = {"todo": "open", "in_progress": "in_progress", "done": "done", "cancelled": "cancelled"}[task.status]
-        for field in ASSIGNMENT_FIELDS:
-            setattr(item, field, getattr(task, field))
-
-
 def card_links(session, ids):
     if not ids:
         return {}
     links = {}
-    tasks = select(ProjectTask, Project.name).join(Project).where(Project.deleted.is_(False),
-                                                                  ProjectTask.origin_minutes_item_id.in_(ids))
-    for task, name in session.execute(tasks):
-        links[task.origin_minutes_item_id, "action_item"] = ProjectItemSync(project_id=task.project_id, project_name=name,
-            entity_type="task", task_id=task.id, task_code=task.task_code, status=task.status, progress_note=task.progress_note)
-    changed = select(FactChange.target_fact_id, FactChange.source_minutes_item_id).where(
-        FactChange.source_minutes_item_id.in_(ids), FactChange.status == "applied")
-    sources = {}
-    for fid, iid in session.execute(changed):
-        sources.setdefault(fid, set()).add(iid)
-    facts = select(ProjectFact, Project.name).join(Project).where(Project.deleted.is_(False),
-        ProjectFact.status != "archived", (ProjectFact.origin_minutes_item_id.in_(ids) | ProjectFact.id.in_(sources)))
-    for fact, name in session.execute(facts.order_by(ProjectFact.updated_at, ProjectFact.id)):
-        for iid in sources.get(fact.id, set()) | {fact.origin_minutes_item_id}:
-            if iid in ids:
-                links[iid, "conclusion"] = ProjectItemSync(project_id=fact.project_id, project_name=name, entity_type="fact",
-                    fact_id=fact.id, fact_code=fact.fact_code, status=fact.status,
+    sources = select(ProjectEvent, Project.name).join(Project).where(
+        Project.deleted.is_(False), ProjectEvent.active.is_(True), ProjectEvent.patch.is_not(None),
+        ProjectEvent.source_minutes_item_id.in_(ids)).order_by(ProjectEvent.id)
+    for event, name in session.execute(sources):
+        key = event.source_minutes_item_id, event.source_item_type
+        common = dict(project_id=event.project_id, project_name=name)
+        if event.task_id:
+            task = session.get(ProjectTask, event.task_id)
+            if task and not task.deleted and task.project_id == event.project_id:
+                links[key] = ProjectItemSync(**common, entity_type="task", task_id=task.id, task_code=task.task_code,
+                                             status=task.status, progress_note=task.progress_note)
+        elif event.conclusion_id:
+            fact = session.get(ProjectFact, event.conclusion_id)
+            if fact and not fact.deleted and fact.status != "archived" and fact.project_id == event.project_id:
+                links[key] = ProjectItemSync(**common, entity_type="conclusion", fact_id=fact.id, fact_code=fact.fact_code,
+                    conclusion_id=fact.id, conclusion_code="C-" + fact.fact_code.split("-")[-1], status=fact.status,
                     current_value=fact.current_value, conflict_notes=fact.conflict_notes)
     return links
 
 
 def detail(session, project):
     meetings = []
-    query = select(Meeting, MeetingProject.relation_source).join(MeetingProject).where(
-        MeetingProject.project_id == project.id, Meeting.deleted.is_(False)).order_by(Meeting.id.desc())
-    for meeting, relation in session.execute(query):
+    query = select(Meeting, MeetingProject).join(MeetingProject).where(
+        MeetingProject.project_id == project.id, Meeting.deleted.is_(False)).order_by(Meeting.meeting_date, Meeting.meeting_hour, Meeting.id)
+    for meeting, link in session.execute(query):
         minutes = session.scalar(select(Minutes).filter_by(meeting_id=meeting.id))
         latest = session.scalar(select(ProjectReview).filter_by(project_id=project.id, meeting_id=meeting.id)
                                 .order_by(ProjectReview.id.desc()).limit(1))
-        needs = bool(minutes and (minutes.needs_regenerate or (relation == "confirmed" and
-            (not latest or latest.status in ("failed", "stale") or latest.minutes_revision != minutes.revision_no
-             or latest.allocation_revision != meeting.allocation_revision))))
-        meetings.append(dict(id=meeting.id, title=meeting.title, relation_source=relation, needs_resync=needs))
+        rows = session.scalars(select(MeetingItemAllocation).filter_by(project_id=project.id, meeting_id=meeting.id)).all()
+        outdated_items = any(r.status == "superseded" or
+            (r.status == "confirmed" and r.minutes_revision not in (None, minutes.revision_no))
+            for r in rows) if minutes else False
+        outdated_review = latest and latest.status in ("failed", "stale") and not any(r.target_action for r in rows)
+        needs = bool(minutes and (minutes.needs_regenerate or outdated_items or outdated_review))
+        meetings.append(dict(id=meeting.id, title=meeting.title, meeting_date=meeting.meeting_date, meeting_hour=meeting.meeting_hour,
+                             relation_source=link.relation_source, confirmed_at=link.confirmed_at, needs_resync=needs))
     return ProjectDetail(**ProjectOut.model_validate(project).model_dump(), meetings=meetings)
 
 
 def soft_delete(session, project):
     invalidate(session, project_id=project.id)
     project.deleted = True
-    mids = select(MeetingProject.meeting_id).where(MeetingProject.project_id == project.id)
+    linked = select(MeetingProject.meeting_id).where(MeetingProject.project_id == project.id)
+    direct = MeetingItemAllocation.project_id == project.id
+    suggested = MeetingItemAllocation.suggestion["project_id"].as_integer() == project.id
+    mids = linked.union(select(MeetingItemAllocation.meeting_id).where(direct | suggested))
     affected = session.scalars(select(Meeting.id).where(Meeting.id.in_(mids), Meeting.deleted.is_(False))).all()
-    session.execute(update(MeetingItemAllocation).where(MeetingItemAllocation.project_id == project.id)
-                    .values(status="superseded"))
+    session.execute(update(MeetingItemAllocation).where(direct).values(status="superseded"))
+    session.execute(update(MeetingItemAllocation).where(suggested).values(suggestion=None),
+                    execution_options={"synchronize_session": False})
     if affected:
         session.execute(update(Meeting).where(Meeting.id.in_(affected)).values(allocation_revision=Meeting.allocation_revision+1))
         for mid in affected:
             invalidate(session, meeting_id=mid)
-
-
-def history(session, pid=None, tid=None):
-    results = []
-    for kind, (_, change, _) in ENTITY.items():
-        if tid is not None and kind != "task":
-            continue
-        query = select(change).where(change.status.in_(("applied", "withdrawn")))
-        query = query.where(change.project_id == pid) if pid is not None else query.where(change.target_task_id == tid)
-        results.extend(change_out(session, c) for c in session.scalars(query))
-    return sorted(results, key=lambda c: (c.resolved_at or datetime.min, c.id), reverse=True)

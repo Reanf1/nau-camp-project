@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.config import BACKEND_DIR
-from app.db import legacy_projects
+from app.db import legacy_projects, ledger_migration
 
 SCHEMA = BACKEND_DIR.parent / "db" / "schema.sql"
 VERSION = "001_phase1_base"
@@ -88,6 +88,7 @@ def upgrade_stage2(conn):
         if statement.strip():
             conn.exec_driver_sql(statement)
     if legacy:
+        ledger_migration.add_columns(conn)
         legacy_projects.transfer(conn)
     conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v,:c)"), {"v":version, "c":checksum})
 
@@ -105,6 +106,7 @@ class Database:
         elif url.get_backend_name() == "mysql":
             url = url.update_query_dict({"charset": "utf8mb4"})
             options["pool_pre_ping"] = True
+            options["connect_args"] = {"init_command": "SET time_zone = '+00:00'"}
         self.engine = create_engine(url, hide_parameters=True, **options)
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
         if self.engine.dialect.name == "sqlite":
@@ -166,6 +168,7 @@ class Database:
                     conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v, :c)"),
                                  {"v": VERSION, "c": checksum})
                 upgrade_stage2(conn)
+                ledger_migration.upgrade(conn)
                 conn.commit()
             finally:
                 if mysql:

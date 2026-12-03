@@ -336,9 +336,6 @@ mark { background: var(--source-highlight); color: #382b0e; }
 .panel-stack { display: grid; gap: 1rem; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-block: .65rem; }
 .allocation-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 640px) {
-  .allocation-fields { grid-template-columns: minmax(0, 1fr); }
-}
 label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
 .meeting-tabs { margin-bottom: 0; }
@@ -355,3 +352,15 @@ details > .check { display: flex; margin: .45rem 0; }
 .diff-list dt { color: var(--muted); }
 .diff-list dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .meeting-card .badges, .entry > .toolbar-actions { margin-top: .65rem; }
+
+/* 项目条目的标题与字段按同一层级排列，较长会议名允许在卡片内换行。 */
+.item-fields { display: grid; gap: .65rem; }
+.item-fields .form-grid { margin-block: 0; }
+.fields-heading, .editor-section > h3, .editor-section > div > h3 { margin-top: 1rem; }
+.item-link { display: block; width: fit-content; max-width: 100%; height: auto; text-align: left; border: 0;
+  padding: .35rem 0; color: var(--ink); background: transparent; font-weight: 650; overflow-wrap: anywhere; }
+.item-link:hover { text-decoration: underline; }
+.project-timeline { padding-left: 1.35rem; }
+.project-timeline > li { border-left: 2px solid var(--line); padding: .5rem 0 .65rem .85rem; overflow-wrap: anywhere; }
+.affected-items { margin: .55rem 0 0 .6rem; padding-left: 1.1rem; }
+.affected-items li + li { margin-top: .35rem; }

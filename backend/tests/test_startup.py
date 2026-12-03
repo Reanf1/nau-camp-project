@@ -45,7 +45,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 42
+        assert sum(len(ops) for ops in paths.values()) == 53
         assert "post" in paths["/api/v1/speech/transcribe"]
         assert "post" in paths["/api/v1/meetings/parse-document"]
         create_json = paths["/api/v1/meetings"]["post"]["requestBody"]["content"]["application/json"]["schema"]
@@ -62,7 +62,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         assert "anchor_texts" in schemas["Ref"]["properties"]
         for url in ["/api/v1/meetings", metadata_url, "/api/v1/meetings/{meeting_id}/documents"]:
             content = paths[url]["post"]["requestBody"]["content"]
-            meta = {"title", "meeting_date", "meeting_hour"} if url.endswith("/meetings") else set()
+            meta = {"title"} if url.endswith("/meetings") else set()
             assert set(content["application/json"]["schema"]["required"]) == (meta if meta else {"raw_text"})
             assert set(content["multipart/form-data"]["schema"]["required"]) == (meta if meta else {"file"})
             if url.endswith("/documents"):
@@ -71,6 +71,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
                 assert not proof.intersection(content["multipart/form-data"]["schema"]["properties"])
             if meta:
                 for mime, field in (("application/json", "raw_text"), ("multipart/form-data", "file")):
+                    assert content[mime]["schema"]["anyOf"] == [{"required": ["meeting_datetime"]}, {"required": ["meeting_date", "meeting_hour"]}]
                     assert content[mime]["schema"]["allOf"][0]["else"]["required"] == [field]
         assert set(paths["/api/v1/minutes/{minutes_id}/export"]["get"]["responses"]["200"]["content"]) == {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

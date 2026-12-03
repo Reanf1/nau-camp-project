@@ -124,7 +124,7 @@ def mock_metadata(text, segments):
                 pass  # 日期无法确定时保留空值，交给用户补填。
         clock = re.search(CLOCK, value.replace("：", ":"))
         if clock and not hour and (parsed := clock_value(clock)):
-            hour = parsed[:2] + ":00"
+            hour = parsed
     return MetadataExtractOut(title=title[:255] if title else None, meeting_date=day, meeting_hour=hour,
                               participants=metadata_participants(text, segments, (s.speaker for s in segments if s.speaker)))
 

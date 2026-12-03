@@ -60,7 +60,7 @@ async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate') {
 useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog.value?.dirty)),
   computed(() => Boolean(dialog.value?.busy)), () => dialog.value?.save() ?? Promise.resolve(true))
 async function remove(meeting: Meeting) {
-  if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。' + (meeting.projects.length ? '删除后将自动撤回仅由本场会议产生的任务与事实；若某项目下已无其他有效会议且无手工数据，该项目也将自动清理。' : ''), accept: '确认删除', danger: true }) !== 'accept') return
+  if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。' + (meeting.projects.length ? '删除后将撤回本场会议对关联项目的任务和结论所作的更改。项目保留，其他会议和项目内的修改继续生效。' : ''), accept: '确认删除', danger: true }) !== 'accept') return
   busy.value = true
   try { await deleteMeeting(meeting.id); await refresh(true) }
   catch (cause) { listError.value = errorText(cause) }
@@ -77,7 +77,7 @@ async function remove(meeting: Meeting) {
     <div class="list-toolbar">
       <h2>会议列表 <span v-if="!loading && !listError" class="count">{{ meetings.length }}</span></h2>
       <div class="toolbar-actions meeting-filters"><label class="project-filter">筛选项目<AppSelect v-model="projectId" label="筛选项目" :options="[{ value: undefined, label: '全部项目' }, ...namedOptions(projects)]" /></label>
-        <label v-if="projectId" class="check"><input v-model="candidates" type="checkbox" />包含候选关联</label>
+        <label v-if="projectId" class="check"><input v-model="candidates" type="checkbox" />包含待确认关联</label>
       <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label></div>
     </div>
     <div v-if="listError" class="notice error" role="alert">{{ listError }} <button @click="refresh(true)">重试</button></div>
@@ -96,7 +96,7 @@ async function remove(meeting: Meeting) {
         <h3><RouterLink :to="'/meetings/' + meeting.id">{{ meeting.title || '未命名会议' }}</RouterLink></h3>
         <p class="meta">参会人 · {{ meeting.participants.join('、') || '未提及' }}</p>
         <p class="meta">最后修改时间 · {{ localMinute(meeting.updated_at) }}</p>
-        <div class="badges"><RouterLink v-for="p in meeting.projects" :key="p.id" class="tag" :to="'/projects/' + p.id">{{ p.name }} · {{ p.relation_source === 'candidate' ? '候选' : '已关联' }}</RouterLink>
+        <div class="badges"><RouterLink v-for="p in meeting.projects" :key="p.id" class="tag" :to="'/projects/' + p.id">{{ p.name }} · {{ p.relation_source === 'candidate' ? '待确认' : '已关联' }}</RouterLink>
           <RouterLink v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="tag amber" :to="{ path: '/meetings/' + meeting.id, query: { tab: 'audio' } }">{{ speechLabels[meeting.latest_speech_job_status] }}</RouterLink></div>
         <div class="card-actions"><RouterLink class="button" :to="'/meetings/' + meeting.id">打开会议</RouterLink>
           <button :disabled="busy" @click="editing = meeting">编辑主题</button>

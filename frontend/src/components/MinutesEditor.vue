@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { taskLabel } from '../utils/project'
 import ActionItemMeta from './ActionItemMeta.vue'
 import AppSelect from './AppSelect.vue'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
@@ -161,10 +162,11 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
         <div v-if="row.project_sync" class="sync-strip">
           <RouterLink :to="'/projects/' + row.project_sync.project_id">
             <template v-if="row.project_sync.entity_type === 'task'">项目同步 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.task_code }}）</template>
-            <template v-else>项目最新状态 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.fact_code }}）：{{ row.project_sync.current_value }}</template>
+            <template v-else>项目最新状态 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.conclusion_code || row.project_sync.fact_code }}）：{{ row.project_sync.current_value }}</template>
           </RouterLink>
+          <p v-if="row.project_sync.entity_type === 'task'">项目任务状态：{{ taskLabel(row.project_sync.status) }}</p>
           <p v-if="row.project_sync.progress_note">最新进展：{{ row.project_sync.progress_note }}</p>
-          <p v-if="row.project_sync.conflict_notes" class="notice amber">存在冲突：{{ row.project_sync.conflict_notes }}</p>
+          <p v-if="row.project_sync.conflict_notes" class="meta">{{ row.project_sync.status === 'conflict' ? '存在冲突' : '补充说明' }}：{{ row.project_sync.conflict_notes }}</p>
         </div>
         <SourceChips :sources="row.source_refs" :can-bind="canBind" :editing="undo.has(row.id)"
           :active-index="active?.target === row.id ? active.index : undefined" @show="jump(row.id, $event)"

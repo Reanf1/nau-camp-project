@@ -1,11 +1,11 @@
 """阶段二输入和公开输出，模型建议只允许写业务字段。"""
-from datetime import date, datetime
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from .api import Input, Out, Presence, ProofFields, ProjectRef, Timed, Title
+from .api import Input, Out, Presence, ProofFields, LinkedProjectSummary, ProjectRef, Timed, Title, MeetingTime, UtcTime
 
 
 def canonical_uuid(value: str):
@@ -46,11 +46,12 @@ class ProjectOut(Timed):
     deleted: bool
 
 
-class ProjectMeeting(Out):
+class ProjectMeeting(MeetingTime):
+    confirmed_at: UtcTime | None = None
     id: int
     title: str
     relation_source: str
-    needs_resync: bool
+    needs_resync: bool = False
 
 
 class ProjectDetail(ProjectOut):
@@ -61,11 +62,38 @@ class NewProject(ProjectCreate):
     draft_key: DraftKey
 
 
+class TaskPayload(Input):
+    title: Title | None = None
+    description: str | None = None
+    status: TaskStatus | None = None
+    owner: str | None = Field(None, max_length=255)
+    owner_status: Presence | None = None
+    due_date: date | None = None
+    due_date_raw: str | None = None
+    due_date_status: Presence | None = None
+    due_time_display: str | None = Field(None, max_length=128)
+    progress_note: str | None = None
+
+
+class ConclusionPayload(Input):
+    content: Reason | None = None
+    note: str | None = None
+
+
+TargetAction = Literal["create_task", "update_task", "create_conclusion", "update_conclusion"]
+
+
 class Assignment(Input):
     minutes_item_id: int
     decision: Literal["assign_existing", "assign_new", "unassign"]
     project_id: int | None = None
     draft_key: DraftKey | None = None
+
+    target_action: TargetAction | None = None
+    target_task_id: int | None = None
+    target_conclusion_id: int | None = None
+    task_payload: TaskPayload | None = None
+    conclusion_payload: ConclusionPayload | None = None
 
     @model_validator(mode="after")
     def destination(self):
@@ -83,7 +111,36 @@ class AllocationConfirm(Input):
     allocations: list[Assignment] = Field(min_length=1)
 
 
+class SuggestedTarget(Out):
+    project_id: int | None
+    proposed_new_project_name: str | None
+    draft_key: str | None
+    target_action: TargetAction | None
+    target_task_id: int | None
+    target_conclusion_id: int | None
+    proposed_payload: dict
+
+
 class AllocationOut(Out):
+    confirmed_at: UtcTime | None
+    suggestion: SuggestedTarget | None
+    applied_project_id: int | None
+    allocation_status: str
+    item_status: str
+    owner: str | None
+    owner_status: Presence
+    due_date: date | None
+    due_date_raw: str | None
+    due_date_status: Presence
+    due_time_display: str | None
+    source_refs: list[ProjectRef]
+    target_action: TargetAction | None
+    target_task_id: int | None
+    target_conclusion_id: int | None
+    proposed_payload: dict
+    applied_task_id: int | None
+    applied_conclusion_id: int | None
+    applied_payload: dict | None
     minutes_item_id: int
     item_type: str
     content: str
@@ -98,19 +155,6 @@ class AllocationsOut(Out):
     minutes_revision: int
     allocation_revision: int
     allocations: list[AllocationOut]
-
-
-class TaskPayload(Input):
-    title: Title | None = None
-    description: str | None = None
-    status: TaskStatus | None = None
-    owner: str | None = Field(None, max_length=255)
-    owner_status: Presence | None = None
-    due_date: date | None = None
-    due_date_raw: str | None = None
-    due_date_status: Presence | None = None
-    due_time_display: str | None = Field(None, max_length=128)
-    progress_note: str | None = None
 
 
 class FactPayload(Input):
@@ -134,6 +178,7 @@ class EntityOut(Timed):
 
 
 class TaskOut(EntityOut):
+    deleted: bool = False
     task_code: str
     description: str | None
     status: TaskStatus
@@ -199,7 +244,7 @@ class ChangeOut(Out):
     before_snapshot: dict | None
     after_snapshot: dict | None
     status: str
-    resolved_at: datetime | None
+    resolved_at: UtcTime | None
 
 
 class ReviewOut(Out):
@@ -296,3 +341,88 @@ class SpeechOut(Timed):
     provider: str
     error_code: int | None
     error_message: str | None
+
+class ConclusionOut(Timed):
+    id: int
+    project_id: int
+    conclusion_code: str
+    content: str
+    note: str | None
+    revision_no: int
+    deleted: bool
+    last_source_meeting_id: int | None
+    last_source_meeting_title: str | None
+    last_source_meeting_deleted: bool
+
+
+class LinkMeeting(Input):
+    meeting_id: int
+
+
+class AffectedItem(Out):
+    id: int
+    entity_type: Literal["task", "conclusion"]
+    code: str
+    title: str
+    disposition: Literal["deleted", "reverted"]
+    before_snapshot: dict
+    after_snapshot: dict
+
+
+EventAction = Literal["create_task", "update_task", "delete_task", "create_conclusion", "update_conclusion",
+                      "delete_conclusion", "add_meeting", "remove_meeting", "delete_meeting"]
+
+
+class EventOut(Out):
+    id: int
+    project_id: int
+    action: EventAction
+    source_kind: Literal["meeting", "manual"]
+    created_at: UtcTime
+    target_type: Literal["task", "conclusion", "meeting"]
+    target_id: int
+    target_code: str | None
+    target_title: str
+    meeting_id: int | None
+    meeting_title: str | None
+    meeting_datetime: str | None
+    meeting_deleted: bool
+    source_minutes_item_id: int | None
+    source_item_type: str | None
+    source_refs: list[ProjectRef]
+    before_snapshot: dict | None
+    after_snapshot: dict | None
+    affected_items: list[AffectedItem]
+    active: bool
+
+
+class TaskProgress(TaskPayload):
+    id: int
+    task_code: str
+    steps: list[EventOut]
+
+
+class ConclusionProgress(ConclusionPayload):
+    id: int
+    conclusion_code: str
+    steps: list[EventOut]
+
+
+class BeforeMeeting(Out):
+    prior_meetings: list[ProjectMeeting]
+    conclusions: list[ConclusionProgress]
+    tasks: list[TaskProgress]
+
+
+class MeetingChanges(Out):
+    project_created_in_meeting: bool
+    meeting_linked: bool
+    conclusion_changes: list[EventOut]
+    task_changes: list[EventOut]
+
+
+class ProjectProgress(Out):
+    linked_projects: list[LinkedProjectSummary]
+    selected_project_id: int | None
+    before_meeting: BeforeMeeting
+    current_meeting_changes: MeetingChanges

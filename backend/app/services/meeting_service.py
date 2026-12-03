@@ -149,6 +149,7 @@ def create(db, config, body):
         session.add(meeting)
         session.flush()
         if body.project_id is not None:
+            # 兼容旧客户端显式传入的候选项目，正式关联仍由用户确认。
             project_row(session, body.project_id, lock=True)
             session.add(MeetingProject(meeting_id=meeting.id, project_id=body.project_id, relation_source="candidate"))
         if prepared:
@@ -169,7 +170,7 @@ def edit(db, mid, body):
         row = minutes_row(session, mid)
         require_unlocked(row)
         before = meeting_out(session, meeting).model_dump(mode="json")
-        for key, value in body.model_dump(exclude_unset=True).items():
+        for key, value in body.model_dump(exclude_unset=True, exclude={"meeting_datetime"}).items():
             setattr(meeting, key, distinct_names(value) if key == "participants" else value)
         if row and row.status == "generating":
             # 租约已过期，旧模型结果使用了编辑前的元数据。

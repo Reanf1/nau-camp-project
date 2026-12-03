@@ -1,7 +1,7 @@
 import { download, get, request } from './client'
 import { exportFilename } from '../utils/exportFilename'
 import type {
-  Audit, Capabilities, Document, ExportFormat, Meeting, MeetingFields, MetadataExtractOut, Minutes, MinutesPatch, RegenerateScope, Transcript,
+  Audit, Capabilities, Document, ExportFormat, Meeting, MeetingFields, MeetingTimeInput, MetadataExtractOut, Minutes, MinutesPatch, RegenerateScope, Transcript,
 } from '../types/stage1'
 
 const meetings = '/v1/meetings'
@@ -14,7 +14,7 @@ type DocumentSource = Transcript | {
 }
 
 // JSON 保留数组和布尔值，multipart 中的元数据按契约转为文本字段。
-function transcriptBody(source: Transcript, fields?: MeetingFields | { confirm_overwrite: boolean }) {
+function transcriptBody(source: Transcript, fields?: (Pick<MeetingFields, 'title' | 'participants'> & MeetingTimeInput) | { confirm_overwrite: boolean }) {
   if ('raw_text' in source) return { ...source, ...fields }
   const body = new FormData()
   body.append('file', source.file)
@@ -36,9 +36,9 @@ export async function parseDocument(file: File) {
 }
 export const extractMeetingMetadata = (source: Transcript) =>
   request<MetadataExtractOut>({ method: 'POST', url: meetings + '/extract-metadata', data: transcriptBody(source), timeout: 120_000 })
-export const createMeeting = (source: DocumentSource, fields: MeetingFields & { project_id?: number }) =>
+export const createMeeting = (source: DocumentSource, fields: Pick<MeetingFields, 'title' | 'participants'> & MeetingTimeInput & { project_id?: number }) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
-export const updateMeeting = (id: number, data: Partial<MeetingFields>) =>
+export const updateMeeting = (id: number, data: Partial<MeetingFields & { meeting_datetime: string }>) =>
   request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })
 export const deleteMeeting = (id: number) => request<Meeting>({ method: 'DELETE', url: meetingUrl(id) })
 export const getLatestDocument = (id: number) => get<Document>(meetingUrl(id) + '/document')

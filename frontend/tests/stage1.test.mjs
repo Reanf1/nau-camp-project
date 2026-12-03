@@ -235,19 +235,19 @@ test('会议主题日期小时必填，午夜可选，后端嵌套字段错误�
   const fields = { title: '  ', meeting_date: '', meeting_hour: '' }
   assert.deepEqual(Object.keys(validateMeeting(fields)), ['title', 'meeting_date', 'meeting_hour'])
   assert.equal(hours.length, 24)
-  assert.equal(hours.at(-1), '23:00')
+  assert.equal(hours.at(-1), '23')
   const valid = { title: '筹备会', meeting_date: '2026-12-01', meeting_hour: '00:00' }
   assert.deepEqual(validateMeeting(valid), {})
   assert.equal(meetingTime(valid), '2026-12-01 00:00')
   assert.deepEqual(serverFieldErrors([{ field: 'body.meeting_hour', message: 'Field required' },
-    { field: 'body.participants.1', message: '姓名过长' }]), { meeting_hour: '请选择有效整点', participants: '姓名过长' })
+    { field: 'body.participants.1', message: '姓名过长' }]), { meeting_hour: '请输入有效的小时和分钟', participants: '姓名过长' })
 })
 
-test('整点允许手输小时、拒绝分钟秒，日期检查闰年和溢出', () => {
-  for (const [input, expected] of [['0', '00:00'], ['09', '09:00'], [' 9:00 ', '09:00'], ['23:00', '23:00']]) {
+test('可手输小时和分钟，拒绝越界和秒，日期检查闰年和溢出', () => {
+  for (const [input, expected] of [['0', '00:00'], ['09', '09:00'], [' 9:00 ', '09:00'], ['23:34', '23:34'], ['0:59', '00:59']]) {
     assert.equal(parseMeetingHour(input), expected)
   }
-  for (const input of ['', '24', '-1', '12:01', '15:00:00']) assert.equal(parseMeetingHour(input), null)
+  for (const input of ['', '24', '-1', '12:60', '23:5', '15:00:00']) assert.equal(parseMeetingHour(input), null)
   assert.equal(calendarDate(parseMeetingDate('2024-02-29')), '2024-02-29')
   for (const input of ['2026-02-29', '2026-00-06', '2026-12-32', '0000-01-01', '2026-2-1']) {
     assert.equal(parseMeetingDate(input), null)
@@ -264,8 +264,8 @@ test('月历从周日起显示六周，跨年格子保留完整日期', () => {
   assert.equal(new Set(days.map(day => day.value)).size, 42)
 })
 
-test('此刻按会议时区取当前整点，导入时间用查看者时区保留到分钟', () => {
-  assert.deepEqual(currentMeetingTime(new Date('2026-11-30T16:59:59Z')), { meeting_date: '2026-12-01', meeting_hour: '00:00' })
+test('此刻按北京时间取当前分钟，导入时间用查看者时区保留到分钟', () => {
+  assert.deepEqual(currentMeetingTime(new Date('2026-11-30T16:59:59Z')), { meeting_date: '2026-12-01', meeting_hour: '00:59' })
   const instant = new Date(2026, 11, 1, 15, 7, 56)
   assert.equal(localMinute(instant.toISOString()), '2026-12-01 15:07')
 })

@@ -1,55 +1,86 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getFacts, getProject, getTasks, listProjects } from '../api/stage2'
+import { listMeetings } from '../api/stage1'
+import { deleteConclusion, deleteTask, getConclusions, getProject, getTasks, linkMeeting, listProjects, unlinkMeeting } from '../api/stage2'
 import { errorText } from '../api/client'
-import type { FactOut, ProjectDetail, ProjectOut, TaskOut } from '../types/stage2'
+import type { ConclusionOut, ProjectDetail, ProjectMeeting, ProjectOut, TaskOut } from '../types/stage2'
 import type { Meeting } from '../types/stage1'
-import { factStatuses, factTypes, metricLabel, taskStatuses } from '../utils/project'
-import { localMinute } from '../utils/meetingForm'
-import { actionFieldText } from '../utils/minutesDraft'
+import { statusOptions } from '../utils/project'
+import type { ItemKind } from '../utils/projectFields'
+import { localMinute, meetingTime } from '../utils/meetingForm'
+import { ask } from '../utils/decisions'
 import { confirmDeleteProject } from '../utils/deleteProject'
-import { useDraftGuard } from '../utils/draftGuard'
+import AppDialog from '../components/AppDialog.vue'
+import AppSelect from '../components/AppSelect.vue'
 import ProjectEditDialog from '../components/ProjectEditDialog.vue'
-import ProjectChangeDialog from '../components/ProjectChangeDialog.vue'
-import ProjectReviewPanel from '../components/ProjectReviewPanel.vue'
+import ProjectItemDialog from '../components/ProjectItemDialog.vue'
 import ProjectHistory from '../components/ProjectHistory.vue'
-import MeetingDialog from '../components/MeetingDialog.vue'
-import TaskMigrationDialog from '../components/TaskMigrationDialog.vue'
+import TaskDetails from '../components/TaskDetails.vue'
 
 const id = Number(useRoute().params.id), router = useRouter()
-const project = ref<ProjectDetail>(), projects = ref<ProjectOut[]>([]), tasks = ref<TaskOut[]>([]), facts = ref<FactOut[]>([])
-const loading = ref(true), error = ref(''), removing = ref(false), edit = ref(false), meetingOpen = ref(false)
-const change = ref<{ kind?: 'task' | 'fact'; id?: number }>(), migrating = ref<number>(), historyTask = ref<number>()
-const migrationTask = computed(() => tasks.value.find(t => t.id === migrating.value))
-const meetingDialog = ref<InstanceType<typeof MeetingDialog>>()
-useDraftGuard(computed(() => meetingOpen.value && !!meetingDialog.value?.dirty), computed(() => !!meetingDialog.value?.busy),
-  () => meetingDialog.value?.save() ?? Promise.resolve(true))
-const tabs = { tasks: '任务清单', facts: '事实、数字与风险', meetings: '关联会议与更新', history: '发展过程' }
-const tab = ref<keyof typeof tabs>('tasks'), reviewMeeting = ref<number>()
-const resync = computed(() => project.value?.meetings.filter(m => m.needs_resync) ?? [])
+const project = ref<ProjectDetail>(), projects = ref<ProjectOut[]>([]), tasks = ref<TaskOut[]>([]), conclusions = ref<ConclusionOut[]>([])
+const tabs = { overview: '基本情况', conclusions: '结论', tasks: '任务', history: '修改历史' }
+const tab = ref<keyof typeof tabs>('overview'), loading = ref(true), busy = ref(false), error = ref('')
+const editingProject = ref(false), editingItem = ref<{ kind: ItemKind; item?: TaskOut | ConclusionOut }>()
+const opened = ref<{ kind: ItemKind; id: number }>()
+const linking = ref(false), meetings = ref<Meeting[]>([]), selectedMeeting = ref<number>(), linkError = ref(''), linkBusy = ref(false)
+const related = computed(() => project.value?.meetings ?? [])
+const available = computed(() => meetings.value.filter(m => !related.value.some(link => link.id === m.id && link.relation_source === 'confirmed'))
+  .map(m => ({ value: m.id, label: meetingTime(m) + ' · ' + m.title })))
+const groups = computed(() => statusOptions.map(s => ({ ...s, tasks: tasks.value.filter(t => t.status === s.value) })))
 async function load() {
   error.value = ''
   try {
-    const [p, t, f, all] = await Promise.all([getProject(id), getTasks(id), getFacts(id), listProjects()])
-    project.value = p; tasks.value = t; facts.value = f; projects.value = all
+    const [p, t, c, all] = await Promise.all([getProject(id), getTasks(id), getConclusions(id), listProjects()])
+    project.value = p; tasks.value = t; conclusions.value = c; projects.value = all
   } catch (cause) { error.value = errorText(cause) }
   finally { loading.value = false }
 }
 onMounted(load)
-async function updated() { change.value = undefined; migrating.value = undefined; edit.value = false; await load() }
-async function remove() {
-  if (!project.value) return
-  removing.value = true
+async function saved() { editingProject.value = false; editingItem.value = undefined; await load() }
+async function removeProject() {
+  if (!project.value || busy.value) return
+  busy.value = true
   try { if (await confirmDeleteProject(project.value)) await router.push('/projects') }
   catch (cause) { error.value = errorText(cause) }
-  finally { removing.value = false }
+  finally { busy.value = false }
 }
-function showHistory(tid?: number) { historyTask.value = tid; tab.value = 'history' }
-async function meetingSaved(meeting: Meeting, next: 'close' | 'generate' | 'open') {
-  meetingOpen.value = false
-  if (next === 'close') await load()
-  else await router.push({ path: '/meetings/' + meeting.id, query: next === 'generate' ? { generate: '1' } : {} })
+function show(kind: ItemKind, entryId: number) {
+  const next = kind === 'task' ? 'tasks' : 'conclusions'
+  const same = tab.value === next && opened.value?.kind === kind && opened.value.id === entryId
+  tab.value = next; opened.value = same ? undefined : { kind, id: entryId }
+}
+async function removeItem(kind: ItemKind, item: TaskOut | ConclusionOut) {
+  const name = 'task_code' in item ? item.task_code + ' · ' + item.title : item.conclusion_code + ' · ' + item.content
+  if (await ask({ title: kind === 'task' ? '删除任务？' : '删除结论？', message: '「' + name + '」将从项目清单移除。修改历史会保留。', accept: '确认删除', danger: true }) !== 'accept') return
+  busy.value = true; error.value = ''
+  try {
+    if (kind === 'task') await deleteTask(id, item.id)
+    else await deleteConclusion(id, item.id)
+    await load()
+  } catch (cause) { error.value = errorText(cause) }
+  finally { busy.value = false }
+}
+async function openLink() {
+  linking.value = true; linkBusy.value = true; linkError.value = ''; selectedMeeting.value = undefined
+  try { meetings.value = await listMeetings() }
+  catch (cause) { linkError.value = errorText(cause) }
+  finally { linkBusy.value = false }
+}
+async function addMeeting() {
+  if (!selectedMeeting.value || linkBusy.value) return
+  linkBusy.value = true; linkError.value = ''
+  try { project.value = await linkMeeting(id, selectedMeeting.value); linking.value = false }
+  catch (cause) { linkError.value = errorText(cause) }
+  finally { linkBusy.value = false }
+}
+async function removeMeeting(meeting: ProjectMeeting) {
+  if (await ask({ title: '移除「' + meeting.title + '」的关联？', message: '移除后将撤回该会议对本项目产生的任务和结论。原会议与本项目均保留。', accept: '移除关联', danger: true }) !== 'accept') return
+  busy.value = true; error.value = ''
+  try { project.value = await unlinkMeeting(id, meeting.id); await load() }
+  catch (cause) { error.value = errorText(cause) }
+  finally { busy.value = false }
 }
 </script>
 <template>
@@ -57,49 +88,51 @@ async function meetingSaved(meeting: Meeting, next: 'close' | 'generate' | 'open
   <p v-if="loading" class="paper empty" role="status">正在读取项目…</p>
   <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取项目</button></p>
   <template v-if="project">
-    <header class="work-heading"><div><h1>{{ project.name }}</h1><p class="meta">{{ project.description }}</p>
+    <header class="work-heading"><div><h1>{{ project.name }}</h1><p v-if="project.description" class="read-content">{{ project.description }}</p>
       <p class="meta work-meta"><span>创建时间 · {{ localMinute(project.created_at) }}</span><span>最后修改时间 · {{ localMinute(project.updated_at) }}</span></p></div>
-      <div class="toolbar-actions"><button @click="edit = true">编辑项目</button><button class="quiet delete" :disabled="removing" @click="remove">删除项目</button>
-        <button @click="change = {}">人工补录 / 更正</button><button class="primary" @click="meetingOpen = true">＋ 新建关联会议</button></div></header>
-    <p v-if="resync.length" class="notice amber">{{ resync.length }} 场关联会议需要重新比对。
-      <button @click="tab = 'meetings'; reviewMeeting = resync[0].id">查看待同步会议</button></p>
-    <div class="work-tabs" aria-label="项目页签"><button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key"
-      @click="key === 'history' ? showHistory() : tab = key">{{ label }}</button></div>
-    <section v-if="tab === 'tasks' || tab === 'facts'" class="paper editor-section">
-      <h2>{{ tabs[tab] }} <span class="count">{{ (tab === 'tasks' ? tasks : facts).length }}</span></h2>
-      <p v-if="!(tab === 'tasks' ? tasks : facts).length" class="meta">暂无记录，可在关联会议中确认变更，或通过人工补录添加。</p>
-      <article v-for="row in tab === 'tasks' ? tasks : facts" :key="row.id" class="entry">
-        <div class="section-head"><h3>{{ 'task_code' in row ? row.task_code : row.fact_code }} · {{ row.title }}</h3>
-          <span class="tag">{{ 'task_code' in row ? taskStatuses[row.status] : factStatuses[row.status] }}</span></div>
-        <template v-if="'task_code' in row">
-          <p v-if="row.description" class="read-content">{{ row.description }}</p>
-          <dl class="action-meta"><div><dt>负责人</dt><dd>{{ actionFieldText(row.owner, row.owner_status) }}</dd></div>
-            <div><dt>截止时间</dt><dd>{{ actionFieldText(row.due_time_display || row.due_date, row.due_date_status) }}</dd></div></dl>
-          <p v-if="row.progress_note">最新进展：{{ row.progress_note }}</p>
-        </template>
-        <template v-else><p class="meta">{{ factTypes[row.fact_type] }} <span v-if="row.metric_key" class="tag" :title="row.metric_key">{{ metricLabel(row.metric_key, row.title) }}</span></p>
-          <p class="read-content">{{ row.current_value }}</p><p v-if="row.conflict_notes" class="notice amber">冲突说明：{{ row.conflict_notes }}</p></template>
-        <div class="section-head"><span v-if="row.last_source_meeting_deleted" class="meta">来源会议已删除（{{ row.last_source_meeting_title || '原名未记录' }}）</span>
-          <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="'/meetings/' + row.last_source_meeting_id">来源会议 · {{ row.last_source_meeting_title || '查看会议' }}</RouterLink>
-          <span v-else class="meta">人工补录</span>
-          <div class="toolbar-actions"><button @click="change = { kind: 'task_code' in row ? 'task' : 'fact', id: row.id }">更正</button>
-            <template v-if="'task_code' in row"><button @click="showHistory(row.id)">任务历史</button><button @click="migrating = row.id">迁移任务</button></template></div></div>
-      </article>
+      <div class="toolbar-actions"><button @click="editingProject = true">编辑项目</button><button class="quiet delete" :disabled="busy" @click="removeProject">删除项目</button></div></header>
+    <nav class="work-tabs" aria-label="项目页签"><button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key" @click="tab = key">{{ label }}</button></nav>
+    <div v-if="tab === 'overview'" class="panel-stack">
+      <section class="paper editor-section"><div class="section-head"><h2>相关会议</h2><button class="primary" @click="openLink">＋ 关联会议</button></div>
+        <p v-if="!related.length" class="meta">尚未关联会议。</p><ol v-else class="project-timeline"><li v-for="m in related" :key="m.id" class="section-head">
+          <RouterLink class="text-link" :to="'/meetings/' + m.id">{{ meetingTime(m) }} · {{ m.title }}</RouterLink><span v-if="m.relation_source === 'candidate'" class="tag">待确认关联</span>
+          <button class="quiet delete" :disabled="busy" @click="removeMeeting(m)">移除关联</button></li></ol></section>
+      <section class="paper editor-section"><h2>相关结论概览 <span class="count">{{ conclusions.length }}</span></h2>
+        <p v-if="!conclusions.length" class="meta">暂无结论。</p>
+        <button v-for="c in conclusions" :key="c.id" class="item-link" @click="show('conclusion', c.id)">{{ c.conclusion_code }} · {{ c.content }}</button></section>
+      <section class="paper editor-section"><h2>下属任务概览 <span class="count">{{ tasks.length }}</span></h2>
+        <div class="badges"><span v-for="g in groups" :key="g.value" class="tag">{{ g.label }} {{ g.tasks.length }}</span></div>
+        <p v-if="!tasks.length" class="meta">暂无任务。</p>
+        <template v-for="group in groups" :key="group.value"><div v-if="group.tasks.length"><h3>{{ group.label }}</h3>
+          <button v-for="t in group.tasks" :key="t.id" class="item-link" @click="show('task', t.id)">{{ t.task_code }} · {{ t.title }}</button></div></template></section>
+    </div>
+    <section v-else-if="tab === 'tasks' || tab === 'conclusions'" class="paper editor-section">
+      <div class="section-head"><h2>{{ tabs[tab] }}</h2><button class="primary" @click="editingItem = { kind: tab === 'tasks' ? 'task' : 'conclusion' }">＋ 新增{{ tabs[tab] }}</button></div>
+      <p v-if="!(tab === 'tasks' ? tasks : conclusions).length" class="meta">暂无{{ tabs[tab] }}。</p>
+      <template v-for="group in tab === 'tasks' ? groups.map(g => ({ label: g.label, rows: g.tasks })) : [{ label: '', rows: conclusions }]" :key="group.label">
+        <h3 v-if="group.rows.length && group.label">{{ group.label }} <span class="count">{{ group.rows.length }}</span></h3>
+        <article v-for="row in group.rows" :key="row.id" class="entry">
+          <div class="section-head"><button class="item-link" :aria-expanded="opened?.id === row.id && opened.kind === ('task_code' in row ? 'task' : 'conclusion')"
+            @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">{{ 'task_code' in row ? row.task_code + ' · ' + row.title : row.conclusion_code + ' · ' + row.content }}</button>
+            <div class="toolbar-actions"><button @click="editingItem = { kind: 'task_code' in row ? 'task' : 'conclusion', item: row }">编辑</button>
+              <button class="quiet delete" :disabled="busy" @click="removeItem('task_code' in row ? 'task' : 'conclusion', row)">删除</button></div></div>
+          <TaskDetails v-if="'task_code' in row" :task="row" /><p v-else-if="row.note" class="read-content">补充说明：{{ row.note }}</p>
+          <span v-if="row.last_source_meeting_deleted" class="meta">来源会议已删除（{{ row.last_source_meeting_title || '原名未记录' }}）</span>
+          <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="'/meetings/' + row.last_source_meeting_id">来源会议 · {{ row.last_source_meeting_title }}</RouterLink>
+          <span v-else class="meta">项目内修改</span>
+          <div v-if="opened?.id === row.id && opened.kind === ('task_code' in row ? 'task' : 'conclusion')"><h3>发展过程</h3>
+            <ProjectHistory :project-id="id" :task-id="'task_code' in row ? row.id : undefined" :conclusion-id="'task_code' in row ? undefined : row.id" :revision="project.state_revision" /></div>
+        </article>
+      </template>
     </section>
-    <section v-if="tab === 'meetings'" class="panel-stack">
-      <div class="paper editor-section"><h2>关联会议与更新</h2><p v-if="!project.meetings.length" class="meta">暂无关联会议。</p>
-        <article v-for="m in project.meetings" :key="m.id" class="entry"><div class="section-head"><h3>{{ m.title }}</h3>
-          <span class="tag">{{ m.relation_source === 'candidate' ? '候选关联' : '已确认关联' }}</span></div>
-          <div class="toolbar-actions"><span v-if="m.needs_resync" class="tag amber">需要重新比对</span>
-            <RouterLink class="button" :to="{ path: '/meetings/' + m.id, query: { tab: 'projects', project: String(id) } }">查看会议与事项归属</RouterLink>
-            <button v-if="m.relation_source === 'confirmed'" @click="reviewMeeting = m.id">查看项目更新</button></div></article>
-      </div>
-      <ProjectReviewPanel v-if="project.meetings.some(m => m.id === reviewMeeting && m.relation_source === 'confirmed') && reviewMeeting" :key="reviewMeeting" :project-id="id" :meeting-id="reviewMeeting" @resolved="load" />
-    </section>
-    <ProjectHistory v-if="tab === 'history'" :key="historyTask ?? 'all'" :project-id="id" :tasks="tasks" :initial-task="historyTask" :revision="project.state_revision" />
-    <ProjectEditDialog v-if="edit" :project="project" :projects="projects" @close="edit = false" @saved="updated" />
-    <ProjectChangeDialog v-if="change" :project="project" :tasks="tasks" :facts="facts" :initial-kind="change.kind" :initial-id="change.id" @close="change = undefined" @saved="updated" @refresh="load" />
-    <TaskMigrationDialog v-if="migrationTask" :task="migrationTask" :project="project" :projects="projects" @close="migrating = undefined" @saved="updated" @refresh="load" />
-    <MeetingDialog v-if="meetingOpen" ref="meetingDialog" :default-project-id="id" @close="meetingOpen = false" @saved="meetingSaved" />
+    <section v-else class="paper editor-section"><h2>修改历史</h2><ProjectHistory :project-id="id" :revision="project.state_revision" /></section>
+    <ProjectEditDialog v-if="editingProject" :project="project" :projects="projects" @close="editingProject = false" @saved="saved" />
+    <ProjectItemDialog v-if="editingItem" :project-id="id" :kind="editingItem.kind" :item="editingItem.item" @close="editingItem = undefined" @saved="saved" />
+    <AppDialog v-if="linking" compact title="关联会议" @cancel="!linkBusy && (linking = false)">
+      <label>选择会议<AppSelect v-model="selectedMeeting" :disabled="linkBusy" label="选择会议" :options="available" placeholder="请选择尚未关联的会议" /></label>
+      <p v-if="linkError" class="notice error" role="alert">{{ linkError }} <button @click="openLink">重新读取会议</button></p>
+      <p v-else-if="!linkBusy && !available.length" class="meta">暂无可关联的会议。</p>
+      <template #actions><button :disabled="linkBusy" @click="linking = false">取消</button><button class="primary" :disabled="linkBusy || !selectedMeeting" @click="addMeeting">确认关联</button></template>
+    </AppDialog>
   </template>
 </template>

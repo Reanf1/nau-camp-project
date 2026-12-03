@@ -55,6 +55,12 @@ class MeetingItemAllocation(Timestamps, Base):
     proposed_new_project_name: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(16))
     confirmed_at: Mapped[datetime | None]
+    minutes_revision: Mapped[int | None]
+    suggestion: Mapped[dict | None] = mapped_column(JSON)
+    target_action: Mapped[str | None] = mapped_column(String(24))
+    target_task_id: Mapped[int | None] = reference("project_task")
+    target_conclusion_id: Mapped[int | None] = reference("project_fact")
+    proposed_payload: Mapped[dict | None] = mapped_column(JSON)
 
 
 class SpeechJob(Timestamps, Base):
@@ -83,6 +89,7 @@ class SpeechJob(Timestamps, Base):
 
 
 class ProjectEntity(Timestamps):
+    deleted: Mapped[bool] = mapped_column(default=False, server_default="0")
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = reference("project")
     title: Mapped[str] = mapped_column(String(255))
@@ -170,3 +177,26 @@ class FactChange(Change, Base):
     target_fact_id: Mapped[int | None] = reference("project_fact")
     expected_fact_revision: Mapped[int | None]
     proposed_metric_key: Mapped[str | None] = mapped_column(String(128))
+
+class ProjectEvent(Created, Base):
+    """一次有效贡献的补丁独立保存；历史回放无需读取项目当前字段。"""
+    __tablename__ = "project_event"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = reference("project")
+    action: Mapped[str] = mapped_column(String(24))
+    source_kind: Mapped[str] = mapped_column(String(12))
+    meeting_id: Mapped[int | None] = reference("meeting")
+    source_minutes_item_id: Mapped[int | None] = reference("minutes_item")
+    source_item_type: Mapped[str | None] = mapped_column(String(20))
+    source_content: Mapped[str | None] = mapped_column(Text)
+    task_id: Mapped[int | None] = reference("project_task")
+    conclusion_id: Mapped[int | None] = reference("project_fact")
+    target_code: Mapped[str | None] = mapped_column(String(32))
+    target_title: Mapped[str] = mapped_column(Text)
+    source_refs: Mapped[list] = mapped_column(JSON, default=list)
+    sequence_no: Mapped[int | None]
+    patch: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    before_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    after_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    affected_items: Mapped[list] = mapped_column(JSON, default=list)
+    active: Mapped[bool] = mapped_column(default=True, server_default="1")
