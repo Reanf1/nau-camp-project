@@ -28,11 +28,13 @@ watch(() => props.latest, latest => {
 }, { immediate: true })
 onBeforeUnmount(() => { ++sequence })
 
-async function display(id: number, source: Source | null = null) {
+async function display(id: number, source: Source | null = null, sourceMeetingId?: number) {
   const turn = ++sequence
   loading.value = true; error.value = ''
   try {
-    const doc = cache.get(id) ?? await getDocument(props.latest.meeting_id, id)
+    const meetingId = sourceMeetingId ?? props.latest.meeting_id
+    const cached = cache.get(id)
+    const doc = cached?.meeting_id === meetingId ? cached : await getDocument(meetingId, id)
     if (turn !== sequence) return false
     cache.set(id, doc)
     shown.value = doc; selected.value = source
@@ -41,7 +43,12 @@ async function display(id: number, source: Source | null = null) {
     if (source) {
       const line = list.value?.querySelector('[data-index="' + source.segment_index + '"]')
       const excerpt = line?.querySelector('mark') ?? line
-      excerpt?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      if (sourceMeetingId && list.value && excerpt) {
+        // 侧栏核对只移动原文容器，避免浏览器连同左侧编辑区一起滚动。
+        const frame = list.value.getBoundingClientRect(), rect = excerpt.getBoundingClientRect()
+        if (rect.top < frame.top || rect.height > list.value.clientHeight) list.value.scrollTop += rect.top - frame.top
+        else if (rect.bottom > frame.bottom) list.value.scrollTop += rect.bottom - frame.bottom
+      } else excerpt?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     } else if (list.value) list.value.scrollTop = 0
     return true
   } catch (cause) { if (turn === sequence) error.value = errorText(cause); return false }
@@ -71,7 +78,7 @@ defineExpose({ display, startPicking, clearHighlight })
       <button v-if="boundId && boundId !== latest.id" :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">原纪要对应原文</button>
       <button v-if="isHistory" aria-pressed="true" :disabled="picking">历史原文</button>
     </div>
-    <p class="meta"><span v-if="readonly || shown.id !== latest.id">历史原文第 {{ shown.version }} 版 · </span>导入时间 · {{ localMinute(shown.created_at) }} · 段数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
+    <p class="meta"><span v-if="shown.meeting_id !== latest.meeting_id">引用会议原文第 {{ shown.version }} 版 · </span><span v-else-if="shown.is_deleted || shown.id !== latest.id">历史原文第 {{ shown.version }} 版 · </span><span v-else-if="readonly">当前原文第 {{ shown.version }} 版 · </span>导入时间 · {{ localMinute(shown.created_at) }} · 段数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
     <div v-if="picking" class="notice amber" role="status">点击一段原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
     <p v-if="error" role="alert" class="notice error">{{ error }}</p>
     <p v-if="loading" class="meta" role="status">正在读取原文版本…</p>

@@ -108,10 +108,10 @@ button.app-select { display: flex; justify-content: space-between; height: 2.55r
 .app-select > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app-select::after { content: ''; flex: none; width: .45rem; height: .45rem; margin: -.2rem .15rem 0 .5rem;
   border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-.select-list { position: fixed; inset: auto; z-index: 3000; max-height: 240px; overflow-y: auto; overscroll-behavior: contain;
+.select-list { position: fixed; inset: auto; z-index: 3000; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: .25rem;
   margin: 0; padding: .25rem; border: 1px solid var(--line); border-radius: 4px; background: var(--paper);
   box-shadow: 0 6px 18px #173d3324; color: #173d33; font: 400 .875rem/1.5 var(--el-font-family); }
-.select-list [role="option"] { cursor: pointer; padding: .5rem .65rem; border-radius: 2px; overflow-wrap: anywhere; }
+.select-list [role="option"] { cursor: pointer; padding: .5rem .65rem; border-radius: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select-list [aria-selected="true"] { font-weight: 650; }
 .select-list .active { background: #e0e9d8; }
 .select-list [aria-disabled="true"] { color: var(--muted); opacity: .65; cursor: default; }
@@ -339,7 +339,15 @@ mark { background: var(--source-highlight); color: #382b0e; }
 label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
 .meeting-tabs { margin-bottom: 0; }
-.meeting-tabs + .panel-stack { margin-top: 1rem; }
+.project-work-grid { margin-top: 1rem; }
+.project-work-left, .allocation-fields > label { min-width: 0; }
+/* 窄屏上两栏上下排列并各自滚动，核对长原文时仍能继续编辑当前事项。 */
+@media (max-width: 880px) {
+  .project-work-grid:has(> .transcript-pane) { height: 78dvh; grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); align-items: stretch; }
+  .project-work-grid:has(> .transcript-pane) .project-work-left { overflow-y: auto; overscroll-behavior: contain; }
+  .project-work-grid .transcript-pane { display: flex; flex-direction: column; min-height: 0; }
+  .project-work-grid .segment-list { min-height: 0; }
+}
 .audio-draft audio, .editor-section audio { width: 100%; margin: .8rem 0; }
 .audio-draft fieldset > :is(.toolbar-actions, details, label), .transcript-input .parsed-text,
 .editor-section fieldset > :is(button, label, .toolbar-actions, details), .meeting-fields fieldset > label, .meeting-fields > .file-field { margin-top: .8rem; }

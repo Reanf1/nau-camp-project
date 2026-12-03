@@ -21,15 +21,21 @@ function place() {
   position.value = { top: top + 'px', left: rect.left + 'px', minWidth: rect.width + 'px', width: rect.width + 'px',
     maxHeight: Math.min(240, Math.max(0, window.innerHeight - top - 4)) + 'px' }
 }
-function reveal(index: number) {
+function reveal(index: number, opening = false) {
   active.value = index
   void nextTick(() => {
     const list = panel.value, item = list?.children[index] as HTMLElement | undefined
-    if (!list || !item) return
-    // 只滚动选项列表，避免键盘选择时带动页面或外层弹窗。
-    if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop
+    if (!list) return
+    // 从顶部能完整看到选中行时保留顶部留白，包括第一个禁用提示项。
+    if (index === 0 || (opening && (selected.value === 0 || (item && item.offsetTop + item.offsetHeight <= list.clientHeight)))) {
+      list.scrollTop = 0
+      return
+    }
+    if (!item) return
+    const padding = (list.children[0] as HTMLElement).offsetTop
+    if (item.offsetTop < list.scrollTop + padding) list.scrollTop = Math.max(0, item.offsetTop - padding)
     else if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight) {
-      list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight
+      list.scrollTop = item.offsetTop + item.offsetHeight + padding - list.clientHeight
     }
   })
 }
@@ -45,7 +51,7 @@ async function expand() {
   await nextTick()
   if (!open.value) return
   if (inDialog.value) panel.value?.showPopover()
-  reveal(active.value)
+  reveal(active.value, true)
 }
 function choose(index: number) {
   const option = props.options[index]
@@ -93,13 +99,13 @@ onBeforeUnmount(stopListening)
 <template>
   <button ref="trigger" type="button" class="app-select" role="combobox" :aria-label="label" aria-haspopup="listbox"
     :aria-controls="open ? listId : undefined" :aria-expanded="open" :aria-activedescendant="open && active >= 0 ? listId + '-' + active : undefined"
-    :disabled="disabled" @keydown="keydown" @click="open ? open = false : expand()">
+    :title="options[selected]?.label" :disabled="disabled" @keydown="keydown" @click="open ? open = false : expand()">
     <span>{{ options[selected]?.label ?? placeholder ?? '请选择' }}</span>
   </button>
   <Teleport to="body" :disabled="inDialog">
     <div v-if="open" :id="listId" ref="panel" :popover="inDialog ? 'manual' : undefined" class="select-list" role="listbox" :aria-label="label" :style="position">
       <div v-for="(option, i) in options" :id="listId + '-' + i" :key="option.value ?? listId" role="option"
-        :aria-selected="i === selected" :aria-disabled="!!option.disabled" :class="{ active: i === active }" :title="option.title"
+        :aria-selected="i === selected" :aria-disabled="!!option.disabled" :class="{ active: i === active }" :title="option.title || option.label"
         @pointermove="!option.disabled && (active = i)" @mousedown.prevent @click.prevent="choose(i)">{{ option.label }}</div>
     </div>
   </Teleport>

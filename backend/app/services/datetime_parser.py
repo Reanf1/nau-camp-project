@@ -89,7 +89,10 @@ def resolve_date(raw, meeting_date: date | None):
     return deadline_values(raw, meeting_date)[0]
 
 
-QUANTITIES = r"[零〇一二两三四五六七八九十百千万]+(?=[人位种元份场点名台张天项月日年]|个|选项)"
+# 带显式数位的复合数词可以独立识别；孤立数字字形须结合量词，避免把普通词误读为数量。
+DIGIT = r"[零〇一二两三四五六七八九]"
+NUMERALS = r"[零〇一二两三四五六七八九十百千万]"
+QUANTITIES = rf"(?:{DIGIT}+[十百千万]{NUMERALS}*|[十百千]{DIGIT}{NUMERALS}*|{NUMERALS}+(?=[人位种元份场点名台张天项月日年个]|选项))"
 
 
 def comparable(text, meeting_date=None):
@@ -98,7 +101,7 @@ def comparable(text, meeting_date=None):
         number = chinese_number(match[0])
         return str(number) if number is not None else match[0]
 
-    # “上限设成六十，满员后……”省略了量词，仍需与模型给出的 60 严格比较。
+    # 省略量词的数词也需和候选陈述中的数值核对。
     bare_quantity = r"[零〇一二两三四五六七八九]*[十百千][零〇一二两三四五六七八九十百千]*(?=[，,。；;！!?？\s]|是|仅|为|$)"
     text = re.sub(QUANTITIES + "|" + bare_quantity, normalize_quantity, text)
     text = re.sub(r"[这本]周(?=[一二三四五六日天])", "周", text)
@@ -108,7 +111,7 @@ def comparable(text, meeting_date=None):
 
 
 def has_deadline(raw, quote, meeting_date):
-    # 日历值不因“12 月 18 日”中的排版空格而改变。
+    # 日历值不随排版空格改变。
     def normalized(text):
         return "".join(comparable(text, meeting_date).casefold().split())
 

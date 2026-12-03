@@ -54,7 +54,7 @@ def task_defaults(item):
     )
 
 
-def output(session, meeting, *, show_suggestions=False):
+def output(session, meeting, *, fresh_suggestions=None):
     minutes, items = current(session, meeting)
     allocation = entries(session, meeting.id)
     rows = []
@@ -78,7 +78,7 @@ def output(session, meeting, *, show_suggestions=False):
                 content=item.content,
                 item_status=item.status,
                 status=status,
-                suggestion=row.suggestion if row else None,
+                suggestion=row.suggestion if status == "suggested" else None,
                 applied_project_id=row.project_id if applied else None,
                 allocation_status=status,
                 confirmed_at=row.confirmed_at if row else None,
@@ -95,8 +95,10 @@ def output(session, meeting, *, show_suggestions=False):
                 applied_payload=ledger.values(kind, applied) if applied else None,
             )
         )
-        if show_suggestions and row and row.suggestion:
-            rows[-1].update(row.suggestion)
+        if fresh_suggestions is not None:
+            # 只有主动请求建议的响应才可覆盖本次展示。GET 始终回显用户的确认结果。
+            fresh = fresh_suggestions[iid]
+            rows[-1].update(fresh, suggestion=fresh)
     return AllocationsOut(
         meeting_id=meeting.id,
         allocation_revision=meeting.allocation_revision,
@@ -157,6 +159,7 @@ def suggest(db, config, mid):
             pid: project_row(session, pid, lock=True)
             for pid in sorted({rec.project_id for rec in suggestions.allocations if rec.project_id is not None})
         }
+        fresh = {}
         for rec in suggestions.allocations:
             if rec.project_id is not None:
                 p = targets[rec.project_id]
@@ -170,13 +173,17 @@ def suggest(db, config, mid):
             row = allocation.get(rec.minutes_item_id) or MeetingItemAllocation(
                 meeting_id=mid, minutes_item_id=rec.minutes_item_id
             )
-            row.suggestion = rec.model_dump(exclude={"minutes_item_id"})
-            if row.status != "confirmed":
-                for key, value in row.suggestion.items():
+            fresh[rec.minutes_item_id] = rec.model_dump(exclude={"minutes_item_id"})
+            if row.status == "confirmed":
+                row.suggestion = None
+            else:
+                has_target = rec.project_id is not None or rec.draft_key is not None
+                row.suggestion = fresh[rec.minutes_item_id] if has_target else None
+                for key, value in fresh[rec.minutes_item_id].items():
                     setattr(row, key, value)
-                row.status = "suggested"
+                row.status = "suggested" if has_target else "unassigned"
             session.add(row)
-        return output(session, meeting, show_suggestions=True)
+        return output(session, meeting, fresh_suggestions=fresh)
 
 
 def destination(session, mid, choice, drafts):

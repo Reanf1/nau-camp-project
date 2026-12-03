@@ -1,7 +1,7 @@
 """模型判断语义，服务核查项目、事项、出处和变更目标的确定性关系。"""
 
 import json
-from difflib import SequenceMatcher
+import re
 
 from pydantic import Field
 
@@ -10,6 +10,7 @@ from app.schemas.api import Input, Title
 from app.schemas.projects import ConclusionPayload, DraftKey, Proposals, TargetAction, TaskPayload
 from .llm_client import _call_batches
 from .project_ledger import task_patch
+from .mock_extractor import VERB
 
 
 class AllocationSuggestion(Input):
@@ -51,6 +52,19 @@ def ask(db, config, rid, kind, instruction, model, context, offline, verify):
     return result
 
 
+def mentions(label, passages):
+    """中文按完整短语匹配，拉丁字母和编号保持单词边界。"""
+    label = label.strip(" 。；;.!？?")
+    if not label:
+        return False
+    pattern = re.escape(label)
+    if label[0].isascii() and label[0].isalnum():
+        pattern = r"(?<![A-Za-z0-9_])" + pattern
+    if label[-1].isascii() and label[-1].isalnum():
+        pattern += r"(?![A-Za-z0-9_])"
+    return any(re.search(pattern, passage, re.I) for passage in passages)
+
+
 def suggest(db, config, rid, context):
     projects = {p["id"]: p for p in context["projects"]}
     items = {i["id"]: i for i in context["items"]}
@@ -58,63 +72,93 @@ def suggest(db, config, rid, context):
     def offline():
         result = []
         for item in items.values():
-            task = item["item_type"] == "action_item"
+            rec = AllocationSuggestion(minutes_item_id=item["id"])
+            result.append(rec)
             text = item["content"]
-            matches = []
-            for p in projects.values():
-                for kind in ("task",) if task else ("task", "conclusion"):
-                    for entry in p[kind + "s"]:
-                        label = entry.get("title") or entry.get("content")
-                        score = SequenceMatcher(None, label, text).find_longest_match().size
-                        if score >= 2:
-                            matches.append((score, p["id"], kind, entry["id"]))
-            matches.sort(reverse=True)
-            unique = matches and (len(matches) == 1 or matches[0][0] > matches[1][0])
-            named = [pid for pid, p in projects.items() if p["name"] in text]
+            evidence = [text, *item["quotes"]]
+            named = {pid for pid, p in projects.items() if mentions(p["name"], evidence)}
+            if len(named) > 1:
+                continue
             linked = context["linked_project_ids"]
-            pid = named[0] if len(named) == 1 else (linked[0] if len(linked) == 1 else None)
-            target, kind = None, "task" if task else "conclusion"
-            if unique and (pid is None or pid == matches[0][1]):
-                _, pid, kind, target = matches[0]
-            options = (
-                {"project_id": pid}
-                if pid
-                else {"draft_key": "meeting-project", "proposed_new_project_name": context["title"]}
-            )
-            if target:
-                options["target_" + kind + "_id"] = target
-            if kind == "conclusion":
-                patch = {"content": text}
-            elif target:
-                patch = {"progress_note": text}
-                if any(word in text for word in ("已完成", "已定稿", "已发布")) and not any(
-                    word in text for word in ("未", "不", "待")
-                ):
-                    patch["status"] = "done"
+            scope = named or (set(linked) if len(linked) == 1 else set())
+            kinds = ("task",) if item["item_type"] == "action_item" else ("task", "conclusion")
+            matches = []
+            for pid in named or projects.keys():
+                for kind in kinds:
+                    for entry in projects[pid][kind + "s"]:
+                        label = entry.get("title") or entry["content"]
+                        # 完整条目名可定位项目。只有已知项目范围后才尝试省略动作词的简称。
+                        subject = re.sub(r"^(?:我(?:这边)?|由我)?(?:" + VERB + r")+", "", label).strip(
+                            " 。；;.!？?"
+                        )
+                        full_match = subject and mentions(label, evidence)
+                        scoped_match = pid in scope and len(subject) >= 2 and mentions(subject, evidence)
+                        if full_match or scoped_match:
+                            matches.append((pid, kind, entry["id"]))
+            if len(matches) > 1:
+                continue
+            if matches:
+                pid, kind, target = matches[0]
             else:
-                patch = {**item["task_defaults"], "title": text[:255]}
-            result.append(
-                AllocationSuggestion(
-                    minutes_item_id=item["id"],
-                    target_action=("update_" if target else "create_") + kind,
-                    proposed_payload=patch,
-                    **options,
-                )
-            )
+                if len(scope) != 1:
+                    continue
+                pid = next(iter(scope))
+                kind = "task" if item["item_type"] == "action_item" else "conclusion"
+                target = None
+            rec.project_id = pid
+            rec.target_action = ("update_" if target else "create_") + kind
+            if target:
+                setattr(rec, "target_" + kind + "_id", target)
+            if kind == "conclusion":
+                rec.proposed_payload = {"content": text}
+            elif target:
+                rec.proposed_payload = {"progress_note": text}
+                # 离线模式仅凭明确的完结陈述更新状态，其余表述保留在进展说明里。
+                if any(w in text for w in ("已完成", "已经完成", "已办结", "已完结")) and not any(
+                    w in text for w in ("未", "不", "待", "部分", "阶段", "如果", "若", "是否")
+                ):
+                    rec.proposed_payload["status"] = "done"
+            else:
+                rec.proposed_payload = {**item["task_defaults"], "title": text[:255]}
         return Suggestions(allocations=result)
 
     def verify(result):
         if sorted(r.minutes_item_id for r in result.allocations) != sorted(items):
             raise ValueError("每条正式事项应恰好出现一次")
+        # 同一新项目可来自多条事项，名称至少在该组一处引文中有据可查。
+        draft_names = {}
+        draft_evidence = {}
         for r in result.allocations:
+            if r.draft_key:
+                if (
+                    draft_names.setdefault(r.draft_key, r.proposed_new_project_name)
+                    != r.proposed_new_project_name
+                ):
+                    raise ValueError("同一 draft_key 的新项目名称必须一致")
+                source = items[r.minutes_item_id]
+                draft_evidence.setdefault(r.draft_key, []).extend(source["quotes"] or [source["content"]])
+        for index, r in enumerate(result.allocations):
             item = items[r.minutes_item_id]
             project = projects.get(r.project_id)
             if (r.project_id is not None and (not project or r.draft_key)) or bool(r.draft_key) != bool(
                 r.proposed_new_project_name
             ):
                 raise ValueError(f"事项 {r.minutes_item_id} 的项目编号或新项目建议无效")
+            if r.draft_key:
+                if any(
+                    r.proposed_new_project_name.casefold() == p["name"].casefold() for p in projects.values()
+                ):
+                    raise ValueError(f"事项 {r.minutes_item_id} 推荐的新项目已存在，请核对已有项目编号")
+                if not mentions(r.proposed_new_project_name, draft_evidence[r.draft_key]):
+                    result.allocations[index] = AllocationSuggestion(minutes_item_id=r.minutes_item_id)
+                    continue
             if not project and not r.draft_key:
-                if r.target_action or r.target_task_id or r.target_conclusion_id or r.proposed_payload:
+                if (
+                    r.target_action
+                    or r.target_task_id is not None
+                    or r.target_conclusion_id is not None
+                    or r.proposed_payload
+                ):
                     raise ValueError("暂不归属时请留空目标与字段")
                 continue
             check_target(item["item_type"], r.target_action, r.target_task_id, r.target_conclusion_id)
@@ -143,10 +187,13 @@ def suggest(db, config, rid, context):
         config,
         rid,
         "project_allocation",
-        "逐条根据正式事项及其引文判断项目、已有条目和需要修改的字段。同一新项目复用 draft_key。"
-        "无法判断时留空。行动项可新建或更新任务，结论可新建/更新结论，也可推进已有任务。"
-        "例如海报已定稿发布可更新已有制作海报任务为 done，未完成不可标为完成。仅给有本场会议依据的字段；"
-        "更新时省略本场未涉及的字段。任务字段："
+        "逐条阅读正式事项及引文，优先按工作目标、范围和交付内容的语义匹配已有项目及其条目。"
+        "项目名称措辞不同也可能是同一项工作；共同词语本身不能证明归属。"
+        "只有原文明示启动独立于所有已有项目的新工作，且原文给出了可直接使用的名称，才建议新建。"
+        "同一新项目复用 draft_key。禁止编造项目名或用会议标题兜底。"
+        "证据不足或多个项目无法区分时暂不归属，留空所有项目、目标和修改字段。"
+        "行动项可新建或更新任务，结论可新建或更新结论，也可推进已有任务。"
+        "仅在证据明确表明目标任务整体完成时更新为 done。仅修改本场会议有依据的字段。任务字段："
         + json.dumps(TaskPayload.model_json_schema(), ensure_ascii=False)
         + "。结论字段为 content、note。",
         Suggestions,
@@ -171,15 +218,11 @@ def check_target(item_type, action, tid, cid):
 REVIEW_PROMPT = """只比对输入中本项目的正式事项和已有清单。每条变更引用 source_minutes_item_id 及专属于该事项的 evidence_ids。
 冷启动有带出处的正式事项时必须提出变更。结论可以创建事实或更新已有任务，只有行动项可以创建全新任务（create）。
 逐条核对已有 tasks 与本次事项及其对应原文 evidence，优先匹配已有编号。无论证据来自结论还是行动项，
-只要明确显示变化，就必须为每个受影响的已有任务分别提出建议：已完成用 complete（包括方案变更后不再等待、因此完结的任务），
-有新进展用 progress_update，改期或换负责人用 modify，明确取消用 cancel。例如“报名表与海报记为完成”须分别更新两项任务。
+当一条证据明确改变多个已有任务时，分别列出每个目标。按证据区分整体完成、阶段进展、字段更正和明确取消，分别用 complete、progress_update、modify、cancel。
 已有状态与新证据一致且无新进展则无需变更。匹配目标不明确时将多个相似目标列入 candidate_ids，同一目标多个修改合并。
-统计事实按原文含义选择 metric_key，不得因数字单位相同或出现“报名”二字而混用：
-planned_count：早期计划或估算人数，如最初按 80 人计划。
-venue_capacity：场地容量或人数上限，如教室最多容纳 60 人、报名人数上限为 60 人。报名上限绝不能标为 registered_count。
-registered_count：已实际正式报名的人数，如已有 56 人正式报名。
-intent_count：意向投票或意向调研人数，如 42 人表示有意参加，不计入正式报名。
-total_budget：总预算，如预算 1200 元封顶。
+统计事实按计量对象、范围、阶段和单位匹配 metric_key。沿用含义相同的已有键，不同口径分别记录。
+已有约定键 planned_count 表示计划数量，venue_capacity 表示容量上限，registered_count 表示实际登记数量，
+intent_count 表示意向数量，total_budget 表示预算总额。其他口径根据本项目证据命名，不强套上述键。
 部分完成不得解除仍有依据的风险；
 仅当证据明确表明风险完全解除才 resolve，并将 risk_fully_resolved 设为 true；部分缓解为 false。证据与原口径冲突且未明确取代旧值时 mark_conflict，
 保留旧 current_value，把双方说法写入 conflict_notes。程序追加旧出处。"""

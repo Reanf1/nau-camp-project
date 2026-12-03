@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import axios from 'axios'
-import { createSSRApp, h, ref } from 'vue'
+import { createSSRApp, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { globSync, readFileSync } from 'node:fs'
 import { renderToString } from 'vue/server-renderer'
@@ -548,18 +548,17 @@ test('会议信息编辑可按小时再选分钟，也可提交手输时分', as
   assert.deepEqual(changes, ['23:34', '09:07'])
 })
 
-test('AI 同组建议可调整项目说明及条目，提交失败保留草稿，重试复用相同请求', async () => {
-  const rows = [1, 2].map(id => ({ minutes_item_id: id, item_type: 'conclusion', item_status: 'open', content: '会议结论' + id, source_refs: [],
-    applied_project_id: null, target_action: null, applied_payload: null }))
-  const suggestion = { draft_key: 'group', proposed_new_project_name: '宣传', project_id: null, target_action: 'create_conclusion',
-    proposed_payload: { note: '建议说明' } }
-  const proposed = rows.map(row => ({ ...row, suggestion }))
+test('物流排期的同组新项目可以直接改名，脱组独立，失败重试保留人工编辑', async () => {
+  const rows = ['北线增加夜间班次', '冷链车提前半小时到仓', '复查南线装车顺序'].map((content, i) =>
+    ({ minutes_item_id: i + 1, item_type: 'conclusion', content, source_refs: [] }))
+  const rec = { draft_key: 'night', proposed_new_project_name: '夜间调度', project_id: null, target_action: 'create_conclusion',
+    proposed_payload: { note: '周三开始执行' } }
+  const proposed = rows.map(row => ({ ...row, suggestion: rec }))
   const result = allocations => ({ minutes_revision: 1, allocation_revision: 3, allocations })
   const submissions = []
-  let suggested = false
   respond = ({ url, method, data }) => {
-    if (url.endsWith(':suggest')) { suggested = true; return { code: 0, data: result(proposed) } }
-    if (url.endsWith('/allocations')) return { code: 0, data: result(suggested ? proposed : rows) }
+    if (url.endsWith(':suggest')) return { code: 0, data: result(proposed) }
+    if (url.endsWith('/allocations')) return { code: 0, data: result(rows) }
     if (url.endsWith(':confirm')) {
       submissions.push(JSON.parse(data))
       return submissions.length === 1 ? { code: 50301, message: '稍后重试' } : { code: 0, data: result(rows) }
@@ -567,24 +566,28 @@ test('AI 同组建议可调整项目说明及条目，提交失败保留草稿�
     assert.equal(method, 'get')
     return { code: 0, data: [] }
   }
-  await render('AllocationPanel', async (name, state) => {
+  let panel
+  const html = await render('AllocationPanel', async (name, state) => {
     if (name !== 'AllocationPanel') return
+    panel = state
     await state.load(true)
-    assert.deepEqual(state.changed, [1, 2])
-    assert.equal(state.choices[1].fields.note, '建议说明')
-    state.choices[1].fields.note = '人工核对'
-    state.openGroup(proposed[0]); assert.equal(state.group.name, '宣传')
-    state.prepareGroup({ draft_key: 'group', name: '宣传筹备', description: '负责宣传物料' })
-    await state.confirm()
-    assert.ok(state.error)
-    assert.equal(state.choices[1].fields.note, '人工核对')
-    await state.confirm()
-    assert.deepEqual(state.changed, [])
+    assert.deepEqual(state.changed, [1, 2, 3])
+    state.changeDecision(rows[2], 'unassign')
+    state.choices[1].newProject.name = '北区夜班调度'
+    assert.equal(state.choices[2].newProject.name, '北区夜班调度')
+    assert.equal(state.choices[3].newProject, undefined)
+    assert.deepEqual([...state.suggested], [1, 2])
+    state.choices[1].fields.note = '周五首发'
+    assert.deepEqual(state.writeOptions(rows[0], state.choices[1]).map(o => o.label), ['新建结论'])
   }, { meetingId: 2 })
-  assert.equal(submissions.length, 2)
-  assert.deepEqual(submissions[0], submissions[1])
-  assert.deepEqual(submissions[0].new_projects, [{ draft_key: 'group', name: '宣传筹备', description: '负责宣传物料' }])
-  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['人工核对', '建议说明'])
+  assert.match(html, /新项目名称<input[^>]*value="北区夜班调度"/)
+  assert.doesNotMatch(html, /readonly|建议同组事项归入|采用归属建议|创建并归入|目标任务|目标结论/)
+  await panel.confirm(); assert.ok(panel.error)
+  assert.equal(panel.choices[1].fields.note, '周五首发')
+  await panel.confirm(); assert.deepEqual(panel.changed, [])
+  assert.equal(submissions.length, 2); assert.deepEqual(submissions[0], submissions[1])
+  assert.deepEqual(submissions[0].new_projects, [{ draft_key: 'night', name: '北区夜班调度' }])
+  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['周五首发', '周三开始执行'])
 })
 
 test('从项目详情关联已有会议，移除时先确认，再重新读取任务与结论', async () => {
@@ -638,7 +641,7 @@ test('从概览打开结论或任务的发展过程，请求对应条目历史�
   assert.deepEqual(calls, ['/v1/tasks/5/history', '/v1/conclusions/5/history'])
 })
 
-test('查看出处只切换会议页签，归属表单挂载条件和键均独立于出处查询参数', async () => {
+test('归属表单在切换页签时保持挂载，并与只读原文共用双栏布局', async () => {
   const { parse } = await import('vue/compiler-sfc')
   const ast = parse(readFileSync(new URL('../src/views/MeetingWorkbenchView.vue', import.meta.url), 'utf8')).descriptor.template.ast
   function find(node, tag, parents = []) {
@@ -649,28 +652,175 @@ test('查看出处只切换会议页签，归属表单挂载条件和键均独�
   const dirs = path.flatMap(n => n.props ?? []).filter(p => p.exp).map(p => [p.name, p.exp.content])
   assert.ok(dirs.some(([name, exp]) => name === 'show' && exp.includes("tab === 'projects'")))
   assert.ok(!dirs.some(([name, exp]) => name === 'if' && /\b(tab|sourceQuery)\b/.test(exp)))
+  const grid = path.find(node => node.props?.some(p => p.value?.content.includes('project-work-grid')))
+  assert.ok(grid.children.some(node => node.tag === 'TranscriptPane' && node.props.some(p => p.name === 'readonly')))
   assert.ok(dirs.some(([name, exp]) => name === 'bind' && exp === 'minutes?.revision_no'))
 })
 
-test('已新建的条目也可选为建议更新的目标，切回原项目能恢复已确认的选择', async () => {
-  const task = { id: 4, task_code: 'T-004', title: '制作海报', status: 'in_progress' }
-  const row = { minutes_item_id: 7, item_type: 'action_item', content: '设计海报', target_action: 'create_task', applied_project_id: 8,
-    applied_task_id: 4, applied_payload: task, source_refs: [] }
-  respond = ({ url }) => ({ code: 0, data: url.endsWith('/allocations') ? { allocations: [row] } : url.endsWith('/tasks') ? [task] : [] })
-  await render('AllocationPanel', async (name, s) => {
+test('软件发布归属按写入方式列出精简目标，初次打开忽略历史建议，空建议也不会打标', async () => {
+  const task = { id: 41, task_code: 'T-041', title: '切换只读流量', status: 'in_progress' }
+  const conclusion = { id: 6, conclusion_code: 'C-006', content: '保留上个稳定镜像', note: '' }
+  const project = { id: 8, name: '网关升级' }
+  const existing = { project_id: 8, target_action: 'update_task', target_task_id: 41, proposed_payload: { status: 'done' } }
+  const rows = ['写入放量已完成', '切换只读流量', '继续观察错误率', '保留上个稳定镜像'].map((content, i) => ({
+    minutes_item_id: i + 1, item_type: i === 1 ? 'action_item' : 'conclusion', content, source_refs: [], suggestion: existing,
+    ...(i === 1 ? { applied_project_id: 8, applied_task_id: 41, target_action: 'create_task', applied_payload: task } : {}),
+    ...(i === 3 ? { applied_project_id: 8, applied_conclusion_id: 6, target_action: 'create_conclusion', applied_payload: conclusion } : {}),
+  }))
+  const result = allocations => ({ minutes_revision: 3, allocation_revision: 8, allocations })
+  const requests = []
+  respond = ({ url }) => {
+    requests.push(url)
+    if (url.endsWith('/allocations')) return { code: 0, data: result(rows) }
+    if (url.endsWith(':suggest')) return { code: 0, data: result(rows.map((r, i) => ({ ...r, suggestion: i === 0 ? existing : i === 2
+      ? { project_id: null, proposed_new_project_name: null, draft_key: null, target_action: null, proposed_payload: {} } : null }))) }
+    return { code: 0, data: url.endsWith('/projects') ? [project] : url.endsWith('/tasks') ? [task] : [conclusion] }
+  }
+  const initial = await render('AllocationPanel', async (name, s) => {
     if (name !== 'AllocationPanel') return
     await s.load()
-    const d = s.choices[7]
-    assert.deepEqual(s.options(row, d).map(o => o.value), ['create_task', 'task:4'])
-    s.changeDecision(row, 'unassign'); await s.selectProject(row, 8)
-    assert.equal(d.target, 'create_task'); assert.equal(d.fields.title, task.title)
     assert.deepEqual(s.changed, [])
+    assert.equal(s.choices[1].decision, 'unassign')
+    assert.equal(s.choices[2].action, 'create_task')
+    assert.deepEqual(s.writeOptions(rows[1], s.choices[2]).map(o => o.label), ['新建任务', '更新已有任务'])
+    assert.deepEqual(s.writeOptions(rows[3], s.choices[4]).map(o => o.label), ['新建结论', '更新已有结论', '更新已有任务'])
   }, { meetingId: 2 })
+  assert.match(initial, /当前关联：T-041/); assert.match(initial, /当前关联：C-006/)
+  assert.doesNotMatch(initial, /已填入 AI 建议|采用归属建议|建议同组事项归入|创建并归入|本事项已新建|目标任务|目标结论/)
+  assert.ok(!requests.some(url => url.endsWith(':suggest')))
+  const suggested = await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load(true)
+    assert.deepEqual([...s.suggested], [1])
+    const d = s.choices[1]
+    assert.deepEqual([d.decision, d.projectId, d.action, d.targetId, d.fields.status], ['assign_existing', 8, 'update_task', 41, 'done'])
+    assert.equal(s.choices[3].decision, 'unassign')
+    assert.deepEqual(s.targetOptions(d).map(o => o.label), ['T-041 · 切换只读流量'])
+    s.selectTarget(rows[3], 'update_conclusion')
+    assert.equal(s.choices[4].targetId, undefined)
+    assert.deepEqual(s.targetOptions(s.choices[4]).map(o => o.label), ['C-006 · 保留上个稳定镜像'])
+    s.selectTarget(rows[3], 'update_conclusion', 6)
+  }, { meetingId: 2 })
+  assert.match(suggested, /<div class="form-grid allocation-fields"><label>写入方式[\s\S]*?<label>目标任务/)
+  assert.match(suggested, /aria-label="目标结论"/)
+  assert.doesNotMatch(suggested, /更新已有任务：T-|更新已有结论：C-|对应项目条目|建议同组事项归入|创建并归入|采用归属建议/)
+  assert.equal(suggested.match(/已填入 AI 建议/g).length, 1)
 })
-test('归属页的本场出处留在当前工作台，跨会出处另开原文保留草稿', async () => {
-  const ref = { document_id: 3, segment_index: 1, char_start: 4, char_end: 8, quote: '原文' }
-  const html = await render('ProjectSources', () => {}, { meetingId: 2, preserveDraft: true, refs: [ref, { ...ref, meeting_id: 6 }] })
-  const links = html.match(/<a\b[^>]+>/g)
-  assert.match(links[0], /href="\/meetings\/2\?doc=3/); assert.doesNotMatch(links[0], /target="_blank"/)
-  assert.match(links[1], /href="\/meetings\/6\?doc=3/); assert.match(links[1], /target="_blank"/)
+
+test('设备巡检没有现有任务时显示禁用提示，没选目标不能按新建提交', async () => {
+  const row = { minutes_item_id: 1, item_type: 'action_item', content: '检查主泵振动幅值', source_refs: [], item_status: 'open' }
+  respond = ({ url }) => ({ code: 0, data: url.endsWith('/projects') ? [{ id: 2, name: '主泵维护' }]
+    : url.endsWith('/allocations') ? { allocations: [row] } : [] })
+  const html = await render('AllocationPanel', async (name, s) => {
+    if (name === 'AllocationPanel') {
+      await s.load(); await s.selectProject(row, 2); s.selectTarget(row, 'update_task')
+      assert.deepEqual(s.targetOptions(s.choices[1]), [{ value: undefined, label: '该项目暂无已有任务', disabled: true }])
+      await s.confirm(); assert.match(s.error, /请选择目标任务/)
+    }
+  }, { meetingId: 2 })
+  assert.match(html, /该项目暂无已有任务/); assert.doesNotMatch(html, /进展说明<textarea/)
+})
+
+test('长选项展开时首行与顶部可见行归零，选中末项只滚动下拉列表', async () => {
+  globalThis.window = { innerHeight: 820 }
+  const labels = Array.from({ length: 8 }, (_, i) => 'C-00' + (i + 1) + ' · 设备巡检排程确认后分批切换备用冷却系统')
+  try {
+    for (const selected of [0, 2, 7]) {
+      const html = await render('AppSelect', async (name, s) => {
+        if (name !== 'AppSelect') return
+        s.trigger = { focus() {}, closest: () => null, matches: () => false, getBoundingClientRect: () => ({ left: 10, bottom: 100, width: 160 }) }
+        s.panel = { children: labels.map((_, i) => ({ offsetTop: 4 + i * 30, offsetHeight: 30 })), scrollTop: 15, clientHeight: 120 }
+        await s.expand(); await nextTick()
+        assert.equal(s.panel.scrollTop, selected === 7 ? 128 : 0)
+      }, { label: '目标结论', modelValue: selected, options: labels.map((label, value) => ({ label, value })) })
+      assert.match(html, new RegExp('role="option"[^>]*title="' + labels[0] + '"'))
+    }
+    const css = readFileSync(new URL('../src/styles/main.css', import.meta.url), 'utf8')
+    assert.match(css, /\.select-list\s*\{[^}]*scroll-padding-block:\s*\.25rem/)
+    assert.match(css, /\.select-list \[role="option"\]\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/)
+  } finally { delete globalThis.window }
+})
+
+// SSR 不派发 DOM 事件，用组件本身的模板生成按钮后调用 Vue 绑定的点击处理器。
+async function sourceButtons(state) {
+  const { compile } = await import('vue')
+  const { parse } = await import('vue/compiler-sfc')
+  const template = parse(readFileSync(new URL('../src/components/ProjectSources.vue', import.meta.url), 'utf8')).descriptor.template.content
+  const renderChips = compile(template), buttons = []
+  function collect(node) {
+    if (node?.type === 'button') buttons.push(node.props)
+    if (Array.isArray(node?.children)) node.children.forEach(collect)
+  }
+  await renderToString(createSSRApp({ components: { RouterLink: { template: '<a><slot /></a>' } },
+    render() {
+      const tree = renderChips(state, [])
+      collect(tree)
+      return tree
+    },
+  }))
+  return buttons
+}
+
+test('核对泵站巡检出处保持归属页和草稿，右栏按码点定位、切换和取消', async () => {
+  const current = { ...originalDoc, raw_text: '🔧主泵停机。', normalized_text: '🔧主泵停机。', char_count: 6,
+    segments: [{ segment_index: 0, char_start: 0, char_end: 6 }] }
+  const older = { ...current, meeting_id: 9, id: 14, normalized_text: '夜班改用备用泵。', char_count: 8,
+    segments: [{ segment_index: 0, char_start: 0, char_end: 8 }] }
+  const refs = [{ document_id: 5, segment_index: 0, char_start: 1, char_end: 5, quote: '主泵停机' },
+    { document_id: 14, meeting_id: 9, segment_index: 0, char_start: 2, char_end: 7, quote: '改用备用泵' }]
+  const row = { minutes_item_id: 1, item_type: 'conclusion', content: '启动备用泵', source_refs: refs }
+  const calls = []
+  respond = ({ url }) => {
+    calls.push(url)
+    return { code: 0, data: url.endsWith('/allocations') ? { allocations: [row] } : url.endsWith('/documents/14') ? older : [] }
+  }
+  let view, editor, pane, chips
+  const html = await render('MeetingWorkbenchView', async (name, state) => {
+    if (name === 'MeetingWorkbenchView') {
+      view = state; state.loading = false; state.latest = current; state.meeting = { ...textMeeting, title: '泵站值班交接' }
+      state.minutes = { status: 'saved', revision_no: 4, document_id: 5 }
+    }
+    if (name === 'AllocationPanel') {
+      editor = state; await state.load(); await state.selectProject(row, 3)
+      state.choices[1].fields.note = '绕过检修中的阀门'
+    }
+    if (name === 'ProjectSources') chips = state
+    if (name === 'TranscriptPane' && state.props.readonly) pane = state
+  }, {}, '/meetings/2?tab=projects')
+  assert.match(html, /class="work-grid project-work-grid"/)
+  assert.match(html, /class="source-chip"[^>]*aria-pressed="false"[^>]*>查看出处/)
+  assert.doesNotMatch(html, /href="\/meetings\/(2|9)\?doc=/)
+  // SSR 无元素引用，连接真实侧栏组件的方法，模拟右栏可见范围和目标句的位置。
+  view.projectPane = { display: pane.display, clearHighlight: pane.clearHighlight }
+  pane.list = { scrollTop: 3, clientHeight: 100, getBoundingClientRect: () => ({ top: 10, bottom: 110 }),
+    querySelector: () => ({ querySelector: () => ({ getBoundingClientRect: () => ({ top: 200, bottom: 220, height: 20 }) }) }) }
+  const draft = editor.choices[1], initialRoute = view.route.fullPath
+  const [first, second] = await sourceButtons(chips)
+  await first.onClick()
+  assert.equal(pane.segments[0].mark, '主泵停机'); assert.equal(pane.list.scrollTop, 113)
+  assert.deepEqual((await sourceButtons(chips)).map(b => b['aria-pressed']), [true, false])
+  await second.onClick()
+  assert.equal(pane.shown.id, 14); assert.equal(pane.segments[0].mark, '改用备用泵')
+  assert.deepEqual((await sourceButtons(chips)).map(b => b['aria-pressed']), [false, true])
+  await second.onClick()
+  assert.equal(pane.selected, null); assert.equal(view.projectButton, null)
+  assert.equal(view.route.fullPath, initialRoute); assert.equal(view.tab, 'projects')
+  assert.equal(editor.choices[1], draft); assert.equal(draft.fields.note, '绕过检修中的阀门')
+  assert.deepEqual(calls.filter(url => url.includes('/documents/')), ['/v1/meetings/9/documents/14'])
+})
+
+test('物流调度进度中的本场出处走侧栏，跨场出处保留会议、版本及区间', async () => {
+  const source = { document_id: 19, segment_index: 1, char_start: 3, char_end: 7, quote: '改走北线' }
+  const update = { ...event, meeting_id: 2, meeting_title: '运输排班', target_title: '复核北线时段',
+    source_refs: [source, { ...source, meeting_id: 8, document_id: 11 }] }
+  respond = () => ({ code: 0, data: { selected_project_id: 3, linked_projects: [{ id: 3, name: '夜间配送' }],
+    before_meeting: { prior_meetings: [], tasks: [], conclusions: [] },
+    current_meeting_changes: { meeting_linked: true, conclusion_changes: [], task_changes: [update] } } })
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingWorkbenchView') { s.loading = false; s.latest = originalDoc; s.meeting = { ...textMeeting, title: '运输排班' } }
+    if (name === 'ProjectProgressPanel') await s.load()
+  }, {}, '/meetings/2?tab=progress')
+  assert.match(html, /<button[^>]*class="source-chip"[^>]*>查看出处 · 原文第 2 段/)
+  assert.match(html, /href="\/meetings\/8\?doc=11&amp;seg=1&amp;start=3&amp;end=7"/)
+  assert.doesNotMatch(html, /href="\/meetings\/2\?doc=/)
 })

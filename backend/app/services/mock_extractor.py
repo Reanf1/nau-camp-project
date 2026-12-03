@@ -9,7 +9,7 @@ from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
 from .transcript import (COLON_LABEL, HAN, HEADER, PREFIX, deferred, is_header, pending_question, previous_turn,
                          sentence_spans, split_owners)
 
-# 这些模式只为无模型的演示数据产生候选，线上核对不依赖离线分词。
+# 离线模式依照发言中的指派、决定和待定措辞产生候选。
 NAME = r"(?:[\u3400-\u9fff]{2,4}?|[A-Z][\w-]*(?: [A-Z][a-z]+)?)"
 OFFER = re.compile(r"我(?:这边)?(?:可以(?:先|一起)?|先|来|负责)")
 DECISION = re.compile(r"决定|确定|达成一致|同意|确认|通过|拍板|敲定|定为|就按|agreed|approved|decided|confirmed", re.I)
@@ -19,9 +19,9 @@ JOINT = re.compile(r"(?:由|请|^)([\u3400-\u9fff]{2,3}(?:[、和与及跟][\u34
 ACTION = re.compile(r"负责|跟进|行动项|待办|需要|请|提交|整理|完成|准备|协调|对接|更新|制作|撰写|发布|安排|交付|收集|发给|交给|确认一下|先出|联系|\b(?:will|must|needs? to|assigned to|action item|please|to do|prepare|submit|deliver)\b", re.I)
 NO_ACTION = re.compile(r"(?:没有|暂无|无)(?:新增|安排|布置|任何|新的)*(?:待办|行动项|任务)|(?:不需要|不用|无需)|已(?:经)?(?:完成|提交|发布|整理)|(?:完成|提交|发布|整理|交付)了|\b(?:no action|no tasks?|already|completed|do not need)\b", re.I)
 DISCUSSION = re.compile(r"同步|讨论|回顾|复盘|过一下|交流|谈到|分享|介绍|discuss(?:ed|ion)|reviewed|shared", re.I)
-ASSIGNED = re.compile(r"由.{1,12}负责|请|需要|必须|后续要|我来|\b(?:will|must|assigned|please)\b", re.I)
+ASSIGNED = re.compile(r"由.{1,12}负责|(?:^|[，,；;：:\s])请|需要|必须|后续要|我来|\b(?:will|must|assigned|please)\b", re.I)
 PENDING = re.compile(r"待确认|需讨论|待讨论|尚未|还没|是否|有分歧|卡点|open question|unresolved|undecided|[？?]", re.I)
-NATURAL_DECISION = re.compile(r"只收|先按.+(?:准备|执行|安排)|优先(?:申请|采用)")
+NATURAL_DECISION = re.compile(r"(?:仅限|限于|优先|先按)|(?:只|仅)(?!是|有|要)[^，。；！？]*[一二两三四五六七八九十\d]")
 VERB = r"(?:负责|跟进|提交|整理|完成|准备|协调|对接|更新|制作|撰写|交付|收集|发给|确认一下|联系|先出)"
 CLAUSE_BREAK = re.compile(r"(?:[，,、]|同时|以及|\band\b)\s*(?!你|我)(?=(?:由|请)?" + NAME
                           + r"\s*(?:(?:将|会|来|需|须|在)?\s*" + VERB + r"|(?:will|must|owns?|to)\b|(?:"
@@ -66,7 +66,7 @@ def single_owner(body, speaker):
 
 ANONYMOUS_SPEAKER = re.compile(r"(?:说话人|发言人|speaker)[\s_-]*\d+", re.I)
 ROSTER = re.compile(r"^(?:参会|出席|与会)(?:人员?(?:名单)?|名单)\s*[:：]\s*(.*)$")
-# 支持“王悦和李航”和空格分隔的中文名单，同时保留“杨和平”及英文全名。
+# 仅在两侧均可能是姓名时用连词分隔，保留姓名内部的字和英文全名。
 ROSTER_SEPARATOR = re.compile(rf"[、,，；;/]|(?<={HAN}{{2}})\s*和\s*(?={HAN}{{2}})|(?<={HAN})\s+(?={HAN})")
 
 
@@ -89,7 +89,7 @@ def metadata_participants(text, segments, candidates):
             for part in ROSTER_SEPARATOR.split(names):
                 name = part.strip()
                 if COLON_LABEL.match(name):
-                    break  # 同行后续的“嘉宾：…”、“请假：…”另属其他名单。
+                    break  # 同行出现新的栏目标签时，当前名单已经结束。
                 if name not in ("无", "暂无", "不详", "未知", "待定", "未列出"):
                     roster.append(name)
         # 分段器也能识别句中引语；名单校验只接受位于原文行首的署名。
@@ -192,12 +192,14 @@ def mock_extract(segments):
                 owner, owner_state, task = offer.speaker, "explicit", True
             if deferred(clause) or any(w in clause for w in ("提议", "建议", "我可以")) or re.match(r"^(?:谁来|由谁)负责", clause):
                 kind = "question"
-                # “今天先不定测试时间”直接给出未决对象，可省去之前的对话铺垫。
+                # 保留明确推迟决定的对象，省去之前的对话铺垫。
                 delayed = re.search(r"(?:今天|目前|现在)(?:先)?不定([^，,。；;！？]+)[。；;！？]?$", clause)
                 if delayed:
                     clause = delayed[1] + "待定"
                 clause = re.sub(r"^(?:谁来|由谁)负责[，,]\s*(?:我们)?等", "负责人待", clause)
-            elif NATURAL_DECISION.search(clause):
+            elif NATURAL_DECISION.search(clause) and not (
+                paired or direct or "负责" in clause or OFFER.search(clause) or ASSIGNED.search(clause) or PENDING.search(clause)
+            ):
                 kind = "conclusion"
             elif paired or (task and not (DECISION.search(clause) and not re.search(VERB, clause))):
                 kind = "action_item"

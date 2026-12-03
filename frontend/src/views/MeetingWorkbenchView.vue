@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 import 'element-plus/es/components/dropdown/style/css'
 import { useRoute, useRouter } from 'vue-router'
@@ -11,7 +11,8 @@ import type { Document, ExportFormat, Meeting, Minutes, RegenerateScope, Ref as 
 import AudioProofreadPanel from '../components/AudioProofreadPanel.vue'
 import AllocationPanel from '../components/AllocationPanel.vue'
 import ProjectProgressPanel from '../components/ProjectProgressPanel.vue'
-import { querySource } from '../utils/project'
+import type { ProjectRef } from '../types/stage2'
+import { projectSourcePane, querySource } from '../utils/project'
 import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
@@ -45,9 +46,28 @@ async function closeAudio() {
   }
   audioOpened.value = false
 }
-// 查看出处只切换页签，保留已打开的归属表单及字段草稿。
 const allocationOpened = ref(false)
-watch(tab, value => { if (value === 'projects') allocationOpened.value = true }, { immediate: true })
+const projectPane = ref<InstanceType<typeof TranscriptPane>>(), projectButton = ref<string | null>(null)
+let sourceRequest = 0
+function clearProjectSource() {
+  ++sourceRequest
+  projectButton.value = null
+  projectPane.value?.clearHighlight()
+}
+async function showProjectSource(button: string, source: ProjectRef) {
+  const deselect = projectButton.value === button
+  clearProjectSource()
+  if (deselect) return
+  const turn = sourceRequest
+  projectButton.value = button
+  const shown = await projectPane.value?.display(source.document_id, source, source.meeting_id ?? id)
+  if (!shown && turn === sourceRequest) projectButton.value = null
+}
+provide(projectSourcePane, { meetingId: id, active: projectButton, clear: clearProjectSource, show: showProjectSource })
+watch(tab, value => {
+  if (value === 'projects') allocationOpened.value = true
+  clearProjectSource()
+}, { immediate: true })
 const sourceQuery = computed(() => querySource(route.query))
 const limits = inject(limitsKey)
 const meeting = ref<Meeting>(), latest = ref<Document>(), minutes = ref<Minutes | null>(null), draft = ref<MinutesDraft>()
@@ -433,13 +453,19 @@ async function exportFile(format: ExportFormat) {
       <AudioProofreadPanel ref="audioPanel" :meeting-id="id" :latest="latest"
         @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
     </AppDialog>
-    <div v-if="allocationOpened" v-show="tab === 'projects'" class="panel-stack">
-      <template v-if="saved && !minutes?.needs_regenerate">
-        <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要归入项目的修改。</p>
-        <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="refreshSyncedMinutes" />
-      </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
+    <div v-show="tab !== 'minutes'" class="work-grid project-work-grid">
+      <div class="project-work-left">
+        <div v-if="allocationOpened" v-show="tab === 'projects'" class="panel-stack">
+          <template v-if="saved && !minutes?.needs_regenerate">
+            <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要归入项目的修改。</p>
+            <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="refreshSyncedMinutes" />
+          </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
+        </div>
+        <ProjectProgressPanel v-if="tab === 'progress'" :meeting-id="id" @allocate="switchTab('projects')" />
+      </div>
+      <TranscriptPane v-if="latest && tab !== 'minutes'" ref="projectPane" :latest="latest" :bound-id="minutes?.document_id ?? null"
+        :picking="false" :busy="false" readonly @change-version="clearProjectSource" />
     </div>
-    <ProjectProgressPanel v-if="tab === 'progress'" :meeting-id="id" @allocate="switchTab('projects')" />
     <div v-show="tab === 'minutes'">
     <p v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="notice amber">
       请先在原录音中确认校对稿，再生成纪要。</p>

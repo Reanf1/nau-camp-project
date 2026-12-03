@@ -241,11 +241,13 @@ def progress(request: Request, meeting_id: int, project_id: int | None = None):
 
 @router.post("/meetings/{meeting_id}/allocations:suggest", response_model=Envelope[AllocationsOut])
 def suggest(request: Request, meeting_id: int):
+    """主动请求本轮建议，可与已生效目标对照。确认前只返回推荐。"""
     return ok(allocation_service.suggest(request.app.state.db, request.app.state.settings, meeting_id))
 
 
 @router.get("/meetings/{meeting_id}/allocations", response_model=Envelope[AllocationsOut])
 def allocations(request: Request, meeting_id: int):
+    """回显当前归属；已确认行的 suggestion 为 null，目标及字段来自用户的确认。"""
     with request.app.state.db.read() as session:
         return ok(allocation_service.output(session, meeting_row(session, meeting_id)))
 

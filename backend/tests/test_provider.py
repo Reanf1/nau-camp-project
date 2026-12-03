@@ -276,7 +276,7 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": summary, "items": []}))
                                            for summary in ({"discussion": [overview]}, second)])
     result = data(gen(client, mid))
-    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.5.1"
+    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.6.0"
     assert "本次会议主要讨论：核对库存现状。" in result["summary"]
     assert "其他重要信息：租金待确认。" in result["summary"]
     assert [(r["segment_index"], r["anchor_texts"]) for r in result["summary_source_refs"]] == [

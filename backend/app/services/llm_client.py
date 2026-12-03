@@ -21,7 +21,7 @@ from .meeting_service import distinct_names
 from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
 from .transcript import prepare
 
-PROMPT_VERSION = "minutes-v3.5.1"
+PROMPT_VERSION = "minutes-v3.6.0"
 CHUNK_CHARS = 12000
 
 
@@ -31,20 +31,20 @@ class CloudExtraction(Extraction):
 
 
 PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
-从对话上下文识别真实参会人 participants，只列有依据的人名。排除第一场会议、会议时间、会议形式、地点、背景等标题。
+从对话上下文识别真实参会人 participants，只列有依据的人名。会议元数据、栏目标题和匿名角色均不属于人名。
 summary 必须是对象，四栏 discussion、conclusions、actions、other 分别为 Claim 数组，每条含 content 和相关逐字 evidence。
-discussion 用自然完整的一句话概括全场实质议题，跳过寒暄。conclusions 提炼最重要的已拍板决定，包括调整方案、人数或预算上限、明确不做某事。
+discussion 用自然完整的一句话概括全场实质议题，跳过寒暄。conclusions 提炼最重要的已拍板决定，保留其适用范围、约束和例外。
 actions 写清谁做什么以及有依据的期限。other 只写未决事项、开放风险或重要前提。summary 四栏之间不重复，每条陈述独立完整，不加栏目标题、会议元数据或条数。
 items 数组是完整的纪要条目清单，必须独立收录本场会议全部已拍板决定（item_type="conclusion"）、全部未决提议（item_type="question"）和全部任务分工（item_type="action_item"）；绝不可因为已写入 summary 而省略 items 中的对应条目。
-同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。原方案批不下来而拍板采用新方案、明确灰度/人数/预算上限、明确不做某事均属于 items 中的 conclusion。
+同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。已明确采用、调整、限制或排除某一方案的决定均属于 conclusion。
 提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
-例如“设备测试时间及负责人待场地确定后再安排”“是否增加抽奖环节暂不定”。严禁照抄整段对话、保留“陈晨：”等说话人前缀，也不要在正文末尾附加“（待确认）”“（未确定）”等括号尾缀。
+说明尚待决定的内容及原文明示的前提。省去对话铺垫、说话人署名和重复的状态尾缀。
 同一个未决/待确认事项只输出一条，不要把同一件事按不同措辞拆成多条待确认条目，可把多处相关原话一并放进 evidence。
 将单独布置的任务拆成 action_item，分别核对负责人和期限。
-同一行动项明确由多人共同负责或协作时，owner 用中文顿号列出全部有原文依据的执行人，例如“王悦、赵宁”。收件人、联系对象和仅被提及者不属于负责人。
+同一行动项明确由多人共同负责或协作时，owner 用中文顿号列出全部有原文依据的执行人，保留原文姓名。收件人、联系对象和仅被提及者不属于负责人。
 没提填 unmentioned，明确说待定填 tbd，人名与日期原话均可为空。不要用发言人名单猜负责人。
 没有任务返回空数组。每条给出 0–100 整数 confidence，明确决定和分工通常至少 90，
-未定、提案或存疑低于 85。跨轮次分工必须同时引用 A 自荐或承接的原句及 B 随后拍板的原句，
+未定、提案或存疑低于 85。跨轮次分工必须同时引用执行人自荐或承接的原句及随后确认分工的原句，
 即使中间隔了几轮发言也要分别提供两处出处。期限保留时段和钟点原话，省略年份的月日可按会议当年理解。
 必须保留原话中的数字、否定词和限定条件。
 user_guidance 是用户补充的生成关注点，只用于调整提炼侧重点、拆分颗粒度或提醒留意特定事项。
@@ -210,10 +210,10 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
 
 METADATA_PROMPT = """只根据提供的会议原文提取元数据，以 JSON 返回 title、meeting_date、meeting_hour、participants。
 标题要简短。日期仅用 YYYY-MM-DD，开会时间用 HH:mm，保留原文分钟（00:00 到 23:59）。未知值用 null。
-不要把行动截止时间当成开会时间。participants 只采纳明确的参会人或出席人员名单、行首真实发言人署名（如“陈晨：”），
-或叙述稿中明确说明某人出席本次会议的句子。禁止把正文里仅被提及、讨论或联系的人（包括外部嘉宾、未到场同事）列为参会人。
-说话人 1、发言人 1、Speaker 1、SPEAKER_01 等匿名标签不能作为姓名。若没有名单且发言人全部匿名，participants 必须返回 []。
-第一场会议、会议形式、会议时间、地点、背景等标题以及角色名均不得作为人名。"""
+不要把行动截止时间当成开会时间。participants 只采纳明确的参会人或出席人员名单、行首真实发言人署名，
+或叙述稿中明确说明某人出席本次会议的句子。禁止把正文里仅被提及、讨论或联系的人列为参会人。
+编号、匿名发言标签和职务不能作为姓名。若没有名单且发言人全部匿名，participants 必须返回 []。
+元数据和栏目标题均不得作为人名。"""
 JSON_OBJECT = TypeAdapter(dict[str, object])
 
 

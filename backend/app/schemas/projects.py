@@ -123,7 +123,7 @@ class SuggestedTarget(Out):
 
 class AllocationOut(Out):
     confirmed_at: UtcTime | None
-    suggestion: SuggestedTarget | None
+    suggestion: SuggestedTarget | None = Field(description="本轮主动请求或待确认的建议；读取已确认行时为 null")
     applied_project_id: int | None
     allocation_status: str
     item_status: str

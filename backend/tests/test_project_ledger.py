@@ -288,22 +288,32 @@ def test_suggestion_matches_conclusion_to_task(client, config, monkeypatch, use_
             }
 
         calls = cloud(monkeypatch, config, answer)
+    else:
+        # 无项目上下文的简称不足以确定归属，显式关联后才在该项目内匹配对象。
+        empty = data(client.post(f"{BASE}/{mid}/allocations:suggest"))["allocations"][0]
+        assert empty["allocation_status"] == "unassigned" and empty["target_task_id"] is None
+        data(client.post(base+"/meetings",json={"meeting_id":mid}))
     suggested = data(client.post(f"{BASE}/{mid}/allocations:suggest"))["allocations"][0]
     assert suggested["allocation_status"] == "suggested" and suggested["applied_task_id"] is None
     assert (
         suggested["target_action"],
         suggested["target_task_id"],
-        suggested["proposed_payload"]["status"],
-    ) == ("update_task", target, "done")
+    ) == ("update_task", target)
+    if use_cloud:
+        assert suggested["proposed_payload"]["status"] == "done"
+    else:
+        # 离线规则只保存这次进展；由模型理解交付结果与整个任务的关系。
+        assert "已定稿发布" in suggested["proposed_payload"]["progress_note"]
+        assert "status" not in suggested["proposed_payload"]
     if use_cloud:
         assert len(calls) == 2 and str(target) in calls[1][-1]["content"]
     assert (
         data(client.get(base + "/tasks"))[0]["status"] == "todo"
-        and progress(client, mid)["linked_projects"] == []
+        and [p["id"] for p in progress(client,mid)["linked_projects"]] == ([] if use_cloud else [pid])
     )
     apply(client, mid, choice(iid, pid, "update_task", target=target, **suggested["proposed_payload"]))
     assert data(client.get(f"{BASE}/{mid}/minutes"))["conclusions"][0]["project_sync"]["task_id"] == target
-    assert data(client.get(base + "/tasks"))[0]["status"] == "done"
+    assert data(client.get(base + "/tasks"))[0]["status"] == ("done" if use_cloud else "todo")
 
 
 def test_confirmed_proposal_does_not_move_live_entry(client, config, monkeypatch):
@@ -332,11 +342,9 @@ def test_confirmed_proposal_does_not_move_live_entry(client, config, monkeypatch
         original["applied_task_id"],
     )
     saved = data(client.get(f"{BASE}/{mid}/allocations"))["allocations"][0]
-    assert (saved["project_id"], saved["suggestion"]["project_id"], saved["allocation_status"]) == (
-        pid,
-        other,
-        "confirmed",
-    )
+    assert rec["suggestion"]["project_id"] == other
+    assert (saved["project_id"], saved["suggestion"], saved["allocation_status"]) == (pid, None, "confirmed")
+    assert saved["target_task_id"] == original["applied_task_id"] and saved["proposed_payload"]["title"] == "报名名单"
     assert not data(client.get(f"{PROJECTS}/{other}/meetings/{mid}/reviews/latest"))
     assert not data(client.get(f"{PROJECTS}/{other}/tasks"))
     assert len(progress(client, mid)["linked_projects"]) == 1

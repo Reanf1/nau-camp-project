@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { errorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
-import { allocationDraft, applySuggestion, buildAllocations, chooseTarget, defaultTarget, itemKind, type AllocationDraft, type ProjectItems } from '../utils/allocations'
+import { allocationDraft, applySuggestion, buildAllocations, chooseTarget, defaultAction, isUpdate, itemKind, type WriteAction, type AllocationDraft, type ProjectItems } from '../utils/allocations'
 import { requestNumber } from '../utils/requestId'
 import { ask } from '../utils/decisions'
 import { namedOptions } from '../utils/selectOptions'
@@ -21,7 +21,7 @@ const projects = ref<ProjectOut[]>([]), data = ref<AllocationsOut>(), choices = 
 const original = ref<Record<number, string>>({}), suggested = ref(new Set<number>())
 const items = ref<Record<number, ProjectItems>>({}), pending = new Map<number, Promise<ProjectItems>>()
 const creating = ref<AllocationOut>(), error = ref(''), busy = ref(false), message = ref('')
-const group = ref<NewProject>(), failedProject = ref<number>()
+const failedProject = ref<number>()
 const requestId = requestNumber()
 const changed = computed(() => (data.value?.allocations ?? []).map(r => r.minutes_item_id)
   .filter(id => JSON.stringify(choices.value[id]) !== original.value[id]))
@@ -46,64 +46,50 @@ async function load(suggest = false) {
   if (changed.value.length && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
   busy.value = true; error.value = ''; message.value = ''; failedProject.value = undefined
   try {
-    // 建议响应的顶层目标是推荐值。GET 返回当前生效动作，并在 suggestion 中保留同一份建议。
-    if (suggest) await suggestAllocations(props.meetingId)
+    // 初次读取只显示已确认结果；主动识别后才把本次响应中的建议填入同版本草稿。
+    const response = suggest ? await suggestAllocations(props.meetingId) : undefined
     const [list, value] = await Promise.all([listProjects(), getAllocations(props.meetingId)])
+    const recommendations = new Map(response?.allocations.map(r => [r.minutes_item_id, r.suggestion]))
     projects.value = list
     items.value = {}
-    const ids = value.allocations.map(r => (suggest && r.suggestion ? r.suggestion.project_id : r.applied_project_id))
-    await Promise.all([...new Set(ids)].map(id => id ? fetchItems(id) : undefined))
+    const ids = new Set(value.allocations.map(r => r.applied_project_id))
+    for (const rec of recommendations.values()) if (rec?.project_id && list.some(p => p.id === rec.project_id)) ids.add(rec.project_id)
+    await Promise.all([...ids].map(id => id ? fetchItems(id) : undefined))
     accept(value)
-    if (suggest) {
-      for (const row of value.allocations) if (row.suggestion) recommend(row)
-      message.value = '建议已填入，请核对后确认归属。'
+    if (response) {
+      if (response.minutes_revision !== value.minutes_revision || response.allocation_revision !== value.allocation_revision) {
+        message.value = '会议事项已更新，请重新识别建议。'
+        return
+      }
+      const groups = new Map<string, NewProject>()
+      for (const row of value.allocations) {
+        const rec = recommendations.get(row.minutes_item_id)
+        if (!rec || (rec.project_id && !items.value[rec.project_id])) continue
+        if (applySuggestion(row, choices.value[row.minutes_item_id], rec, rec.project_id ? items.value[rec.project_id] : undefined, groups)) {
+          suggested.value.add(row.minutes_item_id)
+        }
+      }
+      message.value = suggested.value.size ? '建议已填入，请核对后确认归属。' : '没有明确的归属建议，可手动选择。'
     }
   } catch (cause) { error.value = errorText(cause) }
   finally { busy.value = false }
 }
 onMounted(() => load())
-function recommend(row: AllocationOut) {
-  const rec = row.suggestion
-  if (!rec) return
-  applySuggestion(row, choices.value[row.minutes_item_id], rec, rec.project_id ? items.value[rec.project_id] : undefined)
-  suggested.value.add(row.minutes_item_id)
-}
-async function useSuggestion(row: AllocationOut) {
-  busy.value = true; error.value = ''
-  try {
-    if (row.suggestion?.project_id) await fetchItems(row.suggestion.project_id)
-    recommend(row)
-  } catch (cause) { error.value = errorText(cause) }
-  finally { busy.value = false }
-}
-function openGroup(row: AllocationOut) {
-  const suggestion = row.suggestion
-  if (suggestion?.draft_key && suggestion.proposed_new_project_name) {
-    group.value = choices.value[row.minutes_item_id].newProject ?? { draft_key: suggestion.draft_key, name: suggestion.proposed_new_project_name }
-  }
-}
-function prepareGroup(value: NewProject) {
-  for (const row of data.value?.allocations ?? []) {
-    if (row.suggestion?.draft_key !== value.draft_key) continue
-    const d = choices.value[row.minutes_item_id]
-    if (d.newProject?.draft_key !== value.draft_key) recommend(row)
-    d.newProject = value
-  }
-  group.value = undefined
-}
 function changeDecision(row: AllocationOut, decision: AllocationDraft['decision']) {
   if (decision === 'assign_new') { creating.value = row; return }
+  suggested.value.delete(row.minutes_item_id)
   const draft = choices.value[row.minutes_item_id]
   draft.decision = decision
   draft.newProject = undefined
-  if (decision === 'unassign') { draft.projectId = undefined; chooseTarget(draft, row, defaultTarget(row)) }
+  if (decision === 'unassign') { draft.projectId = undefined; chooseTarget(draft, row, defaultAction(row)) }
 }
 async function selectProject(row: AllocationOut, projectId?: number) {
+  suggested.value.delete(row.minutes_item_id)
   const draft = choices.value[row.minutes_item_id]
   if (projectId && projectId === row.applied_project_id) Object.assign(draft, allocationDraft(row))
   else {
     Object.assign(draft, { decision: 'assign_existing', projectId, newProject: undefined })
-    chooseTarget(draft, row, defaultTarget(row))
+    chooseTarget(draft, row, defaultAction(row))
   }
   if (projectId) await readSelectedItems(projectId)
 }
@@ -119,22 +105,35 @@ async function projectCreated(project: ProjectOut) {
   projects.value = [...projects.value, project]
   if (row) await selectProject(row, project.id)
 }
-function options(row: AllocationOut, draft: AllocationDraft) {
-  const list = draft.projectId ? items.value[draft.projectId] : undefined
-  const action = row.item_type === 'action_item'
-  const ownTask = row.applied_project_id === draft.projectId && row.target_action === 'create_task' ? row.applied_task_id : null
-  const ownConclusion = row.applied_project_id === draft.projectId && row.target_action === 'create_conclusion' ? row.applied_conclusion_id : null
-  const existing = action ? list?.tasks.find(t => t.id === ownTask) : list?.conclusions.find(c => c.id === ownConclusion)
-  const label = existing ? '本事项已新建的' + (action ? '任务' : '结论') + '：' + ('task_code' in existing ? existing.task_code + ' · ' + existing.title : existing.conclusion_code + ' · ' + existing.content)
-    : action ? '新建任务' : '新建结论'
-  return [{ value: defaultTarget(row), label },
-    ...(action ? [] : (list?.conclusions ?? []).map(c => ({ value: 'conclusion:' + c.id, label: '更新已有结论：' + c.conclusion_code + ' · ' + c.content }))),
-    ...(list?.tasks ?? []).map(t => ({ value: 'task:' + t.id, label: '更新已有任务：' + t.task_code + ' · ' + t.title }))]
+const actionNames: Record<WriteAction, string> = { create_task: '新建任务', create_conclusion: '新建结论',
+  update_task: '更新已有任务', update_conclusion: '更新已有结论' }
+function writeOptions(row: AllocationOut, draft: AllocationDraft) {
+  const actions: WriteAction[] = [defaultAction(row)]
+  if (draft.projectId) {
+    if (row.item_type === 'conclusion') actions.push('update_conclusion')
+    actions.push('update_task')
+  }
+  return actions.map(value => ({ value, label: actionNames[value] }))
 }
-function selectTarget(row: AllocationOut, target: string) {
+function targetOptions(draft: AllocationDraft) {
+  const list = draft.projectId ? items.value[draft.projectId] : undefined
+  const task = draft.action === 'update_task'
+  const entries = task ? list?.tasks.map(t => ({ value: t.id, label: t.task_code + ' · ' + t.title }))
+    : list?.conclusions.map(c => ({ value: c.id, label: c.conclusion_code + ' · ' + c.content }))
+  const kind = task ? '任务' : '结论'
+  return entries?.length ? entries : [{ value: undefined, label: '该项目暂无已有' + kind, disabled: true }]
+}
+function linkedCode(row: AllocationOut, draft: AllocationDraft) {
+  if (!draft.projectId || draft.projectId !== row.applied_project_id || draft.action !== row.target_action) return
+  const list = items.value[draft.projectId]
+  if (draft.action === 'create_task') return list?.tasks.find(t => t.id === row.applied_task_id)?.task_code
+  if (draft.action === 'create_conclusion') return list?.conclusions.find(c => c.id === row.applied_conclusion_id)?.conclusion_code
+}
+function selectTarget(row: AllocationOut, action: WriteAction, targetId?: number) {
+  suggested.value.delete(row.minutes_item_id)
   const draft = choices.value[row.minutes_item_id], applied = allocationDraft(row)
-  if (draft.projectId && draft.projectId === applied.projectId && applied.target === target) Object.assign(draft, applied)
-  else chooseTarget(draft, row, target, draft.projectId ? items.value[draft.projectId] : undefined)
+  if (draft.projectId && draft.projectId === applied.projectId && applied.action === action && applied.targetId === targetId) Object.assign(draft, applied)
+  else chooseTarget(draft, row, action, targetId, draft.projectId ? items.value[draft.projectId] : undefined)
 }
 async function confirm() {
   if (!data.value || !changed.value.length || busy.value) return
@@ -164,29 +163,32 @@ async function confirm() {
           <span v-if="suggested.has(row.minutes_item_id)" class="tag amber">已填入 AI 建议</span></div>
         <p class="read-content">{{ row.content }}</p>
         <ActionItemMeta v-if="row.item_type === 'action_item'" :item="{ ...row, status: row.item_status, due_time_display: row.due_time_display || row.due_date || row.due_date_raw }" />
-        <ProjectSources :refs="row.source_refs" :meeting-id="meetingId" preserve-draft />
+        <ProjectSources :refs="row.source_refs" :meeting-id="meetingId" inline />
         <template v-for="draft in [choices[row.minutes_item_id]]" :key="row.minutes_item_id">
           <div class="form-grid allocation-fields">
             <label>归属决定<AppSelect label="归属决定" :model-value="draft.decision" :options="decisions" @update:model-value="changeDecision(row, $event)" /></label>
             <label v-if="draft.decision === 'assign_existing'">目标项目<AppSelect :model-value="draft.projectId" label="目标项目"
               :options="[{ value: undefined, label: '请选择项目', disabled: true }, ...namedOptions(projects)]" @update:model-value="selectProject(row, $event)" /></label>
-            <label v-else-if="draft.newProject">新项目名称<input :value="draft.newProject.name" readonly /></label>
-          </div>
-          <div v-if="row.suggestion && (!suggested.has(row.minutes_item_id) || row.suggestion.draft_key)" class="toolbar-actions">
-            <span v-if="row.suggestion.proposed_new_project_name">建议同组事项归入「{{ row.suggestion.proposed_new_project_name }}」</span>
-            <button @click="row.suggestion.draft_key ? openGroup(row) : useSuggestion(row)">{{ row.suggestion.draft_key ? '创建并归入' : '采用归属建议' }}</button>
+            <label v-else-if="draft.newProject">新项目名称<input v-model="draft.newProject.name" required maxlength="255" /></label>
           </div>
           <template v-if="draft.decision !== 'unassign' && (draft.projectId || draft.newProject)">
-            <p v-if="draft.newProject" class="meta">确认归属时，将为同组事项创建一个项目。</p>
             <p v-if="draft.newProject && projects.some(p => p.name === draft.newProject?.name)" class="notice amber">已有同名项目，请核对后选择是否归入已有项目。</p>
-            <label>对应项目条目<AppSelect :model-value="draft.target" label="对应项目条目" :options="options(row, draft)" @update:model-value="selectTarget(row, $event)" /></label>
-            <h3 class="fields-heading">对应字段编辑</h3><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.target)" />
+            <div class="form-grid allocation-fields">
+              <label>写入方式<AppSelect :model-value="draft.action" label="写入方式" :options="writeOptions(row, draft)" @update:model-value="selectTarget(row, $event)" /></label>
+              <label v-if="isUpdate(draft.action)">{{ draft.action === 'update_task' ? '目标任务' : '目标结论' }}<AppSelect :model-value="draft.targetId"
+                :label="draft.action === 'update_task' ? '目标任务' : '目标结论'" :placeholder="draft.action === 'update_task' ? '请选择目标任务' : '请选择目标结论'"
+                :options="targetOptions(draft)" @update:model-value="selectTarget(row, draft.action, $event)" /></label>
+            </div>
+            <p v-if="linkedCode(row, draft)" class="meta">当前关联：{{ linkedCode(row, draft) }}</p>
+            <template v-if="!isUpdate(draft.action) || draft.targetId">
+              <h3 class="fields-heading">对应字段编辑</h3><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.action)" />
+            </template>
           </template>
         </template>
       </article>
       <button v-if="data.allocations.length" class="primary" :disabled="!changed.length" @click="confirm">确认归属</button>
     </fieldset>
-    <ProjectEditDialog v-if="creating || group" :projects="projects" :group="group" @saved="projectCreated" @prepared="prepareGroup" @close="creating = undefined; group = undefined" />
+    <ProjectEditDialog v-if="creating" :projects="projects" @saved="projectCreated" @close="creating = undefined" />
     <p v-if="busy" class="meta" role="status">正在处理事项归属…</p>
   </section>
 </template>

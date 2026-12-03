@@ -1,5 +1,14 @@
+import type { InjectionKey, Ref as VueRef } from 'vue'
 import type { Ref } from '../types/stage1'
 import type { ProjectRef } from '../types/stage2'
+
+// 仅会议工作台提供原文侧栏。项目详情里的出处仍使用可分享的历史原文链接。
+export const projectSourcePane: InjectionKey<{
+  meetingId: number
+  active: Readonly<VueRef<string | null>>
+  clear: () => void
+  show: (button: string, source: ProjectRef) => Promise<void>
+}> = Symbol('会议原文侧栏')
 
 export function sourceLocation(ref: ProjectRef, meetingId?: number | null) {
   const mid = ref.meeting_id ?? meetingId

@@ -31,7 +31,7 @@ def _named_actor(name, text):
         token = rf"(?<![a-zA-Z'-]){token}(?![a-zA-Z'-])"
     for hit in re.finditer(token, text):
         before = text[:hit.start()].rstrip().lower()
-        # 并列收件人共享同一个介词，例如“抄送周明、刘敏”。
+        # 并列收件人共享同一个介词。
         receiver = re.search(r"(?:发给|交给|通知|联系|抄送|告知|询问|问|\bto)\s*(?:[\w·-]{1,8}\s*(?:[、和与及跟/]|and\b)\s*)*$", before)
         if not receiver and not (before.endswith(" with") and "share " in before):
             return True

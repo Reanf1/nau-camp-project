@@ -36,8 +36,8 @@ def merge_speaker_turns(sentences):
 def transcribe(config, path, mime):
     if config.asr_mode == "mock":
         return merge_speaker_turns([
-            dict(speaker_id=0, begin_time=0, end_time=2600, text="今天确认活动安排。"),
-            dict(speaker_id=1, begin_time=2700, end_time=5200, text="我负责整理报名名单。")])
+            dict(speaker_id=0, begin_time=0, end_time=2600, text="今天确认下一步安排。"),
+            dict(speaker_id=1, begin_time=2700, end_time=5200, text="我负责跟进后续工作。")])
     key = config.asr_api_key.get_secret_value()
     if not key:
         raise AppError(503, 50301, "尚未配置语音转写服务")
