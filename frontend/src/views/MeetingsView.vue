@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AppSelect from '../components/AppSelect.vue'
+import { namedOptions } from '../utils/selectOptions'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { deleteMeeting, listMeetings } from '../api/stage1'
@@ -74,8 +76,7 @@ async function remove(meeting: Meeting) {
     </div>
     <div class="list-toolbar">
       <h2>会议列表 <span v-if="!loading && !listError" class="count">{{ meetings.length }}</span></h2>
-      <div class="toolbar-actions meeting-filters"><label class="project-filter">筛选项目<select v-model="projectId"><option :value="undefined">全部项目</option>
-        <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
+      <div class="toolbar-actions meeting-filters"><label class="project-filter">筛选项目<AppSelect v-model="projectId" label="筛选项目" :options="[{ value: undefined, label: '全部项目' }, ...namedOptions(projects)]" /></label>
         <label v-if="projectId" class="check"><input v-model="candidates" type="checkbox" />包含候选关联</label>
       <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label></div>
     </div>

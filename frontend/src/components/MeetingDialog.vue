@@ -108,17 +108,17 @@ defineExpose({ dirty, busy, save: () => submit('close') })
   <AppDialog :title="initial ? '编辑主题' : '新建会议'" :wide="!initial" @cancel="close">
     <fieldset ref="fieldset" :disabled="busy" class="meeting-fields">
       <fieldset>
-        <label>会议主题 <b class="required">*</b>
+        <label><span class="meeting-field-title">会议主题 <b class="required">*</b></span>
           <input v-model="title" required aria-label="会议主题" :aria-invalid="!!errors.title" @input="delete errors.title" />
           <span v-if="errors.title" class="field-error">{{ errors.title }}</span>
         </label>
         <div class="meeting-time">
-          <span>会议时间 <b class="required">*</b></span>
+          <span class="meeting-field-title">会议时间 <b class="required">*</b></span>
           <DateTimeHourPicker v-model:date="date" v-model:hour="hour" :invalid="!!(errors.meeting_date || errors.meeting_hour)"
             @update:date="delete errors.meeting_date" @update:hour="delete errors.meeting_hour" />
           <span v-if="errors.meeting_date || errors.meeting_hour" class="field-error">{{ errors.meeting_date || errors.meeting_hour }}</span>
         </div>
-        <label>参会人 <small>选填</small>
+        <label><span class="meeting-field-title">参会人</span> <small>选填</small>
           <input v-model="participants" aria-label="参会人" placeholder="多位姓名用顿号或逗号分隔" :aria-invalid="!!errors.participants" @input="delete errors.participants" />
           <span v-if="errors.participants" class="field-error">{{ errors.participants }}</span>
         </label>

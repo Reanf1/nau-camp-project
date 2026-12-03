@@ -62,7 +62,7 @@ h1 { font: 600 clamp(2.2rem, 4vw, 3.35rem)/1.22 var(--serif); }
 h2 { font: 600 1.45rem/1.4 var(--serif); }
 h3 { font: 600 1.25rem/1.5 var(--serif); }
 a { color: inherit; text-decoration: none; }
-button, .button, input, select, textarea { font: inherit; }
+button, .button, input, textarea { font: inherit; }
 button, .button {
   display: inline-flex;
   align-items: center;
@@ -87,10 +87,10 @@ button:disabled { opacity: .5; cursor: default; }
 button.quiet, .back-link { border-color: transparent; background: transparent; padding: .3rem .38rem; }
 button.delete { color: #803f35; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-:is(input, textarea, select):focus, .hour-trigger:focus, .search:focus-within {
+:is(input, textarea, .app-select):focus, .hour-trigger:focus, .search:focus-within {
   outline: none; border-color: var(--ink); box-shadow: 0 0 0 2px rgb(7 62 50 / 16%);
 }
-input, textarea, select {
+input, textarea, .app-select {
   display: block;
   width: 100%;
   min-width: 0;
@@ -103,10 +103,21 @@ input, textarea, select {
 }
 textarea { resize: vertical; line-height: 1.7; }
 input::placeholder, textarea::placeholder { color: #6d7a71; }
-select { cursor: pointer; }
+/* 所有选择器共用表单高度；弹层以触发控件的视口坐标定位，只向下展开。 */
+button.app-select { display: flex; justify-content: space-between; height: 2.55rem; text-align: left; font: inherit; }
+.app-select > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-select::after { content: ''; flex: none; width: .45rem; height: .45rem; margin: -.2rem .15rem 0 .5rem;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.select-list { position: fixed; inset: auto; z-index: 3000; max-height: 240px; overflow-y: auto; overscroll-behavior: contain;
+  margin: 0; padding: .25rem; border: 1px solid var(--line); border-radius: 4px; background: var(--paper);
+  box-shadow: 0 6px 18px #173d3324; color: #173d33; font: 400 .875rem/1.5 var(--el-font-family); }
+.select-list [role="option"] { cursor: pointer; padding: .5rem .65rem; border-radius: 2px; overflow-wrap: anywhere; }
+.select-list [aria-selected="true"] { font-weight: 650; }
+.select-list .active { background: #e0e9d8; }
+.select-list [aria-disabled="true"] { color: var(--muted); opacity: .65; cursor: default; }
 fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 label { display: block; font-size: .875rem; font-weight: 550; }
-label input, label select { margin-top: .32rem; }
+label input, label .app-select { margin-top: .32rem; }
 small { font: 400 .77rem var(--el-font-family); color: var(--muted); }
 .masthead { background: var(--ink); color: #f6f6de; border-bottom: 3px solid #a7bf6d; }
 .mast-inner, .workspace { width: min(1440px, 100%); padding-inline: clamp(1rem, 4.2vw, 4.5rem); margin: auto; }
@@ -145,7 +156,7 @@ nav a.router-link-active::after, nav a.selected::after {
 }
 .count { margin-left: .22rem; font-variant-numeric: tabular-nums; }
 .project-filter { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; max-width: 100%; }
-.project-filter select { margin: 0; width: auto; max-width: 15rem; height: 2.55rem; }
+.project-filter .app-select { margin: 0; width: auto; max-width: 15rem; height: 2.55rem; }
 .search { display: inline-flex; height: 2.55rem; gap: .42rem; align-items: center; padding: 0 .75rem; max-width: 100%;
   border: 1px solid var(--line); border-radius: 4px; background: var(--paper); }
 .search svg { display: block; flex: none; }
@@ -239,12 +250,19 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .pending-question { background: #eae2ef; color: #574465; }
 .pending-action_item { background: #f6dfc6; color: #704314; }
 .required, .field-error { color: #8b392e; }
-.meeting-time > span:first-child { font-size: .875rem; font-weight: 550; }
+.meeting-field-title { font: 550 .875rem/1.5 var(--el-font-family); }
+.proof-section > summary { padding-block: .35rem; }
+.proof-turns { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; }
+.audio-draft .upload-status { margin-top: .75rem; }
+.speaker-row { display: flex; align-items: end; gap: .4rem; }
+.speaker-row label { flex: 1; min-width: 0; }
+.speaker-apply { margin-top: .85rem; padding-top: .65rem; border-top: 1px solid var(--line); }
+.meeting-field-title textarea { font-weight: 400; }
 .meeting-fields > label { margin-top: .8rem; }
 .meeting-fields .field-error { display: block; margin-top: .25rem; }
 [aria-invalid="true"] { border: 2px solid #a53b32; background: #fff6f2; }
 .editor textarea[aria-invalid="true"] { background: #fffefa; }
-:is(input, textarea, select, button)[aria-invalid="true"]:focus {
+:is(input, textarea, button)[aria-invalid="true"]:focus {
   outline: none; border-color: #a53b32; box-shadow: 0 0 0 2px rgb(165 59 50 / 18%);
 }
 .entry + .entry { margin-top: .8rem; }
@@ -302,7 +320,7 @@ mark { background: var(--source-highlight); color: #382b0e; }
   .page-heading { align-items: flex-start; }
   .search, .search input { width: 100%; }
   .meeting-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
-  .meeting-filters .project-filter select { flex: 1; }
+  .meeting-filters .project-filter .app-select { flex: 1; }
   .meeting-filters .search { grid-column: 2; grid-row: 1; }
   .meeting-filters .check { grid-column: 1 / -1; }
   .toolbar-actions { gap: .35rem; }
@@ -317,6 +335,10 @@ mark { background: var(--source-highlight); color: #382b0e; }
 .sync-strip a, .text-link { color: var(--ink); text-decoration: underline; text-underline-offset: .18em; }
 .panel-stack { display: grid; gap: 1rem; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-block: .65rem; }
+.allocation-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 640px) {
+  .allocation-fields { grid-template-columns: minmax(0, 1fr); }
+}
 label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
 .meeting-tabs { margin-bottom: 0; }
@@ -324,8 +346,7 @@ label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight
 .audio-draft audio, .editor-section audio { width: 100%; margin: .8rem 0; }
 .audio-draft fieldset > :is(.toolbar-actions, details, label), .transcript-input .parsed-text,
 .editor-section fieldset > :is(button, label, .toolbar-actions, details), .meeting-fields fieldset > label, .meeting-fields > .file-field { margin-top: .8rem; }
-.subheading { margin-top: 1.15rem; }
-.short-input, .project-picker select { width: min(100%, 20rem); }
+.project-picker .app-select { width: min(100%, 20rem); }
 details { margin-block: .75rem; }
 summary { cursor: pointer; color: var(--ink); font-weight: 550; }
 details > .check { display: flex; margin: .45rem 0; }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './AppSelect.vue'
 import { requestNumber } from '../utils/requestId'
 import { computed, ref, watch } from 'vue'
 import { ApiError, errorText } from '../api/client'
@@ -41,9 +42,9 @@ async function save() {
 <template>
   <AppDialog title="人工补录 / 更正" @cancel="!busy && emit('close')">
     <fieldset :disabled="busy"><div class="form-grid">
-      <label>记录类型<select v-model="kind" @change="changeKind"><option value="task">任务</option><option value="fact">事实、数字或风险</option></select></label>
-      <label>操作对象<select v-model="target"><option :value="undefined">新增记录</option>
-        <option v-for="row in options" :key="row.id" :value="row.id">{{ 'task_code' in row ? row.task_code : row.fact_code }} · {{ row.title }}</option></select></label></div>
+      <label>记录类型<AppSelect v-model="kind" label="记录类型" :options="[{ value: 'task', label: '任务' }, { value: 'fact', label: '事实、数字或风险' }] as const" @change="changeKind" /></label>
+      <label>操作对象<AppSelect v-model="target" label="操作对象"
+        :options="[{ value: undefined, label: '新增记录' }, ...options.map(r => ({ value: r.id, label: ('task_code' in r ? r.task_code : r.fact_code) + ' · ' + r.title }))]" /></label></div>
       <ChangeFields v-model="patch" :kind="kind" :base="base" :fixed-metric="!!base.metric_key" />
       <label>变更原因<textarea v-model="reason" rows="2" required placeholder="说明本次补录或更正的依据" /></label></fieldset>
     <p v-if="error" class="notice error" role="alert">{{ error }} <button v-if="stale" @click="emit('refresh')">读取最新版本</button></p>

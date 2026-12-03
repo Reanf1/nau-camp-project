@@ -1,15 +1,21 @@
 <script setup lang="ts">
+import AppSelect from './AppSelect.vue'
+import { namedOptions } from '../utils/selectOptions'
 import { requestNumber } from '../utils/requestId'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { errorText } from '../api/client'
 import { confirmAllocations, getAllocations, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, ProjectOut } from '../types/stage2'
 import { allocationChoice, buildAllocations, type AllocationChoice } from '../utils/projectReview'
+import type { Item } from '../types/stage1'
+import ActionItemMeta from './ActionItemMeta.vue'
 import { suggestedGroup } from '../utils/project'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
-const props = defineProps<{ meetingId: number }>()
-const emit = defineEmits<{ confirmed: [projects: ProjectOut[]] }>()
+const props = defineProps<{ meetingId: number; actionItems: Item[] }>()
+const actions = computed(() => new Map(props.actionItems.map(item => [item.id, item])))
+const decisions = [{ value: 'assign_existing', label: '归入已有项目' }, { value: 'assign_new', label: '新建项目' },
+  { value: 'unassign', label: '暂不归属' }] as const
 const projects = ref<ProjectOut[]>([]), data = ref<AllocationsOut>(), choices = ref<Record<number, AllocationChoice>>({})
 const creating = ref<{ ids: number[]; name?: string }>()
 const error = ref(''), busy = ref(false), message = ref('')
@@ -17,8 +23,6 @@ const requestId = requestNumber()
 function accept(value: AllocationsOut) {
   data.value = value
   choices.value = Object.fromEntries(value.allocations.map(row => [row.minutes_item_id, allocationChoice(row)]))
-  const assigned = new Set(value.allocations.filter(r => r.status === 'confirmed').map(r => r.project_id))
-  emit('confirmed', projects.value.filter(p => assigned.has(p.id)))
 }
 async function load(suggest = false) {
   busy.value = true; error.value = ''; message.value = ''
@@ -30,14 +34,10 @@ async function load(suggest = false) {
   finally { busy.value = false }
 }
 onMounted(() => load())
-function changeDecision(row: AllocationOut, event: Event) {
-  const select = event.target as HTMLSelectElement
-  const choice = choices.value[row.minutes_item_id]
-  if (select.value === 'assign_new') {
-    // 取消弹窗可回到原来的决定，项目创建成功后才更新下拉框。
-    select.value = choice.decision
-    creating.value = { ids: [row.minutes_item_id] }
-  } else choice.decision = select.value === 'assign_existing' ? 'assign_existing' : 'unassign'
+function changeDecision(row: AllocationOut, decision: typeof decisions[number]['value']) {
+  // 保存项目后才应用新归属，取消弹窗便会保留原决定。
+  if (decision === 'assign_new') creating.value = { ids: [row.minutes_item_id] }
+  else choices.value[row.minutes_item_id].decision = decision
 }
 function createSuggested(row: AllocationOut) {
   if (data.value && row.proposed_new_project_name) {
@@ -61,7 +61,7 @@ async function confirm() {
     const body = buildAllocations(data.value, choices.value)
     const result = await confirmAllocations(props.meetingId, { ...body, request_id: requestId(body) })
     projects.value = await listProjects()
-    accept(result); message.value = '事项归属已确认，可按项目比对变更。'
+    accept(result); message.value = '事项归属已确认，可前往「项目进度」查看。'
   } catch (cause) { error.value = errorText(cause) }
   finally { busy.value = false }
 }
@@ -76,11 +76,12 @@ async function confirm() {
       <article v-for="row in data.allocations" :key="row.minutes_item_id" class="entry">
         <span class="tag">{{ row.item_type === 'action_item' ? '行动项' : '已确定结论' }}</span>
         <p class="read-content">{{ row.content }}</p>
-        <div class="form-grid">
-          <label>归属决定<select :value="choices[row.minutes_item_id].decision" @change="changeDecision(row, $event)">
-          <option value="assign_existing">归入已有项目</option><option value="assign_new">新建项目</option><option value="unassign">暂不归属</option></select></label>
-          <label v-if="choices[row.minutes_item_id].decision === 'assign_existing'">目标项目<select v-model="choices[row.minutes_item_id].projectId">
-            <option :value="undefined" disabled>请选择项目</option><option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+        <ActionItemMeta v-if="row.item_type === 'action_item' && actions.has(row.minutes_item_id)" :item="actions.get(row.minutes_item_id)!" />
+        <div class="form-grid allocation-fields">
+          <label>归属决定<AppSelect label="归属决定" :model-value="choices[row.minutes_item_id].decision"
+            :options="decisions" @update:model-value="changeDecision(row, $event)" /></label>
+          <label v-if="choices[row.minutes_item_id].decision === 'assign_existing'">目标项目<AppSelect v-model="choices[row.minutes_item_id].projectId"
+            label="目标项目" :options="[{ value: undefined, label: '请选择项目', disabled: true }, ...namedOptions(projects)]" /></label>
         </div>
         <div v-if="row.proposed_new_project_name && (choices[row.minutes_item_id].decision !== 'assign_existing' || !choices[row.minutes_item_id].projectId)" class="toolbar-actions">
           <span>AI 建议新建「{{ row.proposed_new_project_name }}」</span><button @click="createSuggested(row)">创建并归入</button>

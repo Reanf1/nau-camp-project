@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { newRequestId } from '../utils/requestId'
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiError, errorText } from '../api/client'
 import { getDocument } from '../api/stage1'
 import { audioUrl, confirmJob, getJob, listJobs, retryJob, uploadAudio } from '../api/stage2'
 import type { Document } from '../types/stage1'
-import type { SpeechOut } from '../types/stage2'
-import { proofSegments, proofState, savedProofSegments, replaceSpeakers, speakerLabels, speechLabels, timeLabel } from '../utils/audio'
+import type { SpeechOut, SpeechTurn } from '../types/stage2'
+import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, speechLabels, timeLabel } from '../utils/audio'
 import { limitsKey } from '../utils/transcript'
 import { ask } from '../utils/decisions'
 import AudioFileInput from './AudioFileInput.vue'
@@ -15,8 +15,8 @@ const props = defineProps<{ meetingId?: number; latest?: Document }>()
 const limits = inject(limitsKey)
 const draftMode = props.meetingId === undefined
 const emit = defineEmits<{ confirmed: [document: Document]; status: [status: SpeechOut['status']] }>()
-const job = ref<SpeechOut>(), finalText = ref(''), uncertain = ref<number[]>([]), names = ref<Record<string, string>>({})
-const applied = ref<Record<string, string>>({}), custom = ref(''), player = ref<HTMLAudioElement>(), editor = ref<HTMLTextAreaElement>()
+const job = ref<SpeechOut>(), finalText = ref(''), savedUncertain = ref<number[]>([]), names = ref<Record<string, string>>({})
+const applied = ref<Record<string, string>>({}), detected = ref<string[]>([]), player = ref<HTMLAudioElement>(), editor = ref<HTMLTextAreaElement>()
 const error = ref(''), message = ref(''), busy = ref(false), loading = ref(!draftMode), manual = ref(false)
 const file = ref<File | null>(null), duration = ref<number>(), requestId = ref(''), reading = ref(false)
 let timer: number | undefined, alive = true
@@ -24,39 +24,18 @@ onBeforeUnmount(() => { alive = false; window.clearTimeout(timer) })
 const retryId = ref<number>()
 const count = computed(() => Array.from(finalText.value).length)
 const baseline = ref('')
-const signature = computed(() => JSON.stringify([finalText.value, Object.entries(names.value).filter(([, name]) => name.trim()),
-  [...uncertain.value].sort((a, b) => a - b)]))
+const signature = computed(() => JSON.stringify([finalText.value, Object.entries(names.value).filter(([, name]) => name.trim())]))
 const dirty = computed(() => !!baseline.value && baseline.value !== signature.value)
-const confirmedDoc = ref<Document>()
-const segments = computed(() => {
-  const text = replaceSpeakers(finalText.value, names.value)
-  return confirmedDoc.value && text === confirmedDoc.value.raw_text ? savedProofSegments(confirmedDoc.value) : proofSegments(text)
-})
 const waiting = computed(() => job.value?.status === 'transcribing' || job.value?.status === 'uploaded')
-// 两个声学标签改成同一姓名时，原来两段会合为一段，任一段存疑就保留标记。
-watch(segments, (next, old) => {
-  if (!uncertain.value.length || next.length === old.length) return
-  const marked = uncertain.value.flatMap(i => old[i] ? [old[i]] : [])
-  uncertain.value = next.flatMap((s, i) => marked.some(prev => prev.first <= s.last && s.first <= prev.last) ? [i] : [])
-}, { flush: 'sync' })
 const turns = computed(() => job.value?.raw_segments_json ?? [])
-function indices(line: number) {
-  return segments.value.flatMap((s, i) => s.first <= line && line <= s.last ? [i] : [])
-}
-function flag(line: number, checked: boolean) {
-  const marked = new Set(uncertain.value)
-  indices(line).forEach(i => checked ? marked.add(i) : marked.delete(i))
-  uncertain.value = [...marked]
-}
 function sync(value: SpeechOut, document?: Document) {
   if (!alive) return
   job.value = value
-  confirmedDoc.value = document?.id === value.confirmed_document_id ? document : undefined
   const state = proofState(value, document)
   finalText.value = state.text
-  const labels = speakerLabels(value.raw_text ?? '', value.raw_segments_json.map(turn => turn.speaker))
-  names.value = { ...Object.fromEntries(labels.map(label => [label, ''])), ...state.map }
-  applied.value = state.map; uncertain.value = state.uncertain; manual.value = false
+  detected.value = speakerLabels(value.raw_text ?? '', value.raw_segments_json.map(turn => turn.speaker))
+  names.value = { ...Object.fromEntries(detected.value.map(label => [label, ''])), ...state.map }
+  applied.value = state.map; savedUncertain.value = state.uncertain; manual.value = false
   baseline.value = signature.value
   emit('status', value.status)
   window.clearTimeout(timer)
@@ -78,6 +57,7 @@ async function load() {
 onMounted(() => { if (!draftMode) void load() })
 async function select(value: File | null, seconds?: number) {
   window.clearTimeout(timer)
+  clearSegment()
   file.value = value; duration.value = seconds; requestId.value = newRequestId()
   job.value = undefined; retryId.value = undefined; finalText.value = ''; error.value = ''; message.value = ''
   if (draftMode && value) await transcribe()
@@ -100,27 +80,61 @@ async function transcribe() {
       ? '转写未完成，已保留录音，可重试转写。' : errorText(cause)
   } finally { busy.value = false }
 }
-async function playAt(ms: number | null) {
-  if (ms === null || !player.value) return
-  try { player.value.currentTime = ms / 1000; await player.value.play() }
-  catch { error.value = '暂时无法播放录音，请使用播放器重试。' }
+let segmentStopAt: number | null = null
+let expectedSeek: number | null = null, startingSegment = false
+function clearSegment() {
+  segmentStopAt = expectedSeek = null
+  startingSegment = false
 }
-function addLabel() {
-  const label = custom.value.trim()
-  if (!label) return
-  if (!Object.hasOwn(names.value, label)) names.value = { ...names.value, [label]: '' }
-  custom.value = ''
+async function playAt(turn: SpeechTurn) {
+  const audio = player.value
+  if (!audio || turn.start_ms === null) return
+  expectedSeek = turn.start_ms / 1000
+  segmentStopAt = turn.end_ms === null ? null : turn.end_ms / 1000
+  startingSegment = audio.paused
+  try { audio.currentTime = expectedSeek; await audio.play() }
+  catch (cause) {
+    // 用户切换片段或主动暂停会中断旧 play()，保留新片段的截止位置。
+    if (cause instanceof DOMException && cause.name === 'AbortError') return
+    clearSegment(); error.value = '暂时无法播放录音，请使用播放器重试。'
+  }
+}
+function seeking() {
+  // 跳到句首也会触发 seeking；仅保留这一次程序定位，手工拖动则恢复整段播放。
+  if (expectedSeek !== null && player.value && Math.abs(player.value.currentTime - expectedSeek) < 0.1) expectedSeek = null
+  else clearSegment()
+}
+function playing() {
+  if (!startingSegment) clearSegment()
+  startingSegment = false
+}
+function timeupdate() {
+  if (segmentStopAt !== null && player.value && player.value.currentTime >= segmentStopAt) {
+    clearSegment()
+    player.value.pause()
+  }
+}
+function speakerTitle(label: string) {
+  const chinese = label.replace(/^speaker\s*(\d+)$/iu, '说话人 $1')
+  return chinese !== label && Object.hasOwn(names.value, chinese) ? label : chinese
+}
+function addSpeaker() {
+  names.value[nextSpeakerLabel(Object.keys(names.value))] = ''
+}
+function removeSpeaker(label: string) {
+  if (detected.value.includes(label)) return
+  finalText.value = replaceSpeakers(finalText.value, { ...applied.value, [label]: '' }, applied.value, job.value?.raw_text ?? '')
+  delete applied.value[label]
+  delete names.value[label]
 }
 function replaceNames() {
-  // 再次调整已替换的姓名时，也识别上一次写入的行首署名。
   const map = Object.fromEntries(Object.entries(names.value).filter(([, name]) => name.trim()).map(([label, name]) => [label, name.trim()]))
-  if (Object.entries(map).some(([label, name]) => label !== name && Object.hasOwn(map, name) && map[name] !== name)) {
-    error.value = '请使用真实姓名，避免将一个说话人替换为另一个正在替换的标签。'
+  if (Object.entries(map).some(([label, name]) => label !== name && Object.hasOwn(names.value, name))) {
+    error.value = '请填写真实姓名，避免与其他说话人标签混淆。'
     return
   }
-  const replacements = { ...map }
-  for (const [label, old] of Object.entries(applied.value)) if (old && old !== map[label]) replacements[old] = map[label] || label
-  finalText.value = replaceSpeakers(finalText.value, replacements)
+  error.value = ''
+  finalText.value = replaceSpeakers(finalText.value, names.value, applied.value, job.value?.raw_text ?? '')
   applied.value = map
   return map
 }
@@ -135,7 +149,7 @@ function proof() {
     return
   }
   return { final_text: finalText.value, speaker_map: map,
-    uncertain_segments: uncertain.value.filter(i => i < segments.value.length).sort((a, b) => a - b) }
+    uncertain_segments: finalText.value === job.value.final_text ? savedUncertain.value : [] }
 }
 function draftProof() {
   if (job.value?.status !== 'pending_review') return
@@ -176,38 +190,39 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
     <p v-if="loading" class="meta">正在读取录音…</p>
     <fieldset :disabled="busy || loading">
       <AudioFileInput v-if="draftMode || (!loading && !job)" @select="select" @reading="reading = $event" />
-      <p v-if="busy && draftMode" class="meta" role="status">正在上传并转写录音…</p>
+      <p v-if="busy && draftMode" class="meta upload-status" role="status">正在上传并转写录音…</p>
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>
       <button v-if="!job && (retryId || file) && (!draftMode || error)" :disabled="reading" @click="transcribe">
         {{ retryId ? '重试转写' : '上传并转写' }}</button>
       <button v-if="error && !draftMode && !job && !file && !retryId" @click="load">重新读取录音</button>
       <template v-if="job">
         <p v-if="!draftMode" class="meta">{{ job.original_name }}</p>
-        <audio ref="player" controls preload="metadata" :src="audioUrl(job.id)" />
+        <audio ref="player" controls preload="metadata" :src="audioUrl(job.id)" @timeupdate="timeupdate"
+          @seeking="seeking" @play="playing" @pause="player?.paused && clearSegment()" @ended="clearSegment" />
         <p v-if="waiting" role="status" class="notice amber">录音等待转写完成，状态将自动更新。 <button @click="transcribe">尝试转写</button></p>
         <div v-if="job.status === 'failed'" class="toolbar-actions"><span v-if="!error">转写未完成，已保留录音。</span>
           <button @click="transcribe">重试转写</button><button v-if="!draftMode" @click="paste">改为手动粘贴</button></div>
         <template v-if="!waiting && (job.status !== 'failed' || manual)">
-          <details v-if="turns.length"><summary>逐段核听（{{ turns.length }}）</summary>
-            <div v-for="(turn, i) in turns" :key="i" class="entry">
-              <div class="section-head">
-                <button :disabled="turn.start_ms === null" @click="playAt(turn.start_ms)">{{ turn.start_ms === null ? '无时间定位' : '▶ ' + timeLabel(turn.start_ms) }}</button>
-                <label class="check"><input type="checkbox" :disabled="!indices(i).length" :checked="indices(i).some(n => uncertain.includes(n))"
-                  @change="flag(i, ($event.target as HTMLInputElement).checked)" />听不清/不确定</label>
+          <details v-if="turns.length" class="proof-section"><summary class="meeting-field-title">逐段核听（{{ turns.length }}）</summary>
+            <div class="proof-turns" tabindex="0" aria-label="逐段核听列表">
+              <div v-for="(turn, i) in turns" :key="i" class="entry">
+                <button :disabled="turn.start_ms === null" @click="playAt(turn)">{{ turn.start_ms === null ? '无时间定位' : '▶ ' + timeLabel(turn.start_ms) }}</button>
+                <p class="read-content"><strong>{{ turn.speaker || '未区分说话人' }}：</strong>{{ turn.text }}</p>
               </div>
-              <p class="read-content"><strong>{{ turn.speaker || '未区分说话人' }}：</strong>{{ turn.text }}</p>
             </div>
           </details>
-          <h3 class="subheading">替换说话人</h3>
-          <div class="form-grid"><label v-for="(_, label) in names" :key="label">{{ label }}
-            <input v-model="names[label]" placeholder="填写真实姓名" maxlength="128" /></label></div>
-          <div class="toolbar-actions"><input v-model="custom" class="short-input" aria-label="自定义说话人标签" placeholder="自定义说话人标签" maxlength="128" />
-            <button @click="addLabel">添加标签</button><button @click="replaceNames">批量替换姓名</button></div>
-          <label>会议原文<textarea ref="editor" v-model="finalText" rows="8" placeholder="在此校正或粘贴逐字稿" @input="error = ''"></textarea></label>
+          <details class="proof-section"><summary class="meeting-field-title">替换说话人</summary>
+            <div class="form-grid"><div v-for="(_, label) in names" :key="label" class="speaker-row">
+              <label>{{ speakerTitle(label) }}<input v-model="names[label]" placeholder="填写真实姓名" maxlength="128" /></label>
+              <button v-if="!detected.includes(label)" type="button" :aria-label="'删除' + label" @click="removeSpeaker(label)">删除</button>
+            </div></div>
+            <button type="button" @click="addSpeaker">＋ 添加说话人</button>
+            <div class="speaker-apply"><button type="button" @click="replaceNames">替换到原文</button></div>
+          </details>
+          <label class="meeting-field-title"><span v-if="!draftMode">会议原文</span>
+            <textarea ref="editor" v-model="finalText" aria-label="会议原文" rows="8" placeholder="在此校正或粘贴逐字稿" @input="error = ''"></textarea>
+          </label>
           <div class="counter">{{ count.toLocaleString() }} / {{ limits?.t1_max_chars.toLocaleString() ?? '上限待同步' }} 字</div>
-          <details v-if="segments.length"><summary>按最终校对稿核对存疑段落（{{ uncertain.length }}）</summary>
-            <label v-for="(segment, n) in segments" :key="n" class="check"><input v-model="uncertain" type="checkbox" :value="n" />
-              第 {{ n + 1 }} 段 · {{ segment.text }}</label></details>
           <button v-if="!draftMode" class="primary" :disabled="!finalText.trim()" @click="confirm">{{ busy ? '正在处理…' : '确认校对稿' }}</button>
         </template>
       </template>

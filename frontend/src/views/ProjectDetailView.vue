@@ -6,6 +6,7 @@ import { errorText } from '../api/client'
 import type { FactOut, ProjectDetail, ProjectOut, TaskOut } from '../types/stage2'
 import type { Meeting } from '../types/stage1'
 import { factStatuses, factTypes, metricLabel, taskStatuses } from '../utils/project'
+import { localMinute } from '../utils/meetingForm'
 import { actionFieldText } from '../utils/minutesDraft'
 import { confirmDeleteProject } from '../utils/deleteProject'
 import { useDraftGuard } from '../utils/draftGuard'
@@ -56,7 +57,8 @@ async function meetingSaved(meeting: Meeting, next: 'close' | 'generate' | 'open
   <p v-if="loading" class="paper empty" role="status">正在读取项目…</p>
   <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取项目</button></p>
   <template v-if="project">
-    <header class="work-heading"><div><span class="tag">项目版本 {{ project.state_revision }}</span><h1>{{ project.name }}</h1><p class="meta">{{ project.description }}</p></div>
+    <header class="work-heading"><div><h1>{{ project.name }}</h1><p class="meta">{{ project.description }}</p>
+      <p class="meta work-meta"><span>创建时间 · {{ localMinute(project.created_at) }}</span><span>最后修改时间 · {{ localMinute(project.updated_at) }}</span></p></div>
       <div class="toolbar-actions"><button @click="edit = true">编辑项目</button><button class="quiet delete" :disabled="removing" @click="remove">删除项目</button>
         <button @click="change = {}">人工补录 / 更正</button><button class="primary" @click="meetingOpen = true">＋ 新建关联会议</button></div></header>
     <p v-if="resync.length" class="notice amber">{{ resync.length }} 场关联会议需要重新比对。

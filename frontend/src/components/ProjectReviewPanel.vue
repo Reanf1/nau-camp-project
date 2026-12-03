@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './AppSelect.vue'
 import { requestNumber } from '../utils/requestId'
 import { computed, onMounted, ref } from 'vue'
 import { errorText } from '../api/client'
@@ -34,6 +35,13 @@ async function load(generate = false) {
   finally { busy.value = false }
 }
 onMounted(() => load())
+function decisionOptions(row: ChangeOut) {
+  const options: { value: ReviewChoice['decision']; label: string }[] = [{ value: '', label: '留待下次处理' }]
+  if (row.target_task_id || row.target_fact_id || row.needs_target_selection) options.push({ value: 'apply_existing', label: '应用到已有目标' })
+  if (row.change_type === 'create' || row.needs_target_selection) options.push({ value: 'create_new', label: '新建记录' })
+  options.push({ value: 'reject', label: '拒绝这条建议' })
+  return options
+}
 function before(row: ChangeOut): Record<string, unknown> | null {
   if (row.status !== 'pending') return row.before_snapshot
   const choice = choices.value[rowKey(row)]
@@ -83,11 +91,10 @@ async function resolve() {
         <p class="read-content">{{ row.change_reason }}</p>
         <p v-if="row.needs_target_selection && row.status === 'pending'" class="notice amber">有多个可能的目标，请核对下列候选记录。</p>
         <div v-if="row.status === 'pending'" class="form-grid">
-          <label>本次决定<select v-model="choices[rowKey(row)].decision">
-            <option value="">留待下次处理</option><option v-if="row.target_task_id || row.target_fact_id || row.needs_target_selection" value="apply_existing">应用到已有目标</option>
-            <option v-if="row.change_type === 'create' || row.needs_target_selection" value="create_new">新建记录</option><option value="reject">拒绝这条建议</option></select></label>
-          <label v-if="row.needs_target_selection">候选目标<select v-model="choices[rowKey(row)].target" @change="choices[rowKey(row)].decision = 'apply_existing'">
-            <option :value="undefined" disabled>选择要更新的目标</option><option v-for="c in row.candidates_json" :key="Number(c.id)" :value="Number(c.id)">{{ c.task_code || c.fact_code }} · {{ c.title }}</option></select></label>
+          <label>本次决定<AppSelect v-model="choices[rowKey(row)].decision" label="本次决定" :options="decisionOptions(row)" /></label>
+          <label v-if="row.needs_target_selection">候选目标<AppSelect v-model="choices[rowKey(row)].target" label="候选目标"
+            :options="[{ value: undefined, label: '选择要更新的目标', disabled: true }, ...row.candidates_json.map(c => ({ value: Number(c.id), label: (c.task_code || c.fact_code) + ' · ' + c.title }))]"
+            @change="choices[rowKey(row)].decision = 'apply_existing'" /></label>
         </div>
         <ChangeDiff :kind="row.entity_type" :before="before(row)" :after="after(row)" />
         <details v-if="row.status === 'pending' && choices[rowKey(row)].decision !== 'reject'"><summary>微调拟写入的字段</summary>

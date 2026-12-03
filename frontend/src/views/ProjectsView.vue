@@ -30,10 +30,10 @@ async function remove(project: ProjectOut) {
     <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取项目</button></p>
     <p v-if="loading" class="paper empty" role="status">正在读取项目…</p>
     <div v-else-if="results.length" class="meeting-grid"><article v-for="p in results" :key="p.id" class="paper meeting-card">
-      <span class="meta">项目版本 {{ p.state_revision }} · {{ localMinute(p.updated_at) }}</span>
+      <div class="meta work-meta"><span>创建时间 · {{ localMinute(p.created_at) }}</span><span>最后修改时间 · {{ localMinute(p.updated_at) }}</span></div>
       <h3><RouterLink :to="'/projects/' + p.id">{{ p.name }}</RouterLink></h3><p class="read-content">{{ p.description }}</p>
       <div class="card-actions"><RouterLink class="button" :to="'/projects/' + p.id">打开项目</RouterLink>
-        <button @click="open(p)">编辑</button><button class="quiet delete" :disabled="removing" @click="remove(p)">删除</button></div>
+        <button @click="open(p)">编辑项目</button><button class="quiet delete" :disabled="removing" @click="remove(p)">删除</button></div>
     </article></div>
     <div v-else-if="!error" class="paper empty"><h2>{{ query ? '没有匹配的项目' : '还没有项目' }}</h2>
       <p>{{ query ? '试试其他关键词。' : '可直接新建项目，也可在会议纪要中按事项确认归属时创建。' }}</p></div>

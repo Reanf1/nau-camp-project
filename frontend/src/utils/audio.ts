@@ -40,57 +40,31 @@ export function speakerLabels(text: string, jobLabels: (string | null)[] = []) {
   }
   return [...labels]
 }
-export function replaceSpeakers(text: string, names: Record<string, string>) {
-  return text.split('\n').map(line => line.replace(labelPrefix, (all, space, label, colon) =>
-    Object.hasOwn(names, label) && names[label].trim() ? space + names[label].trim() + colon : all)).join('\n')
+export function nextSpeakerLabel(labels: string[]) {
+  const numbers = labels.map(label => Number(/^(?:说话人|speaker)\s*(\d+)$/iu.exec(label)?.[1] ?? 0))
+  return '说话人 ' + (Math.max(0, ...numbers) + 1)
+}
+
+export function replaceSpeakers(text: string, names: Record<string, string>, applied: Record<string, string> = {}, original = text) {
+  const slots = new Map<string, string[]>()
+  for (const label of Object.keys(names)) {
+    const previous = Object.hasOwn(applied, label) ? applied[label] || label : label
+    slots.set(previous, [...(slots.get(previous) ?? []), label])
+  }
+  const originalLines = original.split('\n')
+  return text.split('\n').map((line, i) => line.replace(labelPrefix, (all, space, prefix, colon) => {
+    const matches = slots.get(prefix)
+    // 多个声学标签曾被改成同一姓名时，以原始轮次的署名区分。
+    const sourceLabel = originalLines[i]?.match(labelPrefix)?.[2]
+    let label = prefix
+    if (matches?.length === 1) label = matches[0]
+    else if (sourceLabel && matches?.includes(sourceLabel)) label = sourceLabel
+    return Object.hasOwn(names, label) ? space + (names[label].trim() || label) + colon : all
+  })).join('\n')
 }
 export const timeLabel = (ms: number) => {
   const seconds = Math.floor(ms / 1000)
   return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0')
-}
-
-// 与服务端 prepare 的署名、句界和相邻同人合段规则一致。记录每一段对应的校对行，核听勾选据此折算为最终段号。
-const han = '[\\u3400-\\u9fff\\uf900-\\ufaff\\u{20000}-\\u{323af}]'
-const lead = '(?:注意|记住|提醒|比如|例如|补充|情况|问题|原因|结论|说明|重点|关键|方案|建议|不过|但是|另外|顺便|其实|首先|其次|最后|总结|举例|意思是|具体来说)'
-const excluded = new RegExp('^(?:' + han + '{5,}|' + lead + han + '*|(?:请|再|小|新|一个|有个|一点|几点|我的|这个)' + lead + ')$', 'u')
-const header = /^(?:第.+(?:场|次|轮)会议.*|会议.*|(?:活动)?(?:时间|日期|形式|地点|背景|主题|议程|标题|参会人[员]?|记录人|备注|讨论内容|摘要|部门)|主持人名单)$/u
-const signature = /^(?!\d+\s*[:：])([\p{L}\p{N}_·-]{1,32}(?: [A-Za-z\d_-]{1,24})?)\s*[:：](?!\/)\s*/u
-const sentences = /.+?(?:[。！？!?；;]+[”’」』"]*|(?<!\d)\.(?=\s|$)|\.(?=\s+[A-Z]|$)|$)/gu
-function speakerOf(text: string) {
-  const name = text.match(signature)?.[1]
-  return name && !excluded.test(name) ? name : null
-}
-export function proofSegments(text: string) {
-  const lines = text.split(/\r?\n/u).map(line => line.trim().replace(/\s+/gu, ' ')).filter(Boolean)
-  const rows = lines.map(line => ({
-    heading: header.test(line.match(signature)?.[1] ?? ''),
-    parts: (line.match(sentences) ?? []).map(s => s.trim()).filter(Boolean),
-  }))
-  const dialogue = rows.some(row => !row.heading && row.parts.some(speakerOf))
-  const segments: { speaker: string | null; first: number; last: number; text: string }[] = []
-  let speaker: string | null = null
-  rows.forEach(({ heading, parts }, i) => {
-    if (heading) { speaker = null; segments.push({ speaker, first: i, last: i, text: lines[i] }); return }
-    for (const part of parts) {
-      speaker = speakerOf(part) ?? speaker
-      const prev = segments.at(-1)
-      if (prev && speaker === prev.speaker && (speaker || (dialogue && prev.first === i))) {
-        prev.text += (prev.last === i ? '' : '\n') + part; prev.last = i
-      } else segments.push({ speaker, first: i, last: i, text: part })
-    }
-  })
-  return segments
-}
-
-// 已保存稿使用服务端真实分段，字符位置来自全稿 Unicode 码点。
-export function savedProofSegments(doc: Document) {
-  const points = Array.from(doc.normalized_text)
-  let position = 0, line = 0
-  const lineAt = (offset: number) => {
-    while (position < offset) if (points[position++] === '\n') line++
-    return line
-  }
-  return doc.segments.map(s => ({ speaker: s.speaker, first: lineAt(s.char_start), last: lineAt(s.char_end), text: s.text }))
 }
 
 export function proofState(job: SpeechOut, document?: Document) {

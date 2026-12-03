@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { proofSegments, proofState, savedProofSegments, replaceSpeakers, speakerLabels, timeLabel, validateAudio } from '../src/utils/audio.ts'
+import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, timeLabel, validateAudio } from '../src/utils/audio.ts'
 import { actionStatusLabel, buildSubmission, draftFrom } from '../src/utils/minutesDraft.ts'
 import { codepoints, highlightSegment } from '../src/utils/codepoint.ts'
 import { metricLabel, proposedSnapshot, querySource, snapshotDiff, sourceLocation, suggestedGroup } from '../src/utils/project.ts'
@@ -16,20 +16,19 @@ test('批量替换只触及行首署名，保留正文、重复发言与特殊�
   assert.equal(replaceSpeakers(text, { '说话人 1': '张岚', '说话人 2': '李华', 'Speaker 1': '吴越', '嘉宾(甲)': '田丰' }),
     '张岚：问说话人 2。\n  李华: 说话人 1：已确认。\n吴越: ok\n田丰：收到。')
 })
-test('换名后同人发言合段，匿名逐句和元数据独立编号', () => {
-  const text = '会议主题：筹备\n说话人 1：好。收到！\n说话人 2：再议。\nSpeaker 1: 下次确认'
-  const spans = proofSegments(replaceSpeakers(text, { '说话人 1': '王悦', '说话人 2': '王悦' }))
-  assert.deepEqual(spans.map(s => [s.first, s.last, s.speaker]), [[0, 0, null], [1, 2, '王悦'], [3, 3, 'Speaker 1']])
-  assert.deepEqual(proofSegments('准备。出发！').map(s => s.text), ['准备。', '出发！'])
+test('按已有最大声学编号新增说话人，改名与清空只更新对应的行首', () => {
+  assert.equal(nextSpeakerLabel([]), '说话人 1')
+  assert.equal(nextSpeakerLabel(['说话人 1', '说话人 4', 'Speaker 2']), '说话人 5')
+  const raw = '说话人 1：问张三。\n说话人 2：收到。'
+  const first = { '说话人 1': '张三', '说话人 2': '张三' }
+  const second = { '说话人 1': '陈晨', '说话人 2': '' }
+  const renamed = replaceSpeakers(replaceSpeakers(raw, first), second, first, raw)
+  assert.equal(renamed, '陈晨：问张三。\n说话人 2：收到。')
+  assert.equal(replaceSpeakers(renamed, { '说话人 1': '' }, { '说话人 1': '陈晨' }, raw), raw)
 })
 test('确认接口返回的原文可立即恢复存疑段号，再次确认与重开一致', () => {
   const job = { confirmed_document_id: 22, final_text: '甲：好。\n乙：再议。', raw_text: '初稿', speaker_map_json: { '说话人 1': '甲' } }
   const old = { id: 21, segments: [] }, doc = { id: 22, segments: [{ segment_index: 0, uncertain: false }, { segment_index: 1, uncertain: true }] }
-  const stored = savedProofSegments({ normalized_text: '😀：好。\n小李：再议。\n小李：记录。', segments: [
-    { char_start: 0, char_end: 4, text: '😀：好。', speaker: null },
-    { char_start: 5, char_end: 18, text: '小李：再议。\n小李：记录。', speaker: '小李' },
-  ] })
-  assert.deepEqual(stored.map(s => [s.first, s.last]), [[0, 0], [1, 2]])
   assert.deepEqual(proofState(job, old).uncertain, [])
   const confirmed = proofState(job, doc)
   assert.deepEqual(confirmed, { text: job.final_text, map: job.speaker_map_json, uncertain: [1] })

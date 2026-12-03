@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './AppSelect.vue'
 import { ref, watch } from 'vue'
 import { getHistory, getTaskHistory } from '../api/stage2'
 import { errorText } from '../api/client'
@@ -22,9 +23,8 @@ async function load() {
 watch([taskId, () => props.revision], load, { immediate: true })
 </script>
 <template>
-  <section class="paper editor-section"><div class="section-head"><h2>发展过程</h2><label>查看范围<select v-model="taskId">
-    <option :value="undefined">全部已生效变更</option><option v-for="task in tasks" :key="task.id" :value="task.id">{{ task.task_code }} · {{ task.title }}</option>
-  </select></label></div>
+  <section class="paper editor-section"><div class="section-head"><h2>发展过程</h2><label>查看范围<AppSelect v-model="taskId" label="查看范围"
+      :options="[{ value: undefined, label: '全部已生效变更' }, ...tasks.map(t => ({ value: t.id, label: t.task_code + ' · ' + t.title }))]" /></label></div>
     <p v-if="loading" role="status" class="meta">正在读取变更历史…</p>
     <p v-else-if="error" role="alert" class="notice error">{{ error }} <button @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="meta">暂无已生效变更。</p>

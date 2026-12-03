@@ -47,7 +47,7 @@ async function selectFile(event: Event) {
 
 <template>
   <div ref="root" class="transcript-input">
-    <div class="section-head"><strong>会议原文 <b class="required">*</b></strong>
+    <div class="section-head"><span class="meeting-field-title">会议原文 <b class="required">*</b></span>
       <div class="switcher" aria-label="原文来源">
         <button type="button" :aria-pressed="form.mode === 'text'" @click="switchMode('text')">粘贴文本</button>
         <button type="button" :aria-pressed="form.mode === 'file'" @click="switchMode('file')">上传文档</button>
