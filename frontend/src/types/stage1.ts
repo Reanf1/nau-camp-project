@@ -1,3 +1,4 @@
+import type { LinkedProjectSummary, ProjectItemSync, SpeechOut } from './stage2'
 export type Kind = 'conclusion' | 'question' | 'action_item'
 export type Presence = 'explicit' | 'tbd' | 'unmentioned'
 export type Confirmation = 'ai_confirmed' | 'manual_confirmed' | 'unconfirmed'
@@ -18,6 +19,8 @@ export interface Capabilities {
   limits: {
     t1_max_chars: number
     t3_max_context_chars: number
+    audio_formats: string[]
+    max_audio_duration_seconds: number
     max_audio_upload_mb: number
     max_doc_upload_mb: number
   }
@@ -37,6 +40,9 @@ export interface Meeting extends Stamp {
   meeting_hour: string
   participants: string[]
   model_name: string | null
+  projects: LinkedProjectSummary[]
+  has_active_document: boolean
+  latest_speech_job_status: SpeechOut['status'] | null
   allocation_revision: number
   deleted: boolean
 }
@@ -77,6 +83,7 @@ export interface Ref {
 }
 
 export interface Item extends Stamp {
+  project_sync: ProjectItemSync | null
   id: number
   minutes_id: number
   item_type: Kind
@@ -119,7 +126,7 @@ export interface Audit {
   id: number
   biz_type: 'meeting' | 'minutes'
   biz_id: number
-  action: 'update_meeting' | 'delete' | 'replace_document' | 'regenerate_overwrite' | 'regenerate_summary' | 'regenerate_items' | 'edit'
+  action: 'allocation_update' | 'update_meeting' | 'delete' | 'replace_document' | 'regenerate_overwrite' | 'regenerate_summary' | 'regenerate_items' | 'edit'
   before_json: Record<string, unknown> | null
   after_json: Record<string, unknown> | null
   trace_id: string

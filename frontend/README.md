@@ -1,6 +1,6 @@
 # 会议纪要工作台
 
-Vue 3、TypeScript、Vite、Vue Router 和 Element Plus 实现的阶段一前端。开发时由 Vite 将 `/api` 和 `/health` 转发至 `http://127.0.0.1:8000`。
+Vue 3、TypeScript、Vite、Vue Router 和 Element Plus 实现单场会议纪要与跨会议项目跟进。开发时由 Vite 将 `/api` 和 `/health` 转发至 `http://127.0.0.1:8000`。
 
 ## 运行与检查
 
@@ -11,14 +11,16 @@ npm ci                # 安装锁文件指定的依赖
 npm run dev           # 开发地址 http://127.0.0.1:5173
 npm run type-check    # 检查 TypeScript 和 Vue 模板
 npm run build         # 类型检查并构建到 dist/
-node --test tests/stage1.test.mjs   # Node 22.18+：会议表单、待确认流转、错误定位与码点回归测试
+node --test tests/*.test.mjs   # Node 22.18+，覆盖阶段一与阶段二
 ```
 
 ## 页面
 
-- `/meetings` 支持按标题搜索、创建、编辑和删除会议。新建时填写主题、日期、整点和原文。原文可粘贴或上传 UTF-8 的 `.txt` 文件。参会人可选，生成成功后刷新识别结果。
+- `/meetings` 支持按标题搜索、按项目筛选、创建、编辑和删除会议。填写主题、日期和整点后，可粘贴原文、上传 UTF-8 的 `.txt` 或 Word `.docx`，也可上传录音并进入校对。参会人可选，生成成功后刷新识别结果。
 - `/meetings/:id` 左栏默认只读，点「编辑」可改摘要或条目。点出处会同时高亮左侧卡片和对应版本的原句。待确认事项带类型、置信度及确认方式，点「确认」移入正式区，再点「保存修改」落库。
-- `/projects` 和 `/topics` 分别为阶段二、三预留入口。
+- 会议工作台另设「录音校对」「项目归属与同步」页签，可按轮次核听，确认事项归属、分次审批任务与事实变更。
+- `/projects` 支持搜索、新建、编辑及删除项目。`/projects/:id` 展示清单、关联会议与发展过程，支持人工更正、任务迁移和原文回查。
+- `/topics` 为阶段三预留入口。
 
 ## 保存与导出
 
@@ -26,4 +28,4 @@ node --test tests/stage1.test.mjs   # Node 22.18+：会议表单、待确认流�
 
 站内离开可选择保存、放弃或继续编辑。浏览器刷新或关闭标签页时由浏览器显示原生确认。导出支持 Word、Excel 和 Markdown，有草稿时可保存再导出，也可导出上次保存版本并继续编辑草稿。
 
-完整接口与字符偏移约定见 [阶段一接口契约](../docs/stage1-api.md)。
+完整接口、字符偏移与项目回写规则见[阶段一契约](../docs/stage1-api.md)及[阶段二契约](../docs/stage2-api.md)。

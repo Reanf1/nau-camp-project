@@ -152,3 +152,8 @@ class SchemaMigration(Base):
     version: Mapped[str] = mapped_column(String(64), primary_key=True)
     applied_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, server_default=func.now())
     checksum: Mapped[str] = mapped_column(String(64))
+
+
+# 统一模型导入入口；阶段二复用上面定义的长文本方言类型。
+from .projects import (FactChange, MeetingDraftProject, MeetingItemAllocation, MeetingProject, Project,
+                       ProjectFact, ProjectReview, ProjectTask, SpeechJob, TaskChange)

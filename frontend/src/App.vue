@@ -27,7 +27,7 @@ onMounted(refresh)
       </RouterLink>
       <nav aria-label="模块导航">
         <RouterLink to="/meetings" :class="{ selected: $route.name === 'workbench' }">会议纪要</RouterLink>
-        <RouterLink to="/projects">项目跟进</RouterLink>
+        <RouterLink to="/projects" :class="{ selected: $route.name === 'project-detail' }">项目跟进</RouterLink>
         <RouterLink to="/topics">决策分析</RouterLink>
       </nav>
       <div class="system-status">

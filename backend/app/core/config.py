@@ -8,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
+AUDIO_FORMATS = ("mp3", "wav", "m4a", "ogg", "flac", "aac", "webm")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -34,8 +37,8 @@ class Settings(BaseSettings):
     asr_provider: str = "dashscope"
     asr_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
     asr_api_key: SecretStr = SecretStr("")
-    asr_model: str = "qwen-audio-3.1-asr-flash"
-    asr_timeout_seconds: float = 90
+    asr_model: str = "qwen-audio-3.1-asr-flash-filetrans"
+    asr_timeout_seconds: float = Field(90, gt=0)
     tts_mode: Literal["mock", "cloud"] = "mock"
     tts_provider: str = "dashscope"
     tts_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
@@ -63,7 +66,8 @@ class Settings(BaseSettings):
     rerank_model: str = "qwen3.7-text-rerank"
     t1_max_chars: int = Field(100000, gt=0)
     t3_max_context_chars: int = 120000
-    max_audio_upload_mb: int = 25
+    max_audio_upload_mb: int = Field(25, gt=0)
+    max_audio_duration_seconds: int = Field(600, gt=0)
     max_doc_upload_mb: int = Field(10, gt=0)
     storage_dir: Path = Path("./storage")
 

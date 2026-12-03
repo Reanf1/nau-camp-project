@@ -290,8 +290,9 @@ def test_database_baseline(client):
     con.executescript(SCHEMA.read_text(encoding="utf-8"))
     con.executescript(SCHEMA.read_text(encoding="utf-8"))
     tables = {x[0] for x in con.execute("select name from sqlite_master where type='table'")}
-    assert tables == set(Base.metadata.tables)
-    for table in Base.metadata.sorted_tables:
+    assert tables == {"schema_migration", "meeting", "meeting_document", "meeting_segment", "minutes",
+                      "minutes_item", "audit_log", "llm_call_log", "idempotency_record"}
+    for table in (Base.metadata.tables[name] for name in tables):
         assert {r[1] for r in con.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
     con.execute("PRAGMA foreign_keys=ON")
     con.execute("INSERT INTO meeting(id,title,meeting_date,meeting_hour) VALUES (1,'会议','2026-11-30','00:00')")
@@ -308,7 +309,7 @@ def test_database_baseline(client):
     db = client.app.state.db
     db.migrate()
     with db.read() as session:
-        assert session.scalar(select(func.count()).select_from(SchemaMigration)) == 1
+        assert session.scalar(select(func.count()).select_from(SchemaMigration).where(SchemaMigration.version == VERSION)) == 1
         assert session.connection().exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
         assert session.connection().exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
 

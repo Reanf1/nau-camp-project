@@ -1,5 +1,5 @@
 import type { Audit, Confirmation, Kind, Minutes, Ref } from '../types/stage1'
-import { actionFieldText, confirmationNames, groupedRows, sourceKey, uniqueSentenceRefs, type MinutesDraft } from './minutesDraft.ts'
+import { actionStatusLabel, actionFieldText, confirmationNames, groupedRows, sourceKey, uniqueSentenceRefs, type MinutesDraft } from './minutesDraft.ts'
 
 type Snapshot = NonNullable<Audit['before_json']>
 type Group = 'conclusions' | 'action_items' | 'pending_items'
@@ -106,6 +106,7 @@ function compare(items: string[], label: string, old: string, next: string) {
 
 export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_json'>): AuditChangeGroup[] {
   const before = log.before_json ?? {}, after = log.after_json ?? {}
+  if (log.action === 'allocation_update') return [{ title: '项目归属', items: ['已确认会议事项的项目归属'] }]
   if (log.action === 'delete') return [{ title: '会议信息', items: ['会议已从会议列表中移除'] }]
   if (log.action === 'replace_document') return [{ title: '会议原文', items: ['已替换会议原文，之前导入的原文已保留'] }]
   if (log.action === 'regenerate_summary') return [{ title: '会议摘要', items: ['结合当前事项重新生成了会议摘要'] }]
@@ -151,7 +152,7 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
       const display = (r: Snapshot) => actionFieldText(String(r[key] ?? ''), r[state] === 'tbd' ? 'tbd' : 'unmentioned')
       compare(items, title, display(old.row), display(row))
     }
-    const status = (r: Snapshot) => r.status === 'done' ? '已完成' : '未完成'
+    const status = (r: Snapshot) => actionStatusLabel(String(r.status ?? 'open'))
     compare(items, '任务状态', status(old.row), status(row))
     // 人工确认会自动设为满分并清空提醒，确认的那一句已经说明这次操作。
     if (!confirmed) {

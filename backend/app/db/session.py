@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.config import BACKEND_DIR
+from app.db import legacy_projects
 
 SCHEMA = BACKEND_DIR.parent / "db" / "schema.sql"
 VERSION = "001_phase1_base"
@@ -36,10 +37,17 @@ def upgrade_stage1(conn, statements, mysql):
     else:
         # SQLite 修改列的 NOT NULL 需重建父表；在同一事务内复制后恢复原表名。
         conn.exec_driver_sql(meeting_ddl.replace("EXISTS meeting (", "EXISTS meeting_upgrade (", 1))
-        conn.exec_driver_sql("""INSERT INTO meeting_upgrade
-            (id,title,meeting_date,meeting_hour,participants,allocation_revision,model_name,deleted,updated_at,created_at)
+        columns = {c["name"] for c in inspect(conn).get_columns("meeting")}
+        if "allocation_revision" not in columns:
+            conn.exec_driver_sql("ALTER TABLE meeting ADD COLUMN allocation_revision INTEGER NOT NULL DEFAULT 0")
+        legacy_column = ""
+        if "project_id" in columns:
+            conn.exec_driver_sql("ALTER TABLE meeting_upgrade ADD COLUMN project_id INTEGER REFERENCES project(id)")
+            legacy_column = ",project_id"
+        conn.exec_driver_sql(f"""INSERT INTO meeting_upgrade
+            (id,title,meeting_date,meeting_hour,participants,allocation_revision,model_name,deleted,updated_at,created_at{legacy_column})
             SELECT id,title,COALESCE(meeting_date,DATE(created_at,'+8 hours')),'00:00',
-            participants,allocation_revision,model_name,deleted,updated_at,created_at FROM meeting""")
+            participants,allocation_revision,model_name,deleted,updated_at,created_at{legacy_column} FROM meeting""")
         conn.exec_driver_sql("DROP TABLE meeting")
         conn.exec_driver_sql("ALTER TABLE meeting_upgrade RENAME TO meeting")
     existing = {c["name"] for c in inspect(conn).get_columns("minutes_item")}
@@ -57,6 +65,31 @@ def upgrade_stage1(conn, statements, mysql):
         confirmation_source = CASE WHEN item_type = 'question' OR evidence_status = 'needs_review' THEN 'unconfirmed'
             WHEN is_manually_edited OR evidence_status = 'manual' THEN 'manual_confirmed' ELSE 'ai_confirmed' END,
         review_hint = CASE WHEN evidence_status = 'needs_review' THEN '建议优先检查' ELSE review_hint END""")
+
+
+PHASE2 = SCHEMA.parent / "migrations" / "002_phase2_projects.sql"
+
+
+def upgrade_stage2(conn):
+    version = PHASE2.stem
+    sql = PHASE2.read_text(encoding="utf-8")
+    checksum = sha256(sql.encode()).hexdigest()
+    old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": version})
+    if old == checksum:
+        return
+    if old is not None:
+        raise RuntimeError("已应用的阶段二迁移校验和不一致")
+    for table, column, definition in (("meeting", "allocation_revision", "INTEGER"),
+                                      ("meeting_segment", "uncertain", "BOOL")):
+        if column not in {c["name"] for c in inspect(conn).get_columns(table)}:
+            conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {definition} NOT NULL DEFAULT 0")
+    legacy = legacy_projects.prepare(conn)
+    for statement in sql.split(";"):
+        if statement.strip():
+            conn.exec_driver_sql(statement)
+    if legacy:
+        legacy_projects.transfer(conn)
+    conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v,:c)"), {"v":version, "c":checksum})
 
 
 class Database:
@@ -95,6 +128,9 @@ class Database:
         with self.sessions.begin() as session:
             if self.engine.dialect.name == "sqlite":
                 session.execute(text("BEGIN IMMEDIATE"))
+            elif self.engine.dialect.name == "mysql":
+                # 等到会议与项目锁后重新读取最新的归属和幂等记录。
+                session.connection(execution_options={"isolation_level": "READ COMMITTED"})
             yield session
 
     def migrate(self):
@@ -113,9 +149,7 @@ class Database:
                 statements = [s.strip() for s in sql.split(";") if s.strip()]
                 conn.exec_driver_sql(statements[0])
                 old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": VERSION})
-                if old == checksum:
-                    return
-                if old:
+                if old and old != checksum:
                     if old == PRE_REFINEMENT_CHECKSUM:
                         upgrade_stage1(conn, statements, mysql)
                     elif old != PRE_SUMMARY_FLAG_CHECKSUM:
@@ -126,11 +160,12 @@ class Database:
                         raise RuntimeError("升级后的外键引用不一致")
                     conn.execute(text("UPDATE schema_migration SET checksum=:c WHERE version=:v"),
                                  {"v": VERSION, "c": checksum})
-                else:
+                elif old is None:
                     for statement in statements[1:]:
                         conn.exec_driver_sql(statement)
                     conn.execute(text("INSERT INTO schema_migration(version, checksum) VALUES (:v, :c)"),
                                  {"v": VERSION, "c": checksum})
+                upgrade_stage2(conn)
                 conn.commit()
             finally:
                 if mysql:

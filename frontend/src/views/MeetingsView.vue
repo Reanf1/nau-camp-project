@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { deleteMeeting, listMeetings } from '../api/stage1'
+import { listProjects } from '../api/stage2'
+import type { ProjectOut } from '../types/stage2'
+import { speechLabels } from '../utils/audio'
 import { errorText } from '../api/client'
 import type { Meeting } from '../types/stage1'
 import MeetingDialog from '../components/MeetingDialog.vue'
@@ -13,25 +16,32 @@ const route = useRoute(), router = useRouter()
 const meetings = ref<Meeting[]>([]), query = ref(''), loading = ref(true), listError = ref('')
 const creating = ref(false), editing = ref<Meeting>(), busy = ref(false)
 const dialog = ref<InstanceType<typeof MeetingDialog>>()
+const projects = ref<ProjectOut[]>([]), projectId = ref<number>(), candidates = ref(false)
 let sequence = 0, debounce: number
 
-async function refresh() {
+async function refresh(withProjects = false) {
   const turn = ++sequence
   loading.value = true
   try {
-    const result = await listMeetings(query.value.trim())
+    if (withProjects) {
+      const rows = await listProjects()
+      if (turn !== sequence) return
+      projects.value = rows
+      if (projectId.value && !rows.some(row => row.id === projectId.value)) projectId.value = undefined
+    }
+    const result = await listMeetings(query.value.trim(), projectId.value, projectId.value ? candidates.value : undefined)
     if (turn === sequence) { meetings.value = result; listError.value = '' }
   } catch (cause) { if (turn === sequence) listError.value = errorText(cause) }
   finally { if (turn === sequence) loading.value = false }
 }
-watch(query, () => {
+watch([query, projectId, candidates], () => {
   ++sequence
   loading.value = true
   window.clearTimeout(debounce)
-  debounce = window.setTimeout(refresh, 220)
+  debounce = window.setTimeout(() => refresh(), 220)
 })
 onMounted(() => {
-  void refresh()
+  void refresh(true)
   if (route.query.create === '1') {
     openCreate()
     void router.replace({ name: 'meetings' })
@@ -40,17 +50,17 @@ onMounted(() => {
 onBeforeUnmount(() => { ++sequence; window.clearTimeout(debounce) })
 function openCreate() { editing.value = undefined; creating.value = true }
 function closeDialog() { creating.value = false; editing.value = undefined }
-async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate') {
+async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate' | 'audio') {
   closeDialog()
   if (next === 'close') await refresh()
-  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : {} })
+  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : next === 'audio' ? { tab: 'audio' } : {} })
 }
 useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog.value?.dirty)),
   computed(() => Boolean(dialog.value?.busy)), () => dialog.value?.save() ?? Promise.resolve(true))
 async function remove(meeting: Meeting) {
-  if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。', accept: '确认删除', danger: true }) !== 'accept') return
+  if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。' + (meeting.projects.length ? '删除后将自动撤回仅由本场会议产生的任务与事实；若某项目下已无其他有效会议且无手工数据，该项目也将自动清理。' : ''), accept: '确认删除', danger: true }) !== 'accept') return
   busy.value = true
-  try { await deleteMeeting(meeting.id); await refresh() }
+  try { await deleteMeeting(meeting.id); await refresh(true) }
   catch (cause) { listError.value = errorText(cause) }
   finally { busy.value = false }
 }
@@ -64,14 +74,17 @@ async function remove(meeting: Meeting) {
     </div>
     <div class="list-toolbar">
       <h2>会议列表 <span v-if="!loading && !listError" class="count">{{ meetings.length }}</span></h2>
-      <label class="search"><span aria-hidden="true">⌕</span><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label>
+      <div class="toolbar-actions"><label>筛选项目<select v-model="projectId"><option :value="undefined">全部项目</option>
+        <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
+        <label v-if="projectId" class="check"><input v-model="candidates" type="checkbox" />包含候选关联</label>
+      <label class="search"><span aria-hidden="true">⌕</span><input v-model="query" type="search" aria-label="按会议标题搜索" placeholder="按会议标题搜索" /></label></div>
     </div>
-    <div v-if="listError" class="notice error" role="alert">{{ listError }} <button @click="refresh">重试</button></div>
+    <div v-if="listError" class="notice error" role="alert">{{ listError }} <button @click="refresh(true)">重试</button></div>
     <div v-else-if="loading" class="paper empty" role="status">正在读取会议…</div>
     <div v-else-if="!meetings.length" class="paper empty">
       <div class="document-symbol" aria-hidden="true"><i></i><i></i><i></i></div>
-      <h2>{{ query ? '没有匹配的会议' : '还没有会议' }}</h2>
-      <p>{{ query ? '试试其他标题关键词。' : '新建会议，粘贴原文或上传 .txt 文件即可开始。' }}</p>
+      <h2>{{ query || projectId ? '没有匹配的会议' : '还没有会议' }}</h2>
+      <p>{{ query || projectId ? '试试其他关键词或项目筛选条件。' : '新建会议，粘贴逐字稿、上传文字文件或录音即可开始。' }}</p>
       <button v-if="query" @click="query = ''">清除搜索</button>
       <button v-else @click="openCreate">新建会议</button>
     </div>
@@ -82,6 +95,8 @@ async function remove(meeting: Meeting) {
         <h3><RouterLink :to="'/meetings/' + meeting.id">{{ meeting.title || '未命名会议' }}</RouterLink></h3>
         <p class="meta">参会人 · {{ meeting.participants.join('、') || '未提及' }}</p>
         <p class="meta">最后修改时间 · {{ localMinute(meeting.updated_at) }}</p>
+        <div class="badges"><RouterLink v-for="p in meeting.projects" :key="p.id" class="tag" :to="'/projects/' + p.id">{{ p.name }} · {{ p.relation_source === 'candidate' ? '候选' : '已关联' }}</RouterLink>
+          <RouterLink v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="tag amber" :to="{ path: '/meetings/' + meeting.id, query: { tab: 'audio' } }">{{ speechLabels[meeting.latest_speech_job_status] }}</RouterLink></div>
         <div class="card-actions"><RouterLink class="button" :to="'/meetings/' + meeting.id">打开会议</RouterLink>
           <button :disabled="busy" @click="editing = meeting">编辑主题</button>
           <button class="quiet delete" :disabled="busy" @click="remove(meeting)">删除</button></div>

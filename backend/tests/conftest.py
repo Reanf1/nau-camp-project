@@ -15,7 +15,7 @@ def config(tmp_path, monkeypatch):
     for key in Settings.model_fields:
         monkeypatch.delenv(key.upper(), raising=False)
         monkeypatch.delenv(key, raising=False)
-    return Settings(_env_file=None, llm_mode="mock", database_url="sqlite:///" + (tmp_path/"test.db").as_posix())
+    return Settings(_env_file=None, llm_mode="mock", storage_dir=tmp_path / "storage", database_url="sqlite:///" + (tmp_path/"test.db").as_posix())
 
 
 @pytest.fixture

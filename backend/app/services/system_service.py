@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.config import AUDIO_FORMATS
 from app.core.errors import AppError
 
 
@@ -37,4 +38,5 @@ def capabilities(cfg):
                          "streaming": service == "llm" and mode == "openai" and cfg.llm_stream_upstream}
     data["limits"] = {k: getattr(cfg, k) for k in
                       ("t1_max_chars", "t3_max_context_chars", "max_audio_upload_mb", "max_doc_upload_mb")}
+    data["limits"].update(audio_formats=list(AUDIO_FORMATS), max_audio_duration_seconds=cfg.max_audio_duration_seconds)
     return data

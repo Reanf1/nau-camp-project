@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { Kind, Ref as Source, RegenerateScope } from '../types/stage1'
-import { actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, syncSummaryHeaders, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { actionStatusLabel, actionFieldText, beginItemEdit, confirmDraftEntry, confirmationNames, groupedRows, itemLabel, kindNames, newItem, summarySource, syncSummaryHeaders, type ActiveSource, type DraftItem, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { summaryFragments } from '../utils/codepoint'
 import { ask } from '../utils/decisions'
 import SourceChips from './SourceChips.vue'
@@ -147,7 +147,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           <div v-if="row.item_type === 'action_item'" class="action-fields">
             <label>负责人<input :value="row.owner ?? ''" placeholder="未提及" @input="row.owner = nullableValue($event)" /></label>
             <label>截止时间<input :value="row.due_time_display ?? ''" placeholder="如 2026-12-03 20:00" @input="row.due_time_display = nullableValue($event)" /></label>
-            <label>任务状态<select v-model="row.status"><option value="open">未完成</option><option value="done">已完成</option></select></label>
+            <label>任务状态<select v-model="row.status"><option :value="row.status === 'todo' ? 'todo' : 'open'">未完成</option><option value="in_progress">进行中</option><option value="done">已完成</option><option value="cancelled">已取消</option></select></label>
           </div>
         </template>
         <template v-else>
@@ -155,9 +155,17 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           <dl v-if="row.item_type === 'action_item'" class="action-meta">
             <div><dt>负责人</dt><dd>{{ actionFieldText(row.owner, row.owner_status) }}</dd></div>
             <div><dt>截止时间</dt><dd>{{ actionFieldText(row.due_time_display, row.due_date_status) }}</dd></div>
-            <div><dt>任务状态</dt><dd>{{ row.status === 'done' ? '已完成' : '未完成' }}</dd></div>
+            <div><dt>任务状态</dt><dd>{{ actionStatusLabel(row.status) }}</dd></div>
           </dl>
         </template>
+        <div v-if="row.project_sync" class="sync-strip">
+          <RouterLink :to="'/projects/' + row.project_sync.project_id">
+            <template v-if="row.project_sync.entity_type === 'task'">项目同步 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.task_code }}）</template>
+            <template v-else>项目最新状态 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.fact_code }}）：{{ row.project_sync.current_value }}</template>
+          </RouterLink>
+          <p v-if="row.project_sync.progress_note">最新进展：{{ row.project_sync.progress_note }}</p>
+          <p v-if="row.project_sync.conflict_notes" class="notice amber">存在冲突：{{ row.project_sync.conflict_notes }}</p>
+        </div>
         <SourceChips :sources="row.source_refs" :can-bind="canBind" :editing="undo.has(row.id)"
           :active-index="active?.target === row.id ? active.index : undefined" @show="jump(row.id, $event)"
           @bind="emit('bind', row.id)" @remove="unlink(row.id, $event)" />

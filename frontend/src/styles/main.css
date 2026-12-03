@@ -301,3 +301,26 @@ mark { background: var(--source-highlight); color: #382b0e; }
   .toolbar-actions { gap: .35rem; }
   .app-dialog { padding: 1rem; }
 }
+
+/* 会议和项目共用同一组纸面页签、核对栏与差异排版。 */
+.work-tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 1.25rem 0; border-bottom: 1px solid #a9b8a9; }
+.work-tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; padding: .7rem 1rem; }
+.work-tabs button[aria-pressed="true"] { color: var(--ink); font-weight: 650; border-color: var(--ink); background: var(--paper); }
+.sync-strip { margin: .7rem 0; border-left: 3px solid #91a574; padding: .5rem .8rem; background: #edf1e6; line-height: 1.65; }
+.sync-strip a, .text-link { color: var(--ink); text-decoration: underline; text-underline-offset: .18em; }
+.panel-stack { display: grid; gap: 1rem; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-block: .65rem; }
+label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
+.check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
+.editor-section audio { width: 100%; margin: .8rem 0; }
+.editor-section fieldset > :is(button, label, .toolbar-actions, details), .meeting-fields fieldset > label, .meeting-fields > .file-field { margin-top: .8rem; }
+.subheading { margin-top: 1.15rem; }
+.short-input, .project-picker select { width: min(100%, 20rem); }
+details { margin-block: .75rem; }
+summary { cursor: pointer; color: var(--ink); font-weight: 550; }
+details > .check { display: flex; margin: .45rem 0; }
+.diff-list { margin: .6rem 0; }
+.diff-list > div { display: grid; grid-template-columns: minmax(5rem, 8rem) minmax(0, 1fr); gap: .6rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
+.diff-list dt { color: var(--muted); }
+.diff-list dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.meeting-card .badges, .entry > .toolbar-actions { margin-top: .65rem; }

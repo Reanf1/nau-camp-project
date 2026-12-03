@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 import 'element-plus/es/components/dropdown/style/css'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, errorText } from '../api/client'
 import {
-  exportMinutes, generateMinutes, getLatestDocument, getMeeting, getMinutes, patchMinutes, replaceDocument,
+  exportMinutes, generateMinutes, getDocument, getLatestDocument, getMeeting, getMinutes, patchMinutes, replaceDocument,
 } from '../api/stage1'
 import type { Document, ExportFormat, Meeting, Minutes, RegenerateScope, Ref as Source } from '../types/stage1'
+import AudioProofreadPanel from '../components/AudioProofreadPanel.vue'
+import AllocationPanel from '../components/AllocationPanel.vue'
+import ProjectReviewPanel from '../components/ProjectReviewPanel.vue'
+import { querySource } from '../utils/project'
+import type { ProjectOut } from '../types/stage2'
 import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
@@ -25,6 +30,23 @@ import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, s
 import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
+const citedDoc = ref<Document>()
+const deletedDoc = computed(() => citedDoc.value?.is_deleted ? citedDoc.value : undefined)
+const tabs = { minutes: '会议纪要', audio: '录音校对', projects: '项目归属与同步' } as const
+const tab = computed(() => route.query.tab === 'audio' || route.query.tab === 'projects' ? route.query.tab : 'minutes')
+function switchTab(value: keyof typeof tabs) {
+  void router.replace({ path: route.path, query: { tab: value === 'minutes' ? undefined : value } })
+}
+const audioOpened = ref(false), audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
+watch(tab, value => { if (value === 'audio') audioOpened.value = true }, { immediate: true })
+const assignedProjects = ref<ProjectOut[]>([]), projectId = ref<number>(), allocationVersion = ref(0)
+function assigned(projects: ProjectOut[]) {
+  assignedProjects.value = projects
+  const wanted = Number(route.query.project) || projectId.value
+  projectId.value = projects.some(p => p.id === wanted) ? wanted : projects[0]?.id
+  allocationVersion.value++
+}
+const sourceQuery = computed(() => querySource(route.query))
 const limits = inject(limitsKey)
 const meeting = ref<Meeting>(), latest = ref<Document>(), minutes = ref<Minutes | null>(null), draft = ref<MinutesDraft>()
 const pane = ref<InstanceType<typeof TranscriptPane>>(), target = ref<number | 'summary' | null>(null)
@@ -64,7 +86,7 @@ const currentChanges = computed(() => audit.value === 'draft' && dirty.value && 
 const exportDisabled = computed(() => !saved.value || exporting.value || (busy.value && dirty.value))
 const docDirty = computed(() => docEditor.value && (docSource.value.mode === 'file'
   ? Boolean(docSource.value.file) : docSource.value.text !== latest.value?.raw_text))
-const hasDraft = computed(() => dirty.value || docDirty.value || (editInfo.value && !!infoDialog.value?.dirty))
+const hasDraft = computed(() => dirty.value || docDirty.value || !!audioPanel.value?.dirty || (editInfo.value && !!infoDialog.value?.dirty))
 const formats: { id: ExportFormat; label: string }[] = [
   { id: 'docx', label: 'Word (.docx)' }, { id: 'xlsx', label: 'Excel (.xlsx)' }, { id: 'md', label: 'Markdown (.md)' },
 ]
@@ -94,7 +116,14 @@ async function load() {
   clearFeedback()
   try {
     // 三份数据全部成功才替换快照；刷新失败不清除原来的编辑内容。
-    const [info, doc, copy] = await Promise.all([getMeeting(id), getLatestDocument(id), fetchMinutes()])
+    // 历史文档自带会议软删状态；已删除会议无需请求普通详情接口。
+    const source = sourceQuery.value
+    citedDoc.value = source ? await getDocument(id, source.document_id) : undefined
+    if (deletedDoc.value) return true
+    const info = await getMeeting(id)
+    const [doc, copy] = await Promise.all([
+      info.has_active_document ? (citedDoc.value?.is_active ? citedDoc.value : getLatestDocument(id)) : undefined, fetchMinutes(),
+    ])
     meeting.value = info; latest.value = doc
     acceptMinutes(copy)
     return true
@@ -104,9 +133,32 @@ async function load() {
 onMounted(async () => {
   const autogenerate = route.query.generate === '1'
   if (autogenerate) await router.replace({ name: 'workbench', params: { id } })
-  if (await load() && alive && autogenerate) await generate('ensure')
+  if (await load() && alive) {
+    if (autogenerate && meeting.value) await generate('ensure')
+    else if (!route.query.tab && !sourceQuery.value && meeting.value && !latest.value) switchTab('audio')
+  }
 })
 
+// 同一路径的不同查询参数不会重建页面，等待原文面板挂载后再按版本和码点定位。
+watch([sourceQuery, pane, loading], async ([source, panel, pending]) => {
+  if (!source || !panel || pending) return
+  await nextTick()
+  if (panel === pane.value && source === sourceQuery.value) await panel.display(source.document_id, source)
+}, { flush: 'post' })
+async function refreshSyncedMinutes() {
+  if (dirty.value || busy.value) return
+  const previous = minutes.value
+  try {
+    const fresh = await fetchMinutes()
+    if (alive && !dirty.value && !busy.value && minutes.value === previous) acceptMinutes(fresh)
+  } catch (cause) { feedback(cause) }
+}
+async function audioConfirmed(doc: Document) {
+  latest.value = doc
+  if (meeting.value) { meeting.value.has_active_document = true; meeting.value.latest_speech_job_status = 'confirmed' }
+  if (minutes.value && saved.value) minutes.value.needs_regenerate = true
+  await refreshSyncedMinutes()
+}
 function flagEmpty(key: Target, cause?: ApiError) {
   if (!draft.value) return
   const detail = emptyMessage(draft.value, key)
@@ -197,7 +249,7 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
     if (doc.status === 'fulfilled') latest.value = doc.value
     else failures.push('最新原文读取失败。' + errorText(doc.reason))
     if (failures.length) error.value += '纪要已保存。' + failures.join(' ')
-  } catch (cause) { feedback(cause) }
+  } catch (cause) { feedback(cause); if (cause instanceof ApiError && cause.code === 40905) switchTab('audio') }
   finally { operation.value = '' }
 }
 
@@ -211,7 +263,7 @@ async function saveDocument() {
   if (!docDirty.value) { docEditor.value = false; return true }
   docError.value = ''
   try {
-    const source = validatedSource(docSource.value, limits?.value?.t1_max_chars)
+    const source = validatedSource(docSource.value, limits?.value?.t1_max_chars, limits?.value?.max_doc_upload_mb)
     operation.value = 'document'
     latest.value = await replaceDocument(id, source, saved.value || requireConfirm.value)
     docEditor.value = false; target.value = null; clearFeedback()
@@ -226,7 +278,7 @@ async function saveDocument() {
     if (cause instanceof ApiError && cause.code === 40908) requireConfirm.value = true
     if (docEditor.value) {
       docError.value = errorText(cause)
-      if (cause instanceof ApiError && cause.code === 42210) void docInput.value?.focusInput()
+      if (!operation.value || (cause instanceof ApiError && cause.code === 42210)) void docInput.value?.focusInput()
     }
     else feedback(cause)
     return false
@@ -241,8 +293,9 @@ async function closeDocument() {
   }
   docEditor.value = false
 }
-useDraftGuard(hasDraft, computed(() => busy.value || !!infoDialog.value?.busy || loading.value && !!meeting.value), async () => {
+useDraftGuard(hasDraft, computed(() => busy.value || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), async () => {
   if (editInfo.value && infoDialog.value?.dirty && !(await infoDialog.value.save())) return false
+  if (audioPanel.value?.dirty && !(await audioPanel.value.save())) return false
   if (docDirty.value && !(await saveDocument())) return false
   return save()
 })
@@ -311,12 +364,16 @@ async function exportFile(format: ExportFormat) {
       {{ errorCode === 40901 ? '重新载入已保存版本' : '重新载入' }}</button>
     <button v-else-if="errorCode === 40908" :disabled="busy" @click="openRegenerate(regenerateScope)">确认覆盖…</button>
   </div>
-  <template v-if="meeting && latest && !loading">
+  <template v-if="deletedDoc && !loading">
+    <h1>历史会议原文</h1><p class="notice amber">来源会议已删除，仍可核对引用的历史原文。</p>
+    <TranscriptPane ref="pane" :latest="deletedDoc" :bound-id="null" :picking="false" :busy="false" readonly />
+  </template>
+  <template v-else-if="meeting && !loading">
     <div class="work-heading">
       <div><h1>{{ meeting.title || '未命名会议' }}</h1>
         <p class="meta work-meta"><span>会议时间 · {{ meetingTime(meeting) }}</span><span>参会人 · {{ meeting.participants.join('、') || '未提及' }}</span>
           <span>模型 · {{ minutes?.model_name || meeting.model_name || '尚无记录' }}</span><span>最后修改时间 · {{ lastModified }}</span></p></div>
-      <div class="toolbar-actions">
+      <div v-if="tab === 'minutes'" class="toolbar-actions">
         <button :disabled="busy" @click="editInfo = true">编辑主题</button>
         <el-dropdown v-if="saved" trigger="click" :disabled="busy" @command="openRegenerate">
           <button :disabled="busy">{{ operation === 'generate' ? '重新生成中…' : '重新生成 ▾' }}</button>
@@ -333,10 +390,26 @@ async function exportFile(format: ExportFormat) {
         <button @click="audit = 'history'">历史修改记录</button>
       </div>
     </div>
+    <div class="work-tabs" aria-label="会议工作台页签"><button v-for="(label, value) in tabs" :key="value" :aria-pressed="tab === value" :disabled="busy" @click="switchTab(value)">{{ label }}</button></div>
+    <AudioProofreadPanel v-if="audioOpened" ref="audioPanel" v-show="tab === 'audio'" :meeting-id="id" :latest="latest"
+      @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
+    <div v-if="tab === 'projects'" class="panel-stack">
+      <template v-if="saved && !minutes?.needs_regenerate">
+        <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要纳入比对的修改。</p>
+        <AllocationPanel :key="minutes?.revision_no" :meeting-id="id" @confirmed="assigned" />
+        <template v-if="assignedProjects.length"><label class="project-picker">选择要比对的项目<select v-model="projectId">
+          <option v-for="p in assignedProjects" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+          <ProjectReviewPanel v-if="projectId" :key="projectId + '-' + allocationVersion" :project-id="projectId" :meeting-id="id" @resolved="refreshSyncedMinutes" />
+        </template>
+      </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
+    </div>
+    <div v-show="tab === 'minutes'">
+    <p v-if="!latest || (meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed')" class="notice amber">
+      生成前请先完成录音校对。 <button @click="switchTab('audio')">前往录音校对</button></p>
     <div class="work-toolbar">
       <span class="draft-status" :class="{ changed: dirty || minutes?.needs_regenerate || minutes?.summary_needs_regenerate }"><i></i>{{ draftStatus(minutes, dirty, saved) }}</span>
       <div class="toolbar-actions">
-        <button v-if="!saved" class="primary" :disabled="busy" @click="generate('ensure')">{{ operation === 'generate' ? '生成中…' : '生成摘要' }}</button>
+        <button v-if="!saved" class="primary" :disabled="busy || !latest || (!!meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed')" @click="generate('ensure')">{{ operation === 'generate' ? '生成中…' : '生成摘要' }}</button>
         <template v-else>
           <button @click="audit = 'draft'">本次修改记录</button>
           <button class="primary" :disabled="busy || !dirty" @click="save">{{ operation === 'save' ? '保存中…' : '保存修改' }}</button>
@@ -355,12 +428,13 @@ async function exportFile(format: ExportFormat) {
         <h2>{{ operation === 'generate' || minutes?.status === 'generating' ? '正在生成纪要' : '尚无已保存纪要' }}</h2>
         <p>生成后可在此核对摘要、结论、议题和行动项。</p>
       </section>
-      <TranscriptPane ref="pane" :latest="latest" :bound-id="minutes?.document_id ?? null" :picking="target !== null" :busy="busy"
+      <TranscriptPane v-if="latest" ref="pane" :latest="latest" :cited="citedDoc" :bound-id="minutes?.document_id ?? null" :picking="target !== null" :busy="busy"
         @edit="editDocument" @pick="pick" @cancel="resetLink()" @change-version="resetLink()" />
     </div>
     <div v-if="dirty" class="floating-save">
       <span>有未保存的修改</span>
       <div class="toolbar-actions"><button @click="audit = 'draft'">本次修改记录</button><button class="primary" :disabled="busy" @click="save">{{ operation === 'save' ? '保存中…' : '保存修改' }}</button></div>
+    </div>
     </div>
   </template>
   <MeetingDialog v-if="editInfo && meeting" ref="infoDialog" :meeting="meeting" @close="editInfo = false" @saved="meetingSaved" />

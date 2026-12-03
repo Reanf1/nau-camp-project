@@ -20,11 +20,11 @@ function transcriptBody(source: Transcript, fields?: MeetingFields | { confirm_o
 
 export const getHealth = () => request<{ status: string; database: string }>({ baseURL: '', url: '/health' })
 export const getCapabilities = () => get<Capabilities>('/v1/system/capabilities')
-export const listMeetings = (q = '') => request<Meeting[]>({ url: meetings, params: { q: q || undefined } })
+export const listMeetings = (q = '', project_id?: number, include_candidates?: boolean) => request<Meeting[]>({ url: meetings, params: { q: q || undefined, project_id, include_candidates } })
 export const getMeeting = (id: number) => get<Meeting>(meetingUrl(id))
 export const extractMeetingMetadata = (source: Transcript) =>
   request<MetadataExtractOut>({ method: 'POST', url: meetings + '/extract-metadata', data: transcriptBody(source), timeout: 120_000 })
-export const createMeeting = (source: Transcript, fields: MeetingFields) =>
+export const createMeeting = (source: Transcript, fields: MeetingFields & { project_id?: number }) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
 export const updateMeeting = (id: number, data: Partial<MeetingFields>) =>
   request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })

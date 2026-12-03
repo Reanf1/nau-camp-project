@@ -64,6 +64,8 @@ class Capability(BaseModel):
 class Limits(BaseModel):
     t1_max_chars: int
     t3_max_context_chars: int
+    audio_formats: list[str]
+    max_audio_duration_seconds: int
     max_audio_upload_mb: int
     max_doc_upload_mb: int
 
@@ -97,7 +99,17 @@ class MeetingCreate(Input):
     meeting_date: MeetingDate
     meeting_hour: Hour
     participants: Names = Field(default_factory=list)
-    raw_text: str
+    raw_text: str | None = None
+    input_mode: Literal["text", "audio"] = "text"
+    project_id: int | None = None
+
+    @model_validator(mode="after")
+    def check_input(self):
+        if self.input_mode == "text" and self.raw_text is None:
+            raise ValueError("文本会议需要 raw_text")
+        if self.input_mode == "audio" and self.raw_text:
+            raise ValueError("录音会议请在建会后上传音频")
+        return self
 
 
 class MeetingEdit(Input):
@@ -189,7 +201,34 @@ class MinutesEdit(Input):
     delete_item_ids: list[int] = Field(default_factory=list)
 
 
+class ProjectRef(Ref):
+    meeting_id: int | None = None
+
+
+class LinkedProjectSummary(Out):
+    id: int
+    name: str
+    relation_source: Literal["candidate", "confirmed"]
+
+
+class ProjectItemSync(Out):
+    project_id: int
+    project_name: str
+    entity_type: Literal["task", "fact"]
+    status: str
+    task_id: int | None = None
+    task_code: str | None = None
+    progress_note: str | None = None
+    fact_id: int | None = None
+    fact_code: str | None = None
+    current_value: str | None = None
+    conflict_notes: str | None = None
+
+
 class MeetingOut(Timed):
+    projects: list[LinkedProjectSummary] = Field(default_factory=list)
+    has_active_document: bool = False
+    latest_speech_job_status: str | None = None
     id: int
     title: str
     meeting_date: date
@@ -225,6 +264,7 @@ class DocumentOut(CreatedOut):
 
 
 class ItemOut(Timed):
+    project_sync: ProjectItemSync | None = None
     id: int
     minutes_id: int
     item_type: Kind

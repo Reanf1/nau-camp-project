@@ -22,6 +22,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         shutil.copyfile(source, target)
     (tmp_path / "db").mkdir()
     shutil.copyfile(BACKEND_DIR.parent / "db" / "schema.sql", tmp_path / "db" / "schema.sql")
+    shutil.copytree(BACKEND_DIR.parent / "db" / "migrations", tmp_path / "db" / "migrations")
     env = dict(os.environ, LLM_MODE="mock", DATABASE_URL=config.database_url, APP_HOST="127.0.0.1")
     process = subprocess.Popen([sys.executable, "backend/run.py", "--port", "0"], cwd=tmp_path, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -44,7 +45,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
         paths = contract["paths"]
-        assert sum(len(ops) for ops in paths.values()) == 17
+        assert sum(len(ops) for ops in paths.values()) == 40
         assert "patch" in paths["/api/v1/meetings/{meeting_id}"]
         metadata_url = "/api/v1/meetings/extract-metadata"
         schema = paths[metadata_url]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
@@ -58,8 +59,11 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         for url in ["/api/v1/meetings", metadata_url, "/api/v1/meetings/{meeting_id}/documents"]:
             content = paths[url]["post"]["requestBody"]["content"]
             meta = {"title", "meeting_date", "meeting_hour"} if url.endswith("/meetings") else set()
-            assert set(content["application/json"]["schema"]["required"]) == meta | {"raw_text"}
-            assert set(content["multipart/form-data"]["schema"]["required"]) == meta | {"file"}
+            assert set(content["application/json"]["schema"]["required"]) == (meta if meta else {"raw_text"})
+            assert set(content["multipart/form-data"]["schema"]["required"]) == (meta if meta else {"file"})
+            if meta:
+                for mime, field in (("application/json", "raw_text"), ("multipart/form-data", "file")):
+                    assert content[mime]["schema"]["allOf"][0]["else"]["required"] == [field]
         assert set(paths["/api/v1/minutes/{minutes_id}/export"]["get"]["responses"]["200"]["content"]) == {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","text/markdown"}

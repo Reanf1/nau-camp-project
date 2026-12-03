@@ -8,12 +8,9 @@ export const router = createRouter({
     { path: '/meetings', name: 'meetings', component: MeetingsView },
     { path: '/meetings/new', redirect: { path: '/meetings', query: { create: '1' } } },
     { path: '/meetings/:id(\\d+)', name: 'workbench', component: () => import('../views/MeetingWorkbenchView.vue') },
-    ...[
-      { path: '/projects', title: '项目跟进', phase: '阶段二' },
-      { path: '/topics', title: '决策分析', phase: '阶段三' },
-    ].map(({ path, title, phase }) => ({
-      path, component: () => import('../views/ModulePlaceholder.vue'), props: { title, phase },
-    })),
+    { path: '/projects', name: 'projects', component: () => import('../views/ProjectsView.vue') },
+    { path: '/projects/:id(\\d+)', name: 'project-detail', component: () => import('../views/ProjectDetailView.vue') },
+    { path: '/topics', component: () => import('../views/ModulePlaceholder.vue'), props: { title: '决策分析', phase: '阶段三' } },
   ],
   scrollBehavior: () => ({ top: 0 }),
 })

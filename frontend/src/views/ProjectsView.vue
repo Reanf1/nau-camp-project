@@ -1,0 +1,42 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { listProjects } from '../api/stage2'
+import { errorText } from '../api/client'
+import type { ProjectOut } from '../types/stage2'
+import { localMinute } from '../utils/meetingForm'
+import { confirmDeleteProject } from '../utils/deleteProject'
+import ProjectEditDialog from '../components/ProjectEditDialog.vue'
+const projects = ref<ProjectOut[]>([]), loading = ref(true), error = ref(''), query = ref('')
+const editing = ref<ProjectOut>(), dialog = ref(false), removing = ref(false)
+const results = computed(() => projects.value.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(query.value.trim().toLowerCase())))
+async function load() {
+  loading.value = true; error.value = ''
+  try { projects.value = await listProjects() } catch (cause) { error.value = errorText(cause) } finally { loading.value = false }
+}
+onMounted(load)
+function open(project?: ProjectOut) { editing.value = project; dialog.value = true }
+async function saved() { dialog.value = false; await load() }
+async function remove(project: ProjectOut) {
+  removing.value = true
+  try { if (await confirmDeleteProject(project)) await load() } catch (cause) { error.value = errorText(cause) } finally { removing.value = false }
+}
+</script>
+<template>
+  <section>
+    <div class="page-heading"><div><h1>项目跟进</h1><p>跨会议查看任务进展、关键数字和变更出处。</p></div>
+      <button class="primary" @click="open()">＋ 新建项目</button></div>
+    <div class="list-toolbar"><h2>项目列表 <span class="count">{{ results.length }}</span></h2>
+      <label class="search"><span aria-hidden="true">⌕</span><input v-model="query" type="search" aria-label="搜索项目" placeholder="搜索项目名称或说明" /></label></div>
+    <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取项目</button></p>
+    <p v-if="loading" class="paper empty" role="status">正在读取项目…</p>
+    <div v-else-if="results.length" class="meeting-grid"><article v-for="p in results" :key="p.id" class="paper meeting-card">
+      <span class="meta">项目版本 {{ p.state_revision }} · {{ localMinute(p.updated_at) }}</span>
+      <h3><RouterLink :to="'/projects/' + p.id">{{ p.name }}</RouterLink></h3><p class="read-content">{{ p.description }}</p>
+      <div class="card-actions"><RouterLink class="button" :to="'/projects/' + p.id">打开项目</RouterLink>
+        <button @click="open(p)">编辑</button><button class="quiet delete" :disabled="removing" @click="remove(p)">删除</button></div>
+    </article></div>
+    <div v-else-if="!error" class="paper empty"><h2>{{ query ? '没有匹配的项目' : '还没有项目' }}</h2>
+      <p>{{ query ? '试试其他关键词。' : '可直接新建项目，也可在会议纪要中按事项确认归属时创建。' }}</p></div>
+    <ProjectEditDialog v-if="dialog" :project="editing" :projects="projects" @close="dialog = false" @saved="saved" />
+  </section>
+</template>

@@ -12,6 +12,7 @@ from app.core.errors import AppError, ok
 from app.schemas.api import (AuditOut, Capabilities, DocumentCreate, DocumentOut, Envelope, Generate, Health,
                              MeetingCreate, MeetingEdit, MeetingOut, MetadataExtractOut, MinutesEdit, MinutesOut,
                              TimeInfo, TranscriptInput)
+from app.services.transcript_file import read_transcript
 from app.services import export_service, llm_client, meeting_service, minutes_service, system_service
 
 error_responses = {status: {"model": Envelope[dict | list | None]} for status in
@@ -42,11 +43,15 @@ def body_spec(model):
     if "participants" in form:
         form["participants"] = {"type": "string", "description": "参会人 JSON 字符串数组"}
     form["file"] = {"type": "string", "format": "binary"}
+    multipart = {"type": "object", "properties": form,
+                 "required": ["file" if k == "raw_text" else k for k in schema["required"]]}
+    if model is MeetingCreate:
+        # 默认文本建会必须提供原文；只有录音壳可以省略。
+        for target, field in ((schema, "raw_text"), (multipart, "file")):
+            target["allOf"] = [{"if": {"properties": {"input_mode": {"const": "audio"}}, "required": ["input_mode"]},
+                                "then": {}, "else": {"required": [field], "properties": {field: {"type": "string"}}}}]
     return {"requestBody": {"required": True, "content": {
-        "application/json": {"schema": schema},
-        "multipart/form-data": {"schema": {"type": "object", "properties": form,
-                                          "required": ["file" if k == "raw_text" else k for k in schema["required"]]}},
-    }}}
+        "application/json": {"schema": schema}, "multipart/form-data": {"schema": multipart}}}}
 
 
 async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptInput]):
@@ -55,20 +60,22 @@ async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptI
         if content_type == "application/json":
             return model.model_validate(await request.json())
         if content_type != "multipart/form-data":
-            raise AppError(415, 41500, "请提交 JSON 或上传 UTF-8 的 .txt 文件")
+            raise AppError(415, 41500, "请提交 JSON 或上传 .txt 或 .docx 文件")
         async with request.form() as form:
             upload = form.get("file")
-            if not isinstance(upload, UploadFile) or not (upload.filename or "").lower().endswith(".txt"):
-                raise AppError(415, 41500, "请选择 UTF-8 编码的 .txt 文件")
-            limit = request.app.state.settings.max_doc_upload_mb * 1024 * 1024
-            blob = await upload.read(limit + 1)
-            if len(blob) > limit:
-                raise AppError(413, 41300, "文件超过上传上限", {"limit_bytes": limit})
             data = dict(form)
-            del data["file"]
-            if "raw_text" in data:
-                raise AppError(422, 42200, "上传文件时请只提供一份原文")
-            data["raw_text"] = blob.decode("utf-8-sig")
+            data.pop("file", None)
+            shell = model is MeetingCreate and data.get("input_mode") == "audio"
+            if not (upload is None and shell):
+                if not isinstance(upload, UploadFile) or not (upload.filename or "").lower().endswith((".txt", ".docx")):
+                    raise AppError(415, 41500, "请选择 UTF-8 .txt 或 .docx 文件")
+                if shell or "raw_text" in data:
+                    raise AppError(422, 42200, "请只选择一种原文输入方式")
+                limit = request.app.state.settings.max_doc_upload_mb * 1024 * 1024
+                blob = await upload.read(limit + 1)
+                if len(blob) > limit:
+                    raise AppError(413, 41300, "文件超过上传上限", {"limit_bytes": limit})
+                data["raw_text"] = await run_in_threadpool(read_transcript, upload.filename, blob, limit)
             if "participants" in data:
                 try:
                     data["participants"] = json.loads(data["participants"])
@@ -90,8 +97,10 @@ async def create_meeting(request: Request):
 
 
 @router.get("/meetings", response_model=Envelope[list[MeetingOut]])
-def meetings(request: Request, q: str | None = None):
-    return ok(meeting_service.list_meetings(request.app.state.db, q))
+def meetings(request: Request, q: str | None = None, project_id: int | None = None, include_candidates: bool | None = None):
+    if include_candidates is None:
+        include_candidates = project_id is None
+    return ok(meeting_service.list_meetings(request.app.state.db, q, project_id, include_candidates))
 
 
 @router.post("/meetings/extract-metadata", response_model=Envelope[MetadataExtractOut], openapi_extra=body_spec(TranscriptInput))

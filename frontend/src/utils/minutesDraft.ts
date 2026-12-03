@@ -3,7 +3,7 @@ import { meetingTime } from './meetingForm.ts'
 
 export type Target = 'summary' | number
 export type DraftItem = Pick<Item, 'id' | 'item_type' | 'content' | 'owner' | 'owner_status' | 'due_time_display' | 'due_date_status' | 'status' |
-  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'evidence_status' | 'ordinal'>
+  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'project_sync' | 'evidence_status' | 'ordinal'>
 export interface MinutesDraft { summary: string; summary_source_refs: Ref[]; rows: DraftItem[] }
 export interface ActiveSource { target: Target; index: number; source: Ref }
 
@@ -66,7 +66,7 @@ export function syncSummaryHeaders(summary: string, before: string, after: strin
 
 export function newItem(kind: Kind, localId: number, pending = kind === 'question'): DraftItem {
   return {
-    id: localId, item_type: kind, content: '', owner: null, owner_status: 'unmentioned',
+    project_sync: null, id: localId, item_type: kind, content: '', owner: null, owner_status: 'unmentioned',
     due_time_display: null, due_date_status: 'unmentioned', status: 'open',
     confidence: 100, confirmation_source: pending ? 'unconfirmed' : 'manual_confirmed',
     source_refs: [], evidence_status: 'manual', review_hint: null, ordinal: Number.MAX_SAFE_INTEGER,
@@ -82,6 +82,9 @@ export function beginItemEdit(draft: MinutesDraft, row: DraftItem, fresh: Set<nu
   const before = { ...row, source_refs: [...row.source_refs] }
   return () => Object.assign(row, before)
 }
+
+const statusNames: Record<string, string> = { open: '未完成', todo: '未完成', in_progress: '进行中', done: '已完成', cancelled: '已取消' }
+export const actionStatusLabel = (status: string) => statusNames[status] ?? '未记录'
 
 export function actionFieldText(text: string | null, status: Presence) {
   return text || (status === 'tbd' ? '待确认' : '未提及')

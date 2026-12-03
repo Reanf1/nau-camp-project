@@ -7,10 +7,10 @@ from sqlalchemy import select, update
 
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import AuditLog, MeetingDocument, Minutes, MinutesItem
+from app.models import AuditLog, MeetingDocument, MeetingSegment, Minutes, MinutesItem
 from app.schemas.api import ItemOut, MinutesOut, Ref
-from . import llm_client
-from .meeting_service import LOCK_FIELDS, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
+from . import llm_client, project_store
+from .meeting_service import LOCK_FIELDS, latest_job, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
 from .mock_extractor import is_person_label
 from .datetime_parser import resolve_date
 from .grounder import Grounder, merge_refs, merge_summary_refs
@@ -37,11 +37,20 @@ def _view(session, row):
             result.extend(merge_refs(group, documents[did], summary=summary))
         return result
 
+    doc_ids = {r["document_id"] for i in items for r in i.source_refs}
+    uncertain = set(session.execute(select(MeetingSegment.document_id, MeetingSegment.segment_index).where(
+        MeetingSegment.document_id.in_(doc_ids), MeetingSegment.uncertain.is_(True))).all()) if doc_ids else set()
+    links = project_store.card_links(session, {i.id for i in items})
     for item in items:
         group = "pending_items" if item.confirmation_source == "unconfirmed" else {
             "conclusion": "conclusions", "action_item": "action_items"}[item.item_type]
         view = ItemOut.model_validate(item)
+        if item.confirmation_source != "unconfirmed":
+            view.project_sync = links.get((item.id, item.item_type))
         view.source_refs = [Ref.model_validate(r) for r in display_refs(item.source_refs)]
+        if any((r.document_id, r.segment_index) in uncertain for r in view.source_refs):
+            previous = view.review_hint if view.review_hint != "建议优先检查" else None
+            view.review_hint = "；".join(filter(None, (previous, "转写存疑·建议复核")))
         groups[group].append(view)
     groups["pending_items"].sort(key=lambda item: (item.review_hint is None, item.confidence, item.ordinal))
     fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
@@ -101,6 +110,9 @@ def generate(db, config, mid, body):
         meeting = meeting_row(session, mid, lock=True)
         row = minutes_row(session, mid)
         require_unlocked(row)
+        job = latest_job(session, mid)
+        if (job and job.status != "confirmed") or not session.scalar(select(MeetingDocument.id).filter_by(active_meeting_id=mid)):
+            raise AppError(409, 40905, "请先确认录音校对稿")
         regenerate = body.mode == "regenerate"
         scope = body.scope
         if scope != "all" and (not row or row.document_id is None):
@@ -158,6 +170,7 @@ def generate(db, config, mid, body):
                 if overwrites:
                     session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
                                     .values(deleted_at=utcnow()))
+                    project_store.supersede(session, mid)
                     meeting.allocation_revision += 1
                 ordinals = Counter()
                 for item in items:
@@ -177,6 +190,7 @@ def generate(db, config, mid, body):
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
             row.prompt_version = llm_client.PROMPT_VERSION
             clear_lock(row)
+            project_store.invalidate(session, meeting_id=mid)
             session.flush()
             after = _view(session, row)
             if overwrites:
@@ -305,7 +319,9 @@ def edit(db, rid, body):
                 session.add(item)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
+        project_store.invalidate(session, meeting_id=mid)
         if body.delete_item_ids:
+            project_store.supersede(session, mid, body.delete_item_ids)
             meeting.allocation_revision += 1
         row.status = "saved"
         clear_lock(row)

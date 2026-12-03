@@ -143,7 +143,7 @@ def _delay(exc, retries):
     return .25 * 2**retries
 
 
-def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message):
+def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message, *, biz_type=None):
     """同一次业务请求共享客户端及超时预算，每次模型尝试单独写日志。"""
     deadline = time.monotonic() + config.llm_timeout_seconds
     client = None
@@ -158,7 +158,7 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                     raise AppError(504, 50401, "模型调用超时")
                 started = time.monotonic()
                 attempt_no += 1
-                stats = dict(trace_id=trace_id.get(), attempt_no=attempt_no, biz_type="minutes_extract" if minutes_id is not None else "metadata_extract",
+                stats = dict(trace_id=trace_id.get(), attempt_no=attempt_no, biz_type=biz_type or ("minutes_extract" if minutes_id is not None else "metadata_extract"),
                              biz_id=minutes_id or 0, minutes_id=minutes_id, provider="mock" if config.llm_mode == "mock" else config.llm_provider,
                              model_name="mock" if config.llm_mode == "mock" else config.llm_model,
                              prompt_version=PROMPT_VERSION, retried=bool(retries or repaired), status="failed")
@@ -177,13 +177,13 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                     results.append(result)
                     stats["status"] = "success"
                     break
-                except ValidationError as exc:
+                except ValueError as exc:
                     error = AppError(502, 50201, invalid_message)
                     stats.update(error_category="invalid_output", error_message=error.message)
                     if repaired or config.llm_mode == "mock":
                         raise error from exc
                     repaired = True
-                    details = [{"field": list(e["loc"]), "error": e["msg"]} for e in exc.errors(include_input=False)]
+                    details = [{"field": list(e["loc"]), "error": e["msg"]} for e in exc.errors(include_input=False)] if isinstance(exc, ValidationError) else [str(exc)]
                     messages.extend([{"role": "assistant", "content":raw[:24000]},
                                      {"role": "user", "content":"请修复 JSON 格式及字段错误：" + json.dumps(details, ensure_ascii=False)[:4000]}])
                 except AppError as exc:

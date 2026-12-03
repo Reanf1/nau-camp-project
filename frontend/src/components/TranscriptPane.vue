@@ -6,11 +6,12 @@ import type { Document, Ref as Source } from '../types/stage1'
 import { localMinute } from '../utils/meetingForm'
 import { codepoints, highlightSegment, segmentRef } from '../utils/codepoint'
 
-const props = defineProps<{ latest: Document; boundId: number | null; picking: boolean; busy: boolean }>()
+const props = defineProps<{ latest: Document; cited?: Document; boundId: number | null; picking: boolean; busy: boolean; readonly?: boolean }>()
 const emit = defineEmits<{ edit: []; pick: [source: Source]; cancel: []; changeVersion: [] }>()
 const shown = ref(props.latest), selected = ref<Source | null>(null), error = ref(''), loading = ref(false)
 const list = ref<HTMLElement>(), panel = ref<HTMLElement>()
 const cache = new Map<number, Document>()
+if (props.cited) cache.set(props.cited.id, props.cited)
 const isHistory = computed(() => shown.value.id !== props.latest.id && shown.value.id !== props.boundId)
 let sequence = 0
 const points = computed(() => codepoints(shown.value.normalized_text))
@@ -64,13 +65,13 @@ defineExpose({ display, startPicking, clearHighlight })
 
 <template>
   <aside ref="panel" class="paper transcript-pane">
-    <div class="section-head"><h2>会议原文</h2><button :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
-    <div v-if="(boundId && boundId !== latest.id) || isHistory" class="switcher version-switch">
+    <div class="section-head"><h2>会议原文</h2><button v-if="!readonly" :disabled="busy || picking" @click="emit('edit')">编辑原文</button></div>
+    <div v-if="!readonly && ((boundId && boundId !== latest.id) || isHistory)" class="switcher version-switch">
       <button :disabled="picking" :aria-pressed="shown.id === latest.id" @click="chooseVersion(latest.id)">最新原文</button>
       <button v-if="boundId && boundId !== latest.id" :disabled="picking" :aria-pressed="shown.id === boundId" @click="chooseVersion(boundId)">原纪要对应原文</button>
       <button v-if="isHistory" aria-pressed="true" :disabled="picking">历史原文</button>
     </div>
-    <p class="meta">导入时间 · {{ localMinute(shown.created_at) }} · 段数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
+    <p class="meta"><span v-if="readonly || shown.id !== latest.id">历史原文第 {{ shown.version }} 版 · </span>导入时间 · {{ localMinute(shown.created_at) }} · 段数 · {{ shown.segments.length }} · 字数 · {{ shown.char_count.toLocaleString() }}</p>
     <div v-if="picking" class="notice amber" role="status">点击一段原文以绑定出处。 <button class="quiet" @click="emit('cancel')">取消选择</button></div>
     <p v-if="error" role="alert" class="notice error">{{ error }}</p>
     <p v-if="loading" class="meta" role="status">正在读取原文版本…</p>

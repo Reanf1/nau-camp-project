@@ -8,7 +8,10 @@ from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.db.base import utcnow
 from app.models import AuditLog, Meeting, MeetingDocument, MeetingSegment, Minutes
-from app.schemas.api import AuditOut, DocumentOut, MeetingOut, Segment
+from app.models.projects import MeetingProject, Project, SpeechJob
+from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
+from .project_cleanup import remove_meeting
+from .project_store import invalidate, project_row
 from .transcript import NON_SPEAKER, Slice, prepare
 
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
@@ -86,16 +89,40 @@ def _insert_document(session, meeting, raw, prepared, version):
     return doc
 
 
+def latest_job(session, mid):
+    return session.scalar(select(SpeechJob).where(SpeechJob.meeting_id == mid).order_by(SpeechJob.id.desc()).limit(1))
+
+
+def meeting_out(session, meeting, include_candidates=True):
+    links = select(Project.id, Project.name, MeetingProject.relation_source).join(MeetingProject).where(
+        MeetingProject.meeting_id == meeting.id, Project.deleted.is_(False)).order_by(Project.id)
+    if not include_candidates:
+        links = links.where(MeetingProject.relation_source == "confirmed")
+    out = MeetingOut.model_validate(meeting)
+    out.projects = [LinkedProjectSummary(**row) for row in session.execute(links).mappings()]
+    out.has_active_document = session.scalar(select(MeetingDocument.id).where(
+        MeetingDocument.active_meeting_id == meeting.id)) is not None
+    job = latest_job(session, meeting.id)
+    out.latest_speech_job_status = job.status if job else None
+    if job and job.status == "transcribing" and job.lease_expires_at <= utcnow():
+        out.latest_speech_job_status = "failed"
+    return out
+
+
 def create(db, config, body):
-    prepared = prepare(body.raw_text, config.t1_max_chars)
+    prepared = prepare(body.raw_text, config.t1_max_chars) if body.input_mode == "text" else None
     with db.write() as session:
         meeting = Meeting(title=body.title, meeting_date=body.meeting_date, meeting_hour=body.meeting_hour,
                           participants=distinct_names(body.participants))
         session.add(meeting)
         session.flush()
-        _insert_document(session, meeting, body.raw_text, prepared, 1)
+        if body.project_id is not None:
+            project_row(session, body.project_id, lock=True)
+            session.add(MeetingProject(meeting_id=meeting.id, project_id=body.project_id, relation_source="candidate"))
+        if prepared:
+            _insert_document(session, meeting, body.raw_text, prepared, 1)
         session.flush()
-        return MeetingOut.model_validate(meeting)
+        return meeting_out(session, meeting)
 
 
 def distinct_names(names):
@@ -107,7 +134,7 @@ def edit(db, mid, body):
         meeting = meeting_row(session, mid, lock=True)
         row = minutes_row(session, mid)
         require_unlocked(row)
-        before = MeetingOut.model_validate(meeting).model_dump(mode="json")
+        before = meeting_out(session, meeting).model_dump(mode="json")
         for key, value in body.model_dump(exclude_unset=True).items():
             setattr(meeting, key, distinct_names(value) if key == "participants" else value)
         if row and row.status == "generating":
@@ -115,7 +142,7 @@ def edit(db, mid, body):
             row.status = "saved" if row.document_id else "failed"
             clear_lock(row)
         session.flush()
-        after = MeetingOut.model_validate(meeting)
+        after = meeting_out(session, meeting)
         updated = after.model_dump(mode="json")
         if row and row.status == "saved" and row.summary and any(
                 before[key] != updated[key] for key in ("title", "meeting_date", "meeting_hour")):
@@ -127,17 +154,21 @@ def edit(db, mid, body):
         return after
 
 
-def list_meetings(db, q):
+def list_meetings(db, q, project_id=None, include_candidates=True):
     with db.read() as session:
         query = select(Meeting).where(Meeting.deleted.is_(False))
+        if project_id is not None:
+            query = query.join(MeetingProject).join(Project).where(Project.id == project_id, Project.deleted.is_(False))
+            if not include_candidates:
+                query = query.where(MeetingProject.relation_source == "confirmed")
         if q and q.strip():
             query = query.where(Meeting.title.contains(q.strip(), autoescape=True))
-        return [MeetingOut.model_validate(row) for row in session.scalars(query.order_by(Meeting.id.desc()))]
+        return [meeting_out(session, row, include_candidates) for row in session.scalars(query.order_by(Meeting.id.desc()))]
 
 
 def get(db, mid):
     with db.read() as session:
-        return MeetingOut.model_validate(meeting_row(session, mid))
+        return meeting_out(session, meeting_row(session, mid))
 
 
 def delete(db, mid):
@@ -145,33 +176,41 @@ def delete(db, mid):
         m = meeting_row(session, mid, lock=True)
         require_unlocked(minutes_row(session, mid))
         m.deleted = True
+        remove_meeting(session, m)
         audit(session, "meeting", mid, "delete", {"deleted": False}, {"deleted": True})
         session.flush()
-        return MeetingOut.model_validate(m)
+        return meeting_out(session, m)
 
 
 def replace_document(db, config, mid, body):
     prepared = prepare(body.raw_text, config.t1_max_chars)
     with db.write() as session:
         m = meeting_row(session, mid, lock=True)
-        minutes = minutes_row(session, mid)
-        require_unlocked(minutes)
-        if minutes and minutes.document_id is not None and not body.confirm_overwrite:
-            raise AppError(409, 40908, "已有保存的纪要，请确认修改原文")
-        old = active_doc(session, mid)
+        return save_document(session, m, body.raw_text, prepared, body.confirm_overwrite)
+
+
+def save_document(session, m, raw, prepared, confirm_overwrite):
+    mid = m.id
+    minutes = minutes_row(session, mid)
+    require_unlocked(minutes)
+    if minutes and minutes.document_id is not None and not confirm_overwrite:
+        raise AppError(409, 40908, "已有保存的纪要，请确认修改原文")
+    old = session.scalar(select(MeetingDocument).where(MeetingDocument.active_meeting_id == mid))
+    if old:
         old.active_meeting_id = None
-        session.flush()
-        doc = _insert_document(session, m, body.raw_text, prepared, old.version+1)
-        if minutes:
-            minutes.needs_regenerate = True
-            if minutes.status == "generating":
-                # 能通过上面的互斥检查说明旧租约已过期；换原文使旧尝试立即失效。
-                minutes.status = "saved" if minutes.document_id else "failed"
-                clear_lock(minutes)
-        audit(session, "meeting", mid, "replace_document", {"document_id": old.id, "version": old.version},
-              {"document_id": doc.id, "version": doc.version})
-        session.flush()
-        return document_out(session, doc)
+    session.flush()
+    doc = _insert_document(session, m, raw, prepared, old.version+1 if old else 1)
+    if minutes:
+        minutes.needs_regenerate = True
+        if minutes.status == "generating":
+            # 能通过上面的互斥检查说明旧租约已过期；换原文使旧尝试立即失效。
+            minutes.status = "saved" if minutes.document_id else "failed"
+            clear_lock(minutes)
+    audit(session, "meeting", mid, "replace_document", {"document_id": old.id, "version": old.version} if old else None,
+          {"document_id": doc.id, "version": doc.version})
+    invalidate(session, meeting_id=mid)
+    session.flush()
+    return document_out(session, doc)
 
 
 def document(db, mid, did=None):
