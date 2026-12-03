@@ -59,10 +59,18 @@ def suggest(db, config, rid, context):
 
 
 REVIEW_PROMPT = """只比对输入中本项目的正式事项和已有清单。每条变更引用 source_minutes_item_id 及专属于该事项的 evidence_ids。
-冷启动有带出处的正式事项时必须提出变更。结论只能创建事实，创建任务只能来自行动项。优先匹配已有编号；
-已有状态与新证据一致则无需变更。多个相似目标列 candidate_ids，同一目标多个修改合并。
-区别计划人数 planned_count、场地容量 venue_capacity、正式报名 registered_count、意向人数 intent_count、
-总预算 total_budget，绝不因数字单位相同而混用 metric_key。部分完成不得解除仍有依据的风险；
+冷启动有带出处的正式事项时必须提出变更。结论可以创建事实或更新已有任务，只有行动项可以创建全新任务（create）。
+逐条核对已有 tasks 与本次事项及其对应原文 evidence，优先匹配已有编号。无论证据来自结论还是行动项，
+只要明确显示变化，就必须为每个受影响的已有任务分别提出建议：已完成用 complete（包括方案变更后不再等待、因此完结的任务），
+有新进展用 progress_update，改期或换负责人用 modify，明确取消用 cancel。例如“报名表与海报记为完成”须分别更新两项任务。
+已有状态与新证据一致且无新进展则无需变更。匹配目标不明确时将多个相似目标列入 candidate_ids，同一目标多个修改合并。
+统计事实按原文含义选择 metric_key，不得因数字单位相同或出现“报名”二字而混用：
+planned_count：早期计划或估算人数，如最初按 80 人计划。
+venue_capacity：场地容量或人数上限，如教室最多容纳 60 人、报名人数上限为 60 人。报名上限绝不能标为 registered_count。
+registered_count：已实际正式报名的人数，如已有 56 人正式报名。
+intent_count：意向投票或意向调研人数，如 42 人表示有意参加，不计入正式报名。
+total_budget：总预算，如预算 1200 元封顶。
+部分完成不得解除仍有依据的风险；
 仅当证据明确表明风险完全解除才 resolve，并将 risk_fully_resolved 设为 true；部分缓解为 false。证据与原口径冲突且未明确取代旧值时 mark_conflict，
 保留旧 current_value，把双方说法写入 conflict_notes。程序追加旧出处。"""
 
