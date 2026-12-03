@@ -16,6 +16,7 @@ const emit = defineEmits<{ close: []; saved: [meeting: Meeting, next: 'close' | 
 const initial = props.meeting
 const title = ref(initial?.title ?? ''), date = ref(initial?.meeting_date ?? ''), hour = ref(initial?.meeting_hour ?? '')
 const participants = ref(initial?.participants.join('、') ?? ''), source = ref(newTranscript())
+let lastExtractedParticipants: string | undefined
 const audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
 const limits = inject(limitsKey)
 const errors = ref<FieldErrors>({}), failure = ref(''), saving = ref(false), extracting = ref(false), fieldset = ref<HTMLFieldSetElement>()
@@ -56,7 +57,12 @@ async function extract() {
     if (result.title) { title.value = result.title; delete errors.value.title }
     if (result.meeting_date) { date.value = result.meeting_date; delete errors.value.meeting_date }
     if (result.meeting_hour) { hour.value = result.meeting_hour; delete errors.value.meeting_hour }
-    if (result.participants.length) { participants.value = result.participants.join('、'); delete errors.value.participants }
+    // 原文改回匿名署名后撤回旧的自动名单，保留用户自行填写的姓名。
+    if (result.participants.length || participants.value === lastExtractedParticipants) {
+      lastExtractedParticipants = result.participants.join('、')
+      participants.value = lastExtractedParticipants
+      delete errors.value.participants
+    }
     notice.value = '已提取，可继续修改'
   } catch (cause) {
     if (cause instanceof ApiError) failure.value = errorText(cause)

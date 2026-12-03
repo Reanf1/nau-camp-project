@@ -95,11 +95,13 @@ class Timed(CreatedOut):
 
 
 SpeakerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+SpeakerMap = dict[SpeakerName, SpeakerName]
+UncertainSegments = list[Annotated[int, Field(ge=0)]]
 
 
 class ProofFields(Input):
-    speaker_map: dict[SpeakerName, SpeakerName] = Field(default_factory=dict)
-    uncertain_segments: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
+    speaker_map: SpeakerMap = Field(default_factory=dict)
+    uncertain_segments: UncertainSegments = Field(default_factory=list)
 
 
 class MeetingCreate(ProofFields):
@@ -158,6 +160,15 @@ class MetadataExtractOut(Out):
 
 class DocumentCreate(TranscriptInput):
     confirm_overwrite: bool = False
+    speech_job_id: int | None = None
+    speaker_map: SpeakerMap | None = None
+    uncertain_segments: UncertainSegments | None = None
+
+    @model_validator(mode="after")
+    def check_proof(self):
+        if self.speech_job_id is None and (self.speaker_map or self.uncertain_segments):
+            raise ValueError("录音校对信息需要 speech_job_id")
+        return self
 
 
 class Generate(Input):

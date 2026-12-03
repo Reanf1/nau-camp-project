@@ -6,7 +6,7 @@ from datetime import date
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
 from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
-from .transcript import (COLON_LABEL, HEADER, PREFIX, deferred, is_header, pending_question, previous_turn,
+from .transcript import (COLON_LABEL, HAN, HEADER, PREFIX, deferred, is_header, pending_question, previous_turn,
                          sentence_spans, split_owners)
 
 # 这些模式只为无模型的演示数据产生候选，线上核对不依赖离线分词。
@@ -64,15 +64,44 @@ def single_owner(body, speaker):
     return None, "unmentioned"
 
 
+ANONYMOUS_SPEAKER = re.compile(r"(?:说话人|发言人|speaker)[\s_-]*\d+", re.I)
+ROSTER = re.compile(r"^(?:参会|出席|与会)(?:人员?(?:名单)?|名单)\s*[:：]\s*(.*)$")
+# 支持“王悦和李航”和空格分隔的中文名单，同时保留“杨和平”及英文全名。
+ROSTER_SEPARATOR = re.compile(rf"[、,，；;/]|(?<={HAN}{{2}})\s*和\s*(?={HAN}{{2}})|(?<={HAN})\s+(?={HAN})")
+
+
 def is_person_label(name):
     return bool(name and len(name) <= 128 and not HEADER.fullmatch(name) and not re.search(r"会议|议程|背景|地点", name)
-                and not re.fullmatch(r"主持人?|发言人|旁白|记录|总结|出席人[员]?|与会人[员]?|参会名单|[A-Z]|Speaker\s*\d+", name, re.I))
+                and not ANONYMOUS_SPEAKER.fullmatch(name)
+                and not re.fullmatch(r"主持人?|发言人|旁白|记录|总结|出席人[员]?|与会人[员]?|参会名单|[A-Z]", name, re.I))
+
+
+def metadata_participants(text, segments, candidates):
+    """有名单或发言轮次时，只采纳名单和行首署名；叙述稿保留原文核对。"""
+    roster = []
+    has_roster = False
+    speakers = {s.speaker for s in segments if s.speaker}
+    signed = set()
+    for line in text.splitlines():
+        if match := ROSTER.match(line):
+            has_roster = True
+            names = re.split(r"[。！？!?]", match[1], maxsplit=1)[0]
+            for part in ROSTER_SEPARATOR.split(names):
+                name = part.strip()
+                if COLON_LABEL.match(name):
+                    break  # 同行后续的“嘉宾：…”、“请假：…”另属其他名单。
+                if name not in ("无", "暂无", "不详", "未知", "待定", "未列出"):
+                    roster.append(name)
+        # 分段器也能识别句中引语；名单校验只接受位于原文行首的署名。
+        elif (prefix := PREFIX.match(line)) and prefix["speaker"] in speakers:
+            signed.add(prefix["speaker"])
+    names = [*roster, *(n for n in candidates if n in signed or (not speakers and not has_roster and n in text))]
+    return list(dict.fromkeys(n for n in names if is_person_label(n)))
 
 
 def mock_metadata(text, segments):
     """只采纳会议标题、时间行、开场说明或参会人名单，避免把任务期限当成开会时间。"""
     title, day, hour = None, None, None
-    names = []
     for line in text.splitlines():
         prefix = COLON_LABEL.match(line)
         label = prefix["speaker"] if prefix else ""
@@ -83,8 +112,6 @@ def mock_metadata(text, segments):
             topic = re.search(r"(?:本次会议(?:的)?主题[是为]|今天(?:我们)?(?:主要)?讨论)[：: ]?([^，。；！？]+)", value)
             if topic:
                 title = topic[1]
-        if re.fullmatch(r"(?:参会人[员]?|出席人[员]?)", label):
-            names.extend(n.strip() for n in re.split(r"[、,，；;和]", value.rstrip("。")))
         when = re.fullmatch(r"(?:会议|开会)?(?:时间|日期)", label)
         if not (when or re.match(r"(?:今天是|现在是|本次会议(?:于|时间)|\d{4}[-年/])", value)
                 or (not label and re.fullmatch(CLOCK, value))):
@@ -98,9 +125,8 @@ def mock_metadata(text, segments):
         clock = re.search(CLOCK, value.replace("：", ":"))
         if clock and not hour and (parsed := clock_value(clock)):
             hour = parsed[:2] + ":00"
-    names.extend(s.speaker for s in segments if s.speaker)
     return MetadataExtractOut(title=title[:255] if title else None, meeting_date=day, meeting_hour=hour,
-                              participants=list(dict.fromkeys(n for n in names if is_person_label(n))))
+                              participants=metadata_participants(text, segments, (s.speaker for s in segments if s.speaker)))
 
 
 def mock_extract(segments):

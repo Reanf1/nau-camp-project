@@ -18,7 +18,7 @@ from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Extraction, SummarySections
 from .summary_builder import as_sections
 from .meeting_service import distinct_names
-from .mock_extractor import is_person_label, mock_extract, mock_metadata, mock_summary
+from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
 from .transcript import prepare
 
 PROMPT_VERSION = "minutes-v3.5.1"
@@ -210,12 +210,14 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
 
 METADATA_PROMPT = """只根据提供的会议原文提取元数据，以 JSON 返回 title、meeting_date、meeting_hour、participants。
 标题要简短。日期仅用 YYYY-MM-DD，开会整点仅用 HH:00（00:00 到 23:00）。未知值用 null。
-不要把行动截止时间当成开会时间。participants 是有原文依据的真实参会人姓名数组，缺失用 []。
+不要把行动截止时间当成开会时间。participants 只采纳明确的参会人或出席人员名单、行首真实发言人署名（如“陈晨：”），
+或叙述稿中明确说明某人出席本次会议的句子。禁止把正文里仅被提及、讨论或联系的人（包括外部嘉宾、未到场同事）列为参会人。
+说话人 1、发言人 1、Speaker 1、SPEAKER_01 等匿名标签不能作为姓名。若没有名单且发言人全部匿名，participants 必须返回 []。
 第一场会议、会议形式、会议时间、地点、背景等标题以及角色名均不得作为人名。"""
 JSON_OBJECT = TypeAdapter(dict[str, object])
 
 
-def _parse_metadata(raw, text):
+def _parse_metadata(raw, text, spans):
     fields = JSON_OBJECT.validate_json(raw)
     if isinstance(fields.get("title"), str):
         fields["title"] = fields["title"].strip()[:255] or None
@@ -232,7 +234,7 @@ def _parse_metadata(raw, text):
         fields["meeting_hour"] = f"{int(clock[1]):02d}:00" if clock else None
     if isinstance(fields.get("participants"), list):
         names = distinct_names(n for n in fields["participants"] if isinstance(n, str))
-        fields["participants"] = [n for n in names if len(n) <= 128 and is_person_label(n) and n in text]
+        fields["participants"] = metadata_participants(text, spans, names)
     return MetadataExtractOut.model_validate(fields)
 
 
@@ -242,7 +244,7 @@ def extract_metadata(db, config, raw_text):
     excerpt = normalized if len(normalized) <= 8000 else normalized[:6000] + "\n……\n" + normalized[-2000:]
     fast = config.model_copy(update={"llm_temperature": 0.1, "llm_max_tokens": 256, "llm_enable_thinking": False})
     result, = _call_batches(db, fast, None, METADATA_PROMPT, [(excerpt, partial(mock_metadata, normalized, spans))],
-                            partial(_parse_metadata, text=normalized), "模型返回的会议元数据格式无效")
+                            partial(_parse_metadata, text=normalized, spans=spans), "模型返回的会议元数据格式无效")
     return result
 
 

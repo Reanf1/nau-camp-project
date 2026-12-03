@@ -65,6 +65,10 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
             meta = {"title", "meeting_date", "meeting_hour"} if url.endswith("/meetings") else set()
             assert set(content["application/json"]["schema"]["required"]) == (meta if meta else {"raw_text"})
             assert set(content["multipart/form-data"]["schema"]["required"]) == (meta if meta else {"file"})
+            if url.endswith("/documents"):
+                proof = {"speech_job_id", "speaker_map", "uncertain_segments"}
+                assert proof <= content["application/json"]["schema"]["properties"].keys()
+                assert not proof.intersection(content["multipart/form-data"]["schema"]["properties"])
             if meta:
                 for mime, field in (("application/json", "raw_text"), ("multipart/form-data", "file")):
                     assert content[mime]["schema"]["allOf"][0]["else"]["required"] == [field]

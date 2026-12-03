@@ -30,7 +30,7 @@ import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { useDraftGuard } from '../utils/draftGuard'
 import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
-import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
+import { limitsKey, newTranscript, validatedSource, type TranscriptForm } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
 const citedDoc = ref<Document>()
@@ -67,6 +67,7 @@ const loading = ref(true), operation = ref(''), exporting = ref(false)
 const audit = ref<'history' | 'draft' | null>(null)
 const error = ref(''), message = ref(''), errorCode = ref(0)
 const docInput = ref<InstanceType<typeof TranscriptInput>>()
+const docAudio = ref<InstanceType<typeof AudioProofreadPanel>>()
 const docEditor = ref(false), docSource = ref(newTranscript()), docError = ref(''), requireConfirm = ref(false)
 let alive = true
 onBeforeUnmount(() => { alive = false })
@@ -108,8 +109,15 @@ watch(dirty, changed => { if (changed && message.value === '修改已保存') me
 const currentChanges = computed(() => audit.value === 'draft' && dirty.value && minutes.value && draft.value
   ? draftChanges(minutes.value, draft.value) : [])
 const exportDisabled = computed(() => !saved.value || exporting.value || (busy.value && dirty.value))
-const docDirty = computed(() => docEditor.value && (docSource.value.mode === 'file'
-  ? Boolean(docSource.value.file) : docSource.value.text !== latest.value?.raw_text))
+const docBusy = computed(() => busy.value || docSource.value.reading || !!docAudio.value?.busy)
+const docDirty = computed(() => {
+  if (!docEditor.value) return false
+  if (docSource.value.mode === 'audio') return !!docAudio.value?.hasFile
+  if (docSource.value.mode === 'file') return !!docSource.value.file
+  return docSource.value.text !== latest.value?.raw_text
+})
+const canSaveDocument = computed(() => !docBusy.value && docDirty.value &&
+  (docSource.value.mode !== 'audio' || !!docAudio.value?.ready))
 const hasDraft = computed(() => dirty.value || docDirty.value || !!audioPanel.value?.dirty || (editInfo.value && !!infoDialog.value?.dirty))
 const formats: { id: ExportFormat; label: string }[] = [
   { id: 'docx', label: 'Word (.docx)' }, { id: 'xlsx', label: 'Excel (.xlsx)' }, { id: 'md', label: 'Markdown (.md)' },
@@ -266,15 +274,20 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
     acceptGenerated(result, scope)
     message.value = scope ? regenerateOptions[scope].success : '纪要已就绪'
     // 生成可能回填参会人，另一个窗口也可能更换原文，分别应用成功的回读结果。
-    const [info, doc] = await Promise.allSettled([getMeeting(id), getLatestDocument(id)])
-    const failures = []
-    if (info.status === 'fulfilled') meeting.value = info.value
-    else failures.push('会议信息读取失败。' + errorText(info.reason))
-    if (doc.status === 'fulfilled') latest.value = doc.value
-    else failures.push('最新原文读取失败。' + errorText(doc.reason))
-    if (failures.length) error.value += '纪要已保存。' + failures.join(' ')
+    const failures = await refreshMeetingDocument()
+    if (failures) error.value += '纪要已保存。' + failures
   } catch (cause) { feedback(cause); if (cause instanceof ApiError && cause.code === 40905 && meeting.value?.latest_speech_job_status) audioOpened.value = true }
   finally { operation.value = '' }
+}
+
+async function refreshMeetingDocument() {
+  const [info, doc] = await Promise.allSettled([getMeeting(id), getLatestDocument(id)])
+  const failures = []
+  if (info.status === 'fulfilled') meeting.value = info.value
+  else failures.push('会议信息读取失败。' + errorText(info.reason))
+  if (doc.status === 'fulfilled') latest.value = doc.value
+  else failures.push('最新原文读取失败。' + errorText(doc.reason))
+  return failures.join(' ')
 }
 
 function editDocument() {
@@ -282,20 +295,38 @@ function editDocument() {
   docSource.value = newTranscript(latest.value.raw_text)
   docError.value = ''; requireConfirm.value = false; docEditor.value = true
 }
+async function switchDocMode(mode: TranscriptForm['mode']) {
+  if (docBusy.value) return false
+  if (docDirty.value && await ask({ title: '切换原文来源？', message: '切换后将放弃当前来源的未保存修改。',
+    accept: '放弃并切换', cancel: '继续编辑' }) !== 'accept') return false
+  docSource.value = { ...newTranscript(latest.value?.raw_text), mode }
+  return true
+}
 async function saveDocument() {
-  if (busy.value || !latest.value) return false
+  if (docBusy.value || !latest.value) return false
   if (!docDirty.value) { docEditor.value = false; return true }
+  if (!canSaveDocument.value) return false
   docError.value = ''
   try {
-    const source = validatedSource(docSource.value, limits?.value?.t1_max_chars, limits?.value?.max_doc_upload_mb)
+    const source = docSource.value.mode === 'audio' ? docAudio.value?.draftProof()
+      : validatedSource(docSource.value, limits?.value?.t1_max_chars, limits?.value?.max_doc_upload_mb)
+    if (!source) return false
     operation.value = 'document'
-    latest.value = await replaceDocument(id, source, saved.value || requireConfirm.value)
+    const confirm = saved.value || requireConfirm.value
+    if (confirm && await ask({ title: '保存新版原文？', message: '已有纪要将标记为待重新生成，历史出处仍保留。',
+      accept: '确认保存新版', cancel: '继续编辑' }) !== 'accept') return false
+    latest.value = await replaceDocument(id, source, confirm)
     docEditor.value = false; target.value = null; clearFeedback()
+    if ('speech_job_id' in source && meeting.value) meeting.value.latest_speech_job_status = 'confirmed'
     // 保留正在编辑的纪要及其原版本号，由 PATCH 继续执行并发校验。
     if (minutes.value && saved.value) minutes.value.needs_regenerate = true
     if (!dirty.value) {
       try { acceptMinutes(await fetchMinutes()) }
       catch (cause) { error.value = '原文已保存，纪要状态读取失败。' + errorText(cause) }
+    }
+    if ('speech_job_id' in source) {
+      const failures = await refreshMeetingDocument()
+      if (failures) error.value += '原文已保存。' + failures
     }
     return true
   } catch (cause) {
@@ -309,15 +340,17 @@ async function saveDocument() {
   } finally { operation.value = '' }
 }
 async function closeDocument() {
-  if (busy.value) return
+  if (docBusy.value) return
   if (docDirty.value) {
-    const choice = await askDraft()
+    const canSave = canSaveDocument.value
+    const choice = canSave ? await askDraft() : await ask({ title: '放弃录音草稿？', message: '当前录音还没有可保存的校对原文。',
+      accept: '放弃并关闭', cancel: '继续编辑' })
     if (choice === 'cancel') return
-    if (choice === 'accept') { await saveDocument(); return }
+    if (canSave && choice === 'accept') { await saveDocument(); return }
   }
   docEditor.value = false
 }
-useDraftGuard(hasDraft, computed(() => busy.value || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), async () => {
+useDraftGuard(hasDraft, computed(() => docBusy.value || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), async () => {
   if (editInfo.value && infoDialog.value?.dirty && !(await infoDialog.value.save())) return false
   if (audioPanel.value?.dirty && !(await audioPanel.value.save())) return false
   if (docDirty.value && !(await saveDocument())) return false
@@ -483,11 +516,15 @@ async function exportFile(format: ExportFormat) {
     <template #actions><button @click="closeRegenerate">取消</button>
       <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></template>
   </AppDialog>
-  <AppDialog v-if="docEditor" title="编辑原文" @cancel="closeDocument">
-    <fieldset :disabled="busy"><TranscriptInput ref="docInput" v-model="docSource" :error="docError" @clear="docError = ''" /></fieldset>
+  <AppDialog v-if="docEditor" title="编辑原文" wide @cancel="closeDocument">
+    <fieldset :disabled="docBusy">
+      <TranscriptInput ref="docInput" v-model="docSource" :error="docError" :change-mode="switchDocMode" @clear="docError = ''">
+        <template #audio><AudioProofreadPanel v-if="docSource.mode === 'audio'" ref="docAudio" /></template>
+      </TranscriptInput>
+    </fieldset>
     <p v-if="saved || requireConfirm" class="notice amber">保存新版原文后，当前纪要的出处仍指向原版本，可再点击「重新生成」更新纪要。</p>
-    <template #actions><button :disabled="busy" @click="closeDocument">取消</button>
-      <button class="primary" :disabled="busy || docSource.reading || !docDirty" @click="saveDocument">保存新版原文</button></template>
+    <template #actions><button :disabled="docBusy" @click="closeDocument">取消</button>
+      <button class="primary" :disabled="!canSaveDocument" @click="saveDocument">保存新版原文</button></template>
   </AppDialog>
   <AppDialog v-if="audit === 'draft'" drawer title="本次修改记录" @cancel="audit = null">
     <div class="draft-review">

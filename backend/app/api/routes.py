@@ -80,6 +80,8 @@ async def transcript_body(request, model: Type[MeetingCreate] | Type[TranscriptI
             upload = form.get("file")
             data = dict(form)
             data.pop("file", None)
+            if model is DocumentCreate and "speech_job_id" in data:
+                raise AppError(422, 42200, "录音校对稿请使用 JSON 提交")
             shell = model is MeetingCreate and data.get("input_mode") == "audio"
             if not (upload is None and shell):
                 if shell or "raw_text" in data:

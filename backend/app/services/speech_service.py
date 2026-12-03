@@ -17,7 +17,6 @@ from app.models.projects import SpeechJob
 from app.schemas.projects import SpeechOut
 from . import asr_client
 from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document, confirm_job
-from .transcript import prepare_proof
 
 
 MIMES = dict(mp3="audio/mpeg", wav="audio/wav", m4a="audio/mp4", ogg="audio/ogg",
@@ -147,7 +146,6 @@ def transcribe(db, config, jid):
 def confirm(db, config, mid, jid, body):
     # 已建会议的确认接口延续原有的逐行去空白与换行规则。
     raw = "\n".join(line.strip() for line in body.final_text.splitlines())
-    text, prepared = prepare_proof(raw, body.speaker_map, body.uncertain_segments, config.t1_max_chars)
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
         job = row(session, jid, lock=True)
@@ -158,6 +156,7 @@ def confirm(db, config, mid, jid, body):
             raise AppError(409, 40903, "会议已有更新的录音")
         if did != (job.confirmed_document_id or job.base_document_id) and not body.confirm_overwrite:
             raise AppError(409, 40908, "原文版本已变化，请确认覆盖")
-        doc = save_document(session, meeting, text, prepared, body.confirm_overwrite)
-        confirm_job(job, doc, text, body.speaker_map)
+        doc = save_document(session, meeting, raw, config.t1_max_chars, body.confirm_overwrite,
+                            body.speaker_map, body.uncertain_segments)
+        confirm_job(job, doc, body.speaker_map)
         return doc

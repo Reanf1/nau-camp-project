@@ -133,6 +133,61 @@ def test_draft_retry_playback_and_atomic_creation(client, config, monkeypatch):
     assert updated["version"] == 2 and client.get(url + "/audio").content == b"mock sound"
 
 
+def test_replace_document_claims_draft_only_after_confirmation(client):
+    mid = create(client, "会议决定沿用原方案。")["id"]
+    base = f"{BASE}/{mid}"
+    first = data(client.get(base + "/document"))
+    data(gen(client, mid))
+    jid = data(upload(client, None))["id"]
+    job_url = f"/api/v1/speech/jobs/{jid}"
+    body = dict(raw_text="说话人 1：会议决定调整日期。", speech_job_id=jid,
+                speaker_map={"说话人 1": "陈晨"}, uncertain_segments=[0])
+    err(client.post(base + "/documents", json=body), 409, 40908)
+    assert data(client.get(job_url))["meeting_id"] is None
+    confirmed = {**body, "confirm_overwrite": True}
+    err(client.post(base + "/documents", json={**confirmed, "uncertain_segments": [5]}), 422, 42213)
+    err(client.post(base + "/documents", json={**confirmed, "speech_job_id": jid + 100}), 404, 40401)
+    assert data(client.get(base + "/document")) == first
+    assert not data(client.get(base + "/minutes"))["needs_regenerate"]
+    assert data(client.get(job_url))["status"] == "pending_review"
+
+    # 即便另一个录音较晚上传，本次刚保存的录音才是新版原文对应的重校入口。
+    other = data(upload(client, mid))
+    doc = data(client.post(base + "/documents", json=confirmed))
+    job, previous = data(client.get(base + "/audio/jobs"))
+    assert previous["id"] == other["id"] and job["id"] == jid
+    assert job["status"] == data(client.get(base))["latest_speech_job_status"] == "confirmed"
+    assert job["meeting_id"] == mid and job["confirmed_document_id"] == doc["id"]
+    assert doc["version"] == 2 and doc["raw_text"] == job["final_text"] == "陈晨：会议决定调整日期。"
+    assert job["speaker_map_json"] == body["speaker_map"] and doc["segments"][0]["uncertain"]
+    minutes = data(client.get(base + "/minutes"))
+    assert minutes["needs_regenerate"] and minutes["document_id"] == first["id"]
+    assert data(client.get(f"{base}/documents/{first['id']}"))["raw_text"] == first["raw_text"]
+    assert client.get(job_url + "/audio", headers={"Range": "bytes=0-2"}).status_code == 206
+    err(client.post(base + "/documents", json=confirmed), 409, 40903)
+    assert data(client.get(base + "/document")) == doc
+    assert data(client.post(f"{base}/audio/{jid}:confirm", json={
+        "final_text": "陈晨：再次校对。", "confirm_overwrite": True}))["version"] == 3
+
+
+def test_concurrent_document_claim_keeps_losing_meeting_unchanged(client):
+    mids = [create(client, "旧原文。")["id"] for _ in range(2)]
+    jid = data(upload(client, None))["id"]
+    body = dict(raw_text="校对稿。", speech_job_id=jid, speaker_map=None, uncertain_segments=None)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda mid: client.post(f"{BASE}/{mid}/documents", json=body), mids))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    job = data(client.get(f"/api/v1/speech/jobs/{jid}"))
+    for mid, response in zip(mids, results):
+        doc = data(client.get(f"{BASE}/{mid}/document"))
+        if mid == job["meeting_id"]:
+            assert doc == data(response) and doc["version"] == 2
+            assert doc["id"] == job["confirmed_document_id"] and job["speaker_map_json"] == {}
+        else:
+            err(response, 409, 40903)
+            assert doc["version"] == 1 and doc["raw_text"] == "旧原文。"
+
+
 def test_gate_range_uncertain_and_reconfirmation(client, config):
     mid = shell(client)
     assert not data(client.get(f"{BASE}/{mid}"))["has_active_document"]

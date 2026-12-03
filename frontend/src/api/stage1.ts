@@ -6,6 +6,12 @@ import type {
 
 const meetings = '/v1/meetings'
 const meetingUrl = (id: number) => meetings + '/' + id
+type DocumentSource = Transcript | {
+  raw_text: string
+  speech_job_id: number
+  speaker_map?: Record<string, string>
+  uncertain_segments?: number[]
+}
 
 // JSON 保留数组和布尔值，multipart 中的元数据按契约转为文本字段。
 function transcriptBody(source: Transcript, fields?: MeetingFields | { confirm_overwrite: boolean }) {
@@ -30,14 +36,14 @@ export async function parseDocument(file: File) {
 }
 export const extractMeetingMetadata = (source: Transcript) =>
   request<MetadataExtractOut>({ method: 'POST', url: meetings + '/extract-metadata', data: transcriptBody(source), timeout: 120_000 })
-export const createMeeting = (source: Transcript & { speech_job_id?: number; speaker_map?: Record<string, string>; uncertain_segments?: number[] }, fields: MeetingFields & { project_id?: number }) =>
+export const createMeeting = (source: DocumentSource, fields: MeetingFields & { project_id?: number }) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
 export const updateMeeting = (id: number, data: Partial<MeetingFields>) =>
   request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })
 export const deleteMeeting = (id: number) => request<Meeting>({ method: 'DELETE', url: meetingUrl(id) })
 export const getLatestDocument = (id: number) => get<Document>(meetingUrl(id) + '/document')
 export const getDocument = (id: number, docId: number) => get<Document>(meetingUrl(id) + '/documents/' + docId)
-export const replaceDocument = (id: number, source: Transcript, confirm = false) =>
+export const replaceDocument = (id: number, source: DocumentSource, confirm = false) =>
   request<Document>({ method: 'POST', url: meetingUrl(id) + '/documents', data: transcriptBody(source, { confirm_overwrite: confirm }) })
 export const getAuditLogs = (id: number) =>
   request<Audit[]>({ url: meetingUrl(id) + '/audit-logs', headers: { 'Cache-Control': 'no-cache' } })

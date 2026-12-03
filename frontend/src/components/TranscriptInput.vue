@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, ref } from 'vue'
+import { computed, inject, nextTick, ref, watch } from 'vue'
 import { activeText, limitsKey, readTranscriptFile, type TranscriptForm } from '../utils/transcript'
 import { parseDocument } from '../api/stage1'
 import { ApiError, errorText } from '../api/client'
 import { codepoints } from '../utils/codepoint'
 
-const props = defineProps<{ error?: string }>()
+const props = defineProps<{ error?: string; changeMode?: (mode: TranscriptForm['mode']) => Promise<boolean> }>()
 const emit = defineEmits<{ clear: [] }>()
 const form = defineModel<TranscriptForm>({ required: true })
 const limits = inject(limitsKey)
@@ -17,11 +17,17 @@ const count = computed(() => codepoints(text.value).length)
 const overflow = computed(() => limits?.value && count.value > limits.value.t1_max_chars)
 const fieldError = computed(() => (form.value.mode === 'file' && form.value.fileError) ||
   (overflow.value && form.value.mode !== 'audio' ? '原文超过字数上限，请缩短后重试' : props.error))
-function switchMode(mode: TranscriptForm['mode']) {
-  form.value.mode = mode
+async function switchMode(mode: TranscriptForm['mode']) {
+  if (form.value.mode === mode) return
+  if (props.changeMode) {
+    if (!await props.changeMode(mode)) return
+  } else form.value.mode = mode
   emit('clear')
 }
 const root = ref<HTMLElement>()
+const fileInput = ref<HTMLInputElement>()
+// 丢弃文档草稿后，同一个文件也可以再次触发选择。
+watch(() => form.value.file, file => { if (!file && fileInput.value) fileInput.value.value = '' })
 async function focusInput() {
   await nextTick()
   root.value?.querySelector<HTMLElement>(form.value.mode === 'text' ? 'textarea' : 'input[type=file]')?.focus()
@@ -55,7 +61,7 @@ async function selectFile(event: Event) {
       </div>
     </div>
     <div v-show="form.mode === 'file'" class="file-field">
-      <label>选择 UTF-8 文本或 Word 文档<input type="file" accept=".txt,.docx" :aria-invalid="form.mode === 'file' && !!fieldError" @change="selectFile" /></label>
+      <label>选择 UTF-8 文本或 Word 文档<input ref="fileInput" type="file" accept=".txt,.docx" :aria-invalid="form.mode === 'file' && !!fieldError" @change="selectFile" /></label>
     </div>
     <div v-if="$slots.audio" v-show="form.mode === 'audio'" @input="emit('clear')" @change="emit('clear')"><slot name="audio" /></div>
     <template v-if="form.mode === 'text' || (form.mode === 'file' && form.file && !form.reading && !form.fileError)">

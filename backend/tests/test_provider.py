@@ -173,6 +173,27 @@ def test_metadata_mock_validates_and_accepts_utf8_file(client, config):
     assert len(logs(client)) == 1
 
 
+@pytest.mark.parametrize("provider", ["mock", "openai"])
+@pytest.mark.parametrize("head,labels,expected", [
+    ("", ["说话人 1", "说话人 2", "说话人 3", "说话人 4"], []),
+    ("", ["SPEAKER_01", "speaker 2", "发言人3", "说话人4"], []),
+    ("", ["陈晨", "李航", "赵宁", "王悦"], ["陈晨", "李航", "赵宁", "王悦"]),
+    ("", ["陈晨", "发言人 2", "SPEAKER_03", "说话人4"], ["陈晨"]),
+    ("参会人：林佳、王悦。\n", ["说话人 1"], ["林佳", "王悦"]),
+    ("出席人员：林佳、李航、SPEAKER_01。\n", ["陈晨"], ["林佳", "李航", "陈晨"]),
+    ("出席人员名单：林佳 王悦；请假：周敏、赵宁。\n", ["Speaker 1"], ["林佳", "王悦"]),
+    ("参会人：杨和平和王悦、Jane Doe。\n", ["说话人 1"], ["杨和平", "王悦", "Jane Doe"]),
+])
+def test_metadata_dialogue_requires_named_attendance(client, config, monkeypatch, provider, head, labels, expected):
+    # 假传输故意把正文嘉宾和匿名标签都报成参会人，且漏报了名单上的林佳。
+    if provider == "openai":
+        candidates = ["陈晨", "李航", "赵宁", "王悦", "周敏", *labels]
+        result = dict(title=None, meeting_date=None, meeting_hour=None, participants=candidates)
+        use_fake(monkeypatch, config, [reply(json.dumps(result, ensure_ascii=False))])
+    raw = head + "\n".join(f"{label}：请王悦、李航和赵宁联系外部嘉宾周敏。周敏：这是她的原话。" for label in labels)
+    assert data(client.post(BASE + "/extract-metadata", json={"raw_text": raw}))["participants"] == expected
+
+
 def test_metadata_fast_request_retry_repair_and_filtering(client, config, monkeypatch):
     config.llm_enable_thinking = True
     limit = httpx.Response(429, headers={"Retry-After":"0"}, json={})

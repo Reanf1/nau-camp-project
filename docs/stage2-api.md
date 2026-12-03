@@ -33,7 +33,11 @@
 
 文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
 
+提取参会人时，对话稿只采用明确的参会名单和行首真实姓名。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
+
 建会前转写的录音存放于 `storage/audio/drafts/{job_id}.{ext}`，任务的 `meeting_id` 为 null。可直接查询任务、按 Range 回听和按任务编号重试转写。建会时在 JSON 中提交 `raw_text` 与 `speech_job_id`，可同时提供 `speaker_map` 和从零开始的 `uncertain_segments`。一次事务内将待校对的草稿绑定至新会议、保存第一版原文及存疑段落，并将任务标记为 confirmed、设置 confirmed_document_id。重复认领或任务未就绪返回 409/40903，可查询会议列表或任务状态核对结果。
+
+已有会议通过 `POST /meetings/{mid}/documents` 提交同样的录音校对字段和最终原文。若已有保存的纪要，须在用户确认后传 `confirm_overwrite: true`，否则返回 409/40908，草稿仍可继续编辑。保存成功后，录音归属、确认状态、新原文版本与纪要的 `needs_regenerate` 在同一事务内更新，历史出处仍可回查。
 
 兼容的录音会议壳请求示例为 `{"title":"周例会","meeting_date":"2026-12-03","meeting_hour":"09:00","input_mode":"audio"}`。可选 `project_id` 创建候选关联。按项目筛选时默认仅含已确认会议，传 `include_candidates=true` 可显示候选关系。全局列表默认返回所有有效项目关联，显式传 `false` 会隐藏结果内的候选关联。会议壳的 `has_active_document` 为 false，此时查当前原文返回 40401。
 
@@ -181,6 +185,9 @@ interface MeetingEdit {
 interface DocumentCreate {
   raw_text: string
   confirm_overwrite?: boolean
+  speech_job_id?: number | null
+  speaker_map?: Record<string, string> | null
+  uncertain_segments?: number[] | null
 }
 
 interface Generate {

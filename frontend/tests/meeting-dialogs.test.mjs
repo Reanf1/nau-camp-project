@@ -23,6 +23,9 @@ async function render(name, prepare, props = {}, path = '/test/2') {
   const { default: component } = await vite.ssrLoadModule('/src/' + (view ? 'views/' : 'components/') + name + '.vue')
   const app = createSSRApp({ render: () => view ? h(RouterView) : h(component, props) })
   if (view) {
+    const { ID_INJECTION_KEY, ZINDEX_INJECTION_KEY } = await vite.ssrLoadModule('element-plus')
+    app.provide(ID_INJECTION_KEY, { prefix: 1, current: 0 })
+    app.provide(ZINDEX_INJECTION_KEY, { current: 0 })
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:section/:id?', component }] })
     app.use(router)
     await router.push(path)
@@ -35,7 +38,7 @@ async function render(name, prepare, props = {}, path = '/test/2') {
     return check
   } })
   const context = {}
-  if (view) globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  if (view) globalThis.window = { clearTimeout, addEventListener() {}, removeEventListener() {} }
   try {
     const html = await renderToString(app, context)
     await Promise.all(checks)
@@ -273,6 +276,124 @@ test('逐段核听播到句末暂停一次，手动拖动或使用总播放器�
     audio.currentTime = 9
     state.timeupdate(); assert.equal(audio.pauses, 2)
   })
+})
+
+test('匿名稿重新提取会清除上次自动填入的参会人，并保留手填名单', async () => {
+  let participants = ['陈晨']
+  respond = () => ({ code: 0, data: { participants } })
+  await render('MeetingDialog', async (name, state) => {
+    if (name !== 'MeetingDialog') return
+    state.source.text = '陈晨：联系周敏。'
+    await state.extract()
+    assert.equal(state.participants, '陈晨')
+    state.source.text = '说话人 1：联系周敏。'
+    participants = []
+    await state.extract()
+    assert.equal(state.participants, '')
+    state.participants = '王悦'
+    await state.extract()
+    assert.equal(state.participants, '王悦')
+  })
+})
+
+const originalDoc = { id: 5, meeting_id: 2, version: 1, raw_text: '旧原文', normalized_text: '旧原文',
+  char_count: 3, segments: [], created_at: '2026-12-03T09:00:00Z' }
+const textMeeting = { id: 2, title: '例会', participants: [], meeting_date: '2026-12-03', meeting_hour: '09:00',
+  has_active_document: true, latest_speech_job_status: null }
+
+test('编辑原文复用建会录音校对，转写就绪后可保存，切换与关闭保护草稿', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  let view, input, proof
+  const urls = []
+  respond = ({ url, data }) => {
+    urls.push(url)
+    assert.equal(url, '/v1/speech/transcribe')
+    assert.equal(data.get('file').name, '现场.mp3')
+    return { code: 0, data: { id: 17, meeting_id: null, status: 'pending_review', raw_text: '说话人 1：开会。',
+      speaker_map_json: {}, raw_segments_json: [{ speaker: '说话人 1', text: '开会。', start_ms: 0, end_ms: 2000 }] } }
+  }
+  const html = await render('MeetingWorkbenchView', async (name, state) => {
+    if (name === 'MeetingWorkbenchView') {
+      view = state
+      state.meeting = { ...textMeeting }; state.latest = originalDoc; state.loading = false
+      state.editDocument()
+      await state.switchDocMode('audio')
+      assert.equal(state.canSaveDocument, false)
+    }
+    if (name === 'TranscriptInput') input = state
+    if (name === 'AudioProofreadPanel') {
+      // SSR 不挂载模板 ref，显式连接组件与工作台使用的同一组公开方法。
+      view.docAudio = { get ready() { return state.ready }, get hasFile() { return !!state.file },
+        get busy() { return state.processing }, draftProof: state.draftProof }
+      await state.select(new File(['声音'], '现场.mp3'), 2)
+      assert.equal(view.canSaveDocument, true)
+      state.names['说话人 1'] = '李航'
+      state.replaceNames()
+      proof = state.draftProof()
+      assert.equal(proof.raw_text, '李航：开会。')
+      const switchFile = input.switchMode('file')
+      assert.match(decision.value.message, /未保存/)
+      answer('cancel'); await switchFile
+      assert.equal(view.docSource.mode, 'audio')
+      const close = view.closeDocument()
+      answer('cancel'); await close
+      assert.equal(view.docEditor, true)
+      assert.deepEqual(view.docAudio.draftProof(), proof)
+      const switchText = input.switchMode('text')
+      answer('accept'); await switchText
+      assert.equal(view.docSource.mode, 'text')
+      assert.equal(view.docSource.text, originalDoc.raw_text)
+      assert.equal(view.docDirty, false)
+    }
+  })
+  assert.deepEqual(urls, ['/v1/speech/transcribe'])
+  assert.match(html, /<dialog[^>]*class="[^"]*\bwide\b[^"]*"/)
+  for (const label of ['粘贴文本', '上传文档', '上传录音', '保存新版原文', '逐段核听（1）', '替换到原文']) assert.ok(html.includes(label), label)
+  assert.match(html, /<audio[^>]*controls/)
+  assert.doesNotMatch(html, /存疑段落|查看\/重校原录音/)
+})
+
+test('编辑原文认领同一录音，覆盖取消保留草稿，确认后刷新纪要和原录音入口', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const source = { raw_text: '陈晨：会议改到周五。', speech_job_id: 17, speaker_map: { '说话人 1': '陈晨' }, uncertain_segments: [] }
+  const doc = { ...originalDoc, id: 6, version: 2, raw_text: source.raw_text, normalized_text: source.raw_text }
+  const saved = { status: 'saved', id: 3, document_id: 5, revision_no: 1, summary: '原摘要', summary_source_refs: [],
+    conclusions: [], pending_items: [], action_items: [], needs_regenerate: true }
+  const bodies = [], reads = []
+  respond = ({ url, data }) => {
+    if (url.endsWith('/documents')) {
+      bodies.push(JSON.parse(data))
+      return bodies.at(-1).confirm_overwrite ? { code: 0, data: doc } : { code: 40908, message: '已有保存的纪要，请确认修改原文' }
+    }
+    reads.push(url)
+    if (url.endsWith('/minutes')) return { code: 0, data: saved }
+    if (url.endsWith('/document')) return { code: 0, data: doc }
+    assert.equal(url, '/v1/meetings/2')
+    return { code: 0, data: { ...textMeeting, latest_speech_job_status: 'confirmed' } }
+  }
+  const html = await render('MeetingWorkbenchView', async (name, state) => {
+    if (name !== 'MeetingWorkbenchView') return
+    state.loading = false; state.meeting = { ...textMeeting }; state.latest = originalDoc
+    state.editDocument(); await state.switchDocMode('audio')
+    state.docAudio = { ready: true, hasFile: true, draftProof: () => source }
+    assert.equal(await state.saveDocument(), false)
+    assert.equal(state.requireConfirm, true)
+    const cancel = state.saveDocument()
+    assert.match(decision.value.message, /待重新生成/)
+    answer('cancel'); assert.equal(await cancel, false)
+    assert.equal(state.docEditor, true)
+    assert.equal(state.latest.id, 5)
+    assert.equal(bodies.length, 1)
+    const confirm = state.saveDocument()
+    answer('accept'); assert.equal(await confirm, true)
+    assert.equal(state.docEditor, false)
+    assert.equal(state.latest.id, 6)
+    assert.equal(state.minutes.document_id, 5)
+  })
+  assert.deepEqual(bodies, [false, true].map(confirm_overwrite => ({ ...source, confirm_overwrite })))
+  assert.deepEqual(reads.sort(), ['/v1/meetings/2', '/v1/meetings/2/document', '/v1/meetings/2/minutes'])
+  assert.match(html, /查看\/重校原录音/)
+  assert.match(html, /原文已改，待重新生成/)
 })
 
 test('会议工作台三个页签平级，只有项目进度包含比对面板', async () => {

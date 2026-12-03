@@ -8,12 +8,12 @@ from starlette.responses import FileResponse
 
 from app.api.routes import error_responses
 from app.core.errors import AppError, ok
-from app.models.projects import Project, ProjectReview, ProjectTask, SpeechJob
+from app.models.projects import Project, ProjectReview, ProjectTask
 from app.schemas.api import DocumentOut, Envelope
 from app.schemas.projects import (AllocationConfirm, AllocationsOut, ChangeOut, FactOut, Manual, Migrate, ProjectCreate,
     ProjectDetail, ProjectEdit, ProjectOut, RequestId, Resolve, ReviewOut, SpeechConfirm, SpeechOut, TaskOut)
 from app.services import allocation_service, project_changes, project_store, review_service, speech_service
-from app.services.meeting_service import meeting_row
+from app.services.meeting_service import meeting_jobs, meeting_row
 
 router = APIRouter(prefix="/api/v1", responses=error_responses)
 
@@ -41,7 +41,7 @@ async def upload_recording(request, meeting_id, file, request_id, duration_secon
 def jobs(request: Request, meeting_id: int):
     with request.app.state.db.read() as session:
         meeting_row(session, meeting_id)
-        rows = session.scalars(select(SpeechJob).filter_by(meeting_id=meeting_id).order_by(SpeechJob.id.desc()))
+        rows = session.scalars(meeting_jobs(meeting_id))
         return ok([speech_service.view(job) for job in rows])
 
 
