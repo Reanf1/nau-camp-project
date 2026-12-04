@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import MinutesItem
+from app.models import MeetingDocument, MinutesItem
 from app.models.projects import (
     MeetingSuggestionLease,
     MeetingDraftProject,
@@ -138,6 +138,7 @@ def suggest(db, config, mid, queue=None):
             projects.append(brief)
         context = dict(
             title=meeting.title,
+            transcript=session.scalar(select(MeetingDocument.normalized_text).filter_by(active_meeting_id=mid)) or "",
             items=[
                 dict(
                     id=i.id,

@@ -149,6 +149,83 @@ def test_model_new_project_requires_a_sourced_name(client, config, monkeypatch, 
     assert not data(client.get(PROJECTS))
 
 
+def test_opening_names_ground_separate_drafts_and_grouped_confirm(client, config, monkeypatch):
+    names = {"trace": "冷链运输温度追溯", "tank": "北区储罐壁厚复测"}
+    invented = "厂区自动采样升级"
+    raw = (
+        "顾朗：本场有两个独立项目，分别是冷链运输温度追溯和北区储罐壁厚复测。\n"
+        "任枫：会议决定温度追溯采用双探头记录。\n"
+        "林溯：会议决定温度追溯沿用批次号。\n"
+        "顾朗：我负责整理温度追溯的采集清单。\n"
+        "程安：我负责整理壁厚复测的测点清单。\n"
+        "许宁：我负责分发例会通知。"
+    )
+    # 标题和已替换的旧正文包含第三个名称，均不能为本版会议的建议背书。
+    mid = data(client.post(BASE, json={"title": invented, "meeting_datetime": "2027-05-04T14:10",
+                                      "raw_text": f"顾朗：先讨论{invented}。"}))["id"]
+    data(client.post(f"{BASE}/{mid}/documents", json={"raw_text": raw}))
+    saved = data(gen(client, mid))
+    cards = saved["conclusions"] + saved["action_items"]
+    assert len(cards) == 5
+    assert all(name not in item["content"] and all(name not in r["quote"] for r in item["source_refs"])
+               for name in names.values() for item in cards)
+
+    def model(ctx, _):
+        assert ctx["transcript"] == raw
+        rows = []
+        for item in ctx["items"]:
+            key = next((key for key, short in (("trace", "温度追溯"), ("tank", "壁厚复测"))
+                        if short in item["content"]), "other")
+            action = "create_task" if item["item_type"] == "action_item" else "create_conclusion"
+            rows.append(dict(minutes_item_id=item["id"], draft_key=key,
+                             proposed_new_project_name=names.get(key, invented), target_action=action))
+        return {"allocations": rows}
+
+    calls = cloud(monkeypatch, config, model)
+    result = suggest(client, mid)
+    rows = result["allocations"]
+    assert sorted(r["draft_key"] for r in rows if r["draft_key"]) == ["tank", "trace", "trace", "trace"]
+    assert all(r["proposed_new_project_name"] == names.get(r["draft_key"]) for r in rows)
+    unsupported, = [r for r in rows if "分发" in r["content"]]
+    assert (unsupported["draft_key"], unsupported["target_action"], unsupported["status"]) == (None, None, "unassigned")
+    assert len(calls) == 1 and not data(client.get(PROJECTS))
+
+    # 同组的结论和行动项都提交 assign_new，new_projects 中每组只声明一次。
+    body = dict(request_id=uid(), expected_minutes_revision=result["minutes_revision"],
+                expected_allocation_revision=result["allocation_revision"],
+                new_projects=[dict(draft_key=k, name=v) for k, v in names.items()],
+                allocations=[dict(minutes_item_id=r["minutes_item_id"], decision="assign_new",
+                                  draft_key=r["draft_key"], target_action=r["target_action"]) for r in rows if r["draft_key"]])
+    endpoint = f"{BASE}/{mid}/allocations:confirm"
+    written = data(client.post(endpoint, json=body))
+    assert data(client.post(endpoint, json=body)) == written
+    projects = data(client.get(PROJECTS))
+    assert sorted(p["name"] for p in projects) == sorted(names.values())
+    for p in projects:
+        expected = [r for r in rows if r["proposed_new_project_name"] == p["name"]]
+        assert {r["minutes_item_id"] for r in written["allocations"] if r["applied_project_id"] == p["id"]} == {
+            r["minutes_item_id"] for r in expected}
+        for group, field, action in (("tasks", "title", "create_task"), ("conclusions", "content", "create_conclusion")):
+            ledger = data(client.get(f"{PROJECTS}/{p['id']}/{group}"))
+            assert sorted(e[field] for e in ledger) == sorted(r["content"] for r in expected if r["target_action"] == action)
+
+
+def test_confirm_distinguishes_draft_keys_even_when_names_match(client):
+    existing = data(client.post(PROJECTS, json={"name": "Atlas"}))["id"]
+    mid, saved = minutes(client, "分组登记", "2027-05-05T09:00",
+                         "任枫：我负责整理测量记录。\n顾朗：会议决定采用双探头记录。")
+    task, = saved["action_items"]
+    conclusion, = saved["conclusions"]
+    body = dict(request_id=uid(), expected_minutes_revision=saved["revision_no"], expected_allocation_revision=0,
+                allocations=[dict(minutes_item_id=task["id"], decision="assign_new", draft_key="first"),
+                             dict(minutes_item_id=conclusion["id"], decision="assign_new", draft_key="second")],
+                new_projects=[dict(draft_key="first", name=" ATLAS "), dict(draft_key="second", name="atlas")])
+    result = data(client.post(f"{BASE}/{mid}/allocations:confirm", json=body))
+    assigned = {r["applied_project_id"] for r in result["allocations"]}
+    assert len(assigned) == 2 and existing not in assigned
+    assert {p["name"] for p in data(client.get(PROJECTS))} == {"Atlas", "ATLAS", "atlas"}
+
+
 def test_measurements_and_negation_are_grounded_without_industry_vocabulary():
     from app.services.datetime_parser import comparable, numbers_supported
     from app.services.transcript import loses_negation

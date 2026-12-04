@@ -52,14 +52,18 @@ export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec:
   const key = rec.draft_key, name = rec.proposed_new_project_name?.trim()
   if (!rec.project_id && !(key && name)) return false
   const action = rec.target_action ?? defaultAction(row)
+  if (!rec.project_id && action !== defaultAction(row)) return false
   const id = action === 'update_task' ? rec.target_task_id : action === 'update_conclusion' ? rec.target_conclusion_id : null
   if (isUpdate(action) && (!id || !(action === 'update_task' ? items?.tasks : items?.conclusions)?.some(item => item.id === id))) return false
   draft.projectId = rec.project_id ?? undefined
-  draft.decision = draft.projectId ? 'assign_existing' : 'assign_new'
+  draft.decision = 'assign_existing'
   draft.newProject = undefined
   if (!draft.projectId && key && name) {
-    // 同组表单共享同一个项目草稿，在任一行改名都会更新整组。
-    if (!groups.has(key)) groups.set(key, { draft_key: key, name })
+    // 只有第一条编辑项目名，其余事项通过同一草稿引用跟随改名。
+    if (!groups.has(key)) {
+      groups.set(key, { draft_key: key, name })
+      draft.decision = 'assign_new'
+    }
     draft.newProject = groups.get(key)
   }
   chooseTarget(draft, row, action, id ?? undefined, items, rec.proposed_payload)
@@ -70,10 +74,11 @@ export function buildAllocations(data: AllocationsOut, choices: Record<number, A
   const allocations = ids.map((id): Assignment => {
     const d = choices[id], entry: Assignment = { minutes_item_id: id, decision: d.decision }
     if (d.decision === 'unassign') return entry
-    if (d.decision === 'assign_new' && d.newProject) {
+    if (d.newProject) {
       const name = d.newProject.name.trim()
       if (!name) throw new Error('请填写新项目名称')
       newProjects.set(d.newProject.draft_key, { ...d.newProject, name })
+      entry.decision = 'assign_new'
       entry.draft_key = d.newProject.draft_key
     } else if (d.projectId) entry.project_id = d.projectId
     else throw new Error('请先为事项选择目标项目')

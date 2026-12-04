@@ -182,12 +182,12 @@ test('任务和结论维护按条目地址提交修改字段，手工新增的�
   ])
 })
 
-test('物流排期的同组新项目可以直接改名，脱组独立，失败重试保留人工编辑', async () => {
-  const rows = ['北线增加夜间班次', '冷链车提前半小时到仓', '复查南线装车顺序'].map((content, i) =>
+test('同组 AI 建议共用一份名称，手动加入的事项一起确认，失败重试沿用原请求', async () => {
+  const rows = ['北线增加夜间班次', '冷链车提前半小时到仓', '复查南线装车顺序', '核对周转箱余量'].map((content, i) =>
     ({ minutes_item_id: i + 1, item_type: 'conclusion', content, source_refs: [] }))
   const rec = { draft_key: 'night', proposed_new_project_name: '夜间调度', project_id: null, target_action: 'create_conclusion',
     proposed_payload: { note: '周三开始执行' } }
-  const proposed = rows.map(row => ({ ...row, suggestion: rec }))
+  const proposed = rows.map((row, i) => ({ ...row, suggestion: i < 3 ? rec : null }))
   const result = allocations => ({ minutes_revision: 1, allocation_revision: 3, allocations })
   const submissions = []
   respond = ({ url, method, data }) => {
@@ -198,7 +198,7 @@ test('物流排期的同组新项目可以直接改名，脱组独立，失败�
       submissions.push(JSON.parse(data))
       return submissions.length === 1 ? { code: 50301, message: '稍后重试' } : { code: 0, data: result(rows) }
     }
-    assert.equal(method, 'get')
+    assert.equal(method, 'get'); assert.equal(url, '/v1/projects')
     return { code: 0, data: [] }
   }
   let panel
@@ -207,22 +207,104 @@ test('物流排期的同组新项目可以直接改名，脱组独立，失败�
     panel = state
     await state.load(true)
     assert.deepEqual(state.changed, [1, 2, 3])
+    assert.deepEqual(rows.map(r => state.choices[r.minutes_item_id].decision), ['assign_new', 'assign_existing', 'assign_existing', 'unassign'])
     state.changeDecision(rows[2], 'unassign')
     state.choices[1].newProject.name = '北区夜班调度'
     assert.equal(state.choices[2].newProject.name, '北区夜班调度')
     assert.equal(state.choices[3].newProject, undefined)
     assert.deepEqual([...state.suggested], [1, 2])
+    state.changeDecision(rows[3], 'assign_existing')
+    assert.ok(state.projectOptions.some(o => o.value === 'night' && o.label === '北区夜班调度（待新建）'))
+    await state.selectProject(rows[3], 'night')
     state.choices[1].fields.note = '周五首发'
     assert.deepEqual(state.writeOptions(rows[0], state.choices[1]).map(o => o.label), ['新建结论'])
   }, { meetingId: 2 })
   assert.match(html, /新项目名称<input[^>]*value="北区夜班调度"/)
+  assert.equal(html.match(/新项目名称<input/g).length, 1)
+  assert.equal(html.match(/<span>北区夜班调度（待新建）<\/span>/g).length, 2)
+  assert.equal(html.match(/已填入 AI 建议/g).length, 2)
   assert.doesNotMatch(html, /readonly|建议同组事项归入|采用归属建议|创建并归入|目标任务|目标结论/)
   await panel.confirm(); assert.ok(panel.error)
   assert.equal(panel.choices[1].fields.note, '周五首发')
   await panel.confirm(); assert.deepEqual(panel.changed, [])
   assert.equal(submissions.length, 2); assert.deepEqual(submissions[0], submissions[1])
   assert.deepEqual(submissions[0].new_projects, [{ draft_key: 'night', name: '北区夜班调度' }])
-  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['周五首发', '周三开始执行'])
+  assert.deepEqual(submissions[0].allocations.map(a => [a.minutes_item_id, a.decision, a.draft_key, a.project_id]),
+    [1, 2, 4].map(id => [id, 'assign_new', 'night', undefined]))
+  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['周五首发', '周三开始执行', undefined])
+})
+
+test('手动新建留在本页，共用草稿按事项顺序接棒，移除最后一个引用即取消新建', async () => {
+  const rows = [9, 5, 2, 7].map(id => ({ minutes_item_id: id, item_type: 'action_item', content: '复查仓位 ' + id, source_refs: [] }))
+  const calls = []
+  respond = ({ method, url }) => { calls.push([method, url]); return { code: 0, data: url.endsWith('/allocations') ? { allocations: rows } : [] } }
+  await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    s.changeDecision(rows[0], 'assign_new')
+    const key = s.choices[9].newProject.draft_key
+    assert.equal(s.projectOptions.at(-1).label, '未命名新项目（待新建）')
+    s.choices[9].newProject.name = '仓位复查'
+    for (const row of [rows[2], rows[1]]) {
+      s.changeDecision(row, 'assign_existing'); await s.selectProject(row, key)
+      assert.deepEqual(s.writeOptions(row, s.choices[row.minutes_item_id]).map(o => o.label), ['新建任务'])
+    }
+    s.choices[5].fields.owner = '陈工'
+    s.changeDecision(rows[3], 'assign_new')
+    const other = s.choices[7].newProject.draft_key
+    assert.notEqual(key, other)
+    s.changeDecision(rows[0], 'assign_existing'); await s.selectProject(rows[0], other)
+    assert.equal(s.choices[5].decision, 'assign_new'); assert.equal(s.choices[5].fields.owner, '陈工')
+    s.choices[5].newProject.name = '新仓位复查'
+    assert.equal(s.choices[2].newProject.name, '新仓位复查')
+    s.changeDecision(rows[1], 'unassign'); assert.equal(s.choices[2].decision, 'assign_new')
+    s.changeDecision(rows[2], 'unassign'); assert.ok(!s.projectOptions.some(o => o.value === key))
+    assert.deepEqual(s.changed, [9, 7])
+    for (const row of [rows[0], rows[3]]) s.changeDecision(row, 'unassign')
+    assert.equal(s.newProjects.size, 0); assert.deepEqual(s.changed, [])
+  }, { meetingId: 2 })
+  assert.deepEqual(calls, [['get', '/v1/projects'], ['get', '/v1/meetings/2/allocations']])
+})
+
+test('待新建项目空名、与已有项目或另一份草稿重名时只报一次，并聚焦名称字段', async () => {
+  const rows = [12, 14].map(id => ({ minutes_item_id: id, item_type: 'conclusion', content: '完成交付', source_refs: [] }))
+  const requests = []
+  respond = ({ method, url }) => { requests.push(method); return { code: 0, data: url.endsWith('/allocations') ? { allocations: rows } : [{ id: 8, name: '  Local Service  ' }] } }
+  const html = await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    const focus = []
+    s.form = { querySelector: selector => ({ querySelector: () => ({ focus: () => focus.push(selector) }), scrollIntoView() {} }) }
+    s.changeDecision(rows[0], 'assign_new')
+    assert.equal(await s.confirm(), false); assert.match(s.projectIssue.text, /请填写新项目名称/)
+    s.choices[12].newProject.name = 'local SERVICE  '
+    assert.match(s.projectIssue.text, /归入已有项目/); assert.equal(await s.confirm(), false)
+    s.choices[12].newProject.name = 'Pump A'
+    s.changeDecision(rows[1], 'assign_new')
+    s.choices[14].newProject.name = ' pump a '; s.editingName = 14
+    assert.equal(await s.confirm(), false); assert.equal(s.error, '')
+    assert.deepEqual(focus, [12, 12, 14].map(id => '[data-project-for="' + id + '"]'))
+    assert.ok(s.projectOptions.some(o => o.value === 8))
+  }, { meetingId: 2 })
+  assert.equal(html.match(/role="alert"/g).length, 1); assert.match(html, /aria-invalid="true"/)
+  assert.deepEqual(requests, ['get', 'get'])
+})
+
+test('项目弹窗拦截空名和其他项目的同名，编辑当前项目可保留自己的名称', async () => {
+  const own = { id: 3, name: 'Station B', description: '复查' }, other = { id: 4, name: ' Station A ' }
+  const writes = []
+  respond = ({ method, url }) => { writes.push([method, url]); return { code: 0, data: own } }
+  for (const project of [undefined, own]) {
+    const html = await render('ProjectEditDialog', async (name, s) => {
+      if (name !== 'ProjectEditDialog') return
+      s.name = ' '; assert.equal(await s.save(), false); assert.match(s.nameError, /请填写项目名称/)
+      if (project) { s.name = 'STATION B'; assert.equal(await s.save(), true) }
+      s.name = ' station A  '; assert.equal(await s.save(), false)
+    }, { project, projects: [other, own] })
+    assert.equal(html.match(/已有同名项目，请修改名称或直接使用已有项目/g).length, 1)
+    assert.match(html, /<button class="primary" disabled>/)
+  }
+  assert.deepEqual(writes, [['patch', '/v1/projects/3']])
 })
 
 test('从项目详情关联已有会议，移除时先确认，再重新读取任务与结论', async () => {
@@ -445,12 +527,12 @@ test('事项漏选项目时按顺序定位，保留草稿，只有读取失败�
       querySelector: () => ({ focus() { focused = selector } }), scrollIntoView() { centered = selector },
     } } }
     await s.confirm()
-    assert.equal(s.missingProject, 3); assert.equal(focused, '[data-project-for="3"]'); assert.equal(centered, focused)
+    assert.equal(s.projectIssue.id, 3); assert.equal(focused, '[data-project-for="3"]'); assert.equal(centered, focused)
   }, { meetingId: 2 })
   assert.match(html, /aria-invalid="true" aria-describedby="project-error-3"/)
   assert.match(html, /请为这条事项选择目标项目/); assert.doesNotMatch(html, /重新读取归属/)
   await form.selectProject(rows[0], 12); await form.confirm()
-  assert.equal(form.missingProject, 7)
+  assert.equal(form.projectIssue.id, 7)
   await form.selectProject(rows[1], 12); await form.confirm()
   assert.equal(form.reloadNeeded, true); assert.deepEqual(form.changed, [3, 7])
 })

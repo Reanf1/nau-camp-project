@@ -2,6 +2,9 @@ import type { InjectionKey, Ref as VueRef } from 'vue'
 import type { Ref } from '../types/stage1'
 import type { ProjectRef } from '../types/stage2'
 
+// 项目名称保留用户的原写法，比较时统一忽略首尾空白和大小写。
+export const projectNameKey = (name: string) => name.trim().toLowerCase()
+
 // 仅会议工作台提供原文侧栏。项目详情里的出处仍使用可分享的历史原文链接。
 export const projectSourcePane: InjectionKey<{
   meetingId: number

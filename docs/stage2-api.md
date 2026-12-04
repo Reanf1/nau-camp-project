@@ -121,13 +121,13 @@
 | POST /meetings/{meeting_id}/allocations:suggest | 可选查询参数 background | BackgroundTaskOut 或 AllocationsOut，本次建议及原有生效条目 |
 | POST /meetings/{meeting_id}/allocations:confirm | AllocationConfirm | AllocationsOut，已提交的台账结果 |
 
-已有匹配项目时优先推荐该项目。即使项目库为空，也只有原文明示了有名称和清晰工作边界的独立项目或专项工作，才建议按原文名称新建，同组事项共享 draft_key。闲聊、单次通知和归属不明确的事项留空。
+已有匹配项目时优先推荐该项目。即使项目库为空，也只有原文明示了有名称和清晰工作边界的独立项目或专项工作，才建议按原文名称新建。不同的新项目各用一个 draft_key，同一项目的结论和行动项共用同一键和全称。闲聊、单次通知和归属不明确的事项留空。
 
-模型输入包括每条正式行动项、正式结论、对应引文，以及所有有效项目的有效任务和结论。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。更新须传对应目标 ID 和至少一个有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
+模型输入包括本场会议的生效原文全文、正式行动项和结论及其引文，以及所有有效项目的有效任务和结论。服务端逐组在事项内容、引文和本场生效原文中查证建议的项目全称。全称只在开场出现、后续用简称时也可通过。仅在会议标题出现或完全缺少依据的名称会清空，该组事项显示为暂不归属。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。更新须传对应目标 ID 和至少一个有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
 
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
-确认仅提交这次编辑的行，带上列表返回的两个版本。assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同一会议复用 draft_key 会找到同一项目。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
+确认仅提交这次编辑的行，带上列表返回的两个版本。assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。人工确认允许同名项目，名称会去除首尾空格。不同键即使名称相同或仅大小写不同也分别建项，与已有项目重名时也按新项目处理。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
 
 ```json
 {

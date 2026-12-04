@@ -121,10 +121,10 @@ ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
 前后端测试均使用 `/tmp` 隔离数据库，并已配合真实浏览器逐屏回归验证（覆盖分钟级时间选择器、一步归属与侧边原文高亮、跨会议结论推进任务、时间截断进度、4 页签项目台账、撤回明细与 SQLite / MySQL 8.0 自动迁移）。
 
 ```bash
-# 后端全量测试（249 项）
+# 后端全量测试（251 项）
 cd backend && .venv/bin/python -m pytest -q
 
-# 前端类型检查、构建与单测（62 项）
+# 前端类型检查、构建与单测（65 项）
 cd frontend && npm run type-check && npm run build && node --test tests/*.test.mjs
 ```
 
@@ -134,8 +134,8 @@ cd frontend && npm run type-check && npm run build && node --test tests/*.test.m
 
 ```text
 nau-camp-project/
-├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 249 项 pytest
-├── frontend/                 # Vue 3 + TypeScript 前端工作台与 62 项单测
+├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 251 项 pytest
+├── frontend/                 # Vue 3 + TypeScript 前端工作台与 65 项单测
 ├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–005）
 ├── samples/                  # 3 份脱敏 UTF-8 .txt 测试样例与说明
 ├── docs/

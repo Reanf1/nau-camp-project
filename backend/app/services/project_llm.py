@@ -101,7 +101,7 @@ def suggest(db, config, rid, context):
     def verify(result):
         if sorted(r.minutes_item_id for r in result.allocations) != sorted(items):
             raise ValueError("每条正式事项应恰好出现一次")
-        # 同一新项目可来自多条事项，名称至少在该组一处引文中有据可查。
+        # 项目全称可能仅在开场出现，后续事项只用简称。每组核对一次全称。
         draft_names = {}
         draft_evidence = {}
         for r in result.allocations:
@@ -112,7 +112,11 @@ def suggest(db, config, rid, context):
                 ):
                     raise ValueError("同一 draft_key 的新项目名称必须一致")
                 source = items[r.minutes_item_id]
-                draft_evidence.setdefault(r.draft_key, []).extend(source["quotes"] or [source["content"]])
+                draft_evidence.setdefault(r.draft_key, []).extend([source["content"], *source["quotes"]])
+        sourced_drafts = {
+            key for key, name in draft_names.items()
+            if name and mentions(name, [*draft_evidence[key], context["transcript"]])
+        }
         for index, r in enumerate(result.allocations):
             item = items[r.minutes_item_id]
             project = projects.get(r.project_id)
@@ -125,7 +129,7 @@ def suggest(db, config, rid, context):
                     r.proposed_new_project_name.casefold() == p["name"].casefold() for p in projects.values()
                 ):
                     raise ValueError(f"事项 {r.minutes_item_id} 推荐的新项目已存在，请核对已有项目编号")
-                if not mentions(r.proposed_new_project_name, draft_evidence[r.draft_key]):
+                if r.draft_key not in sourced_drafts:
                     result.allocations[index] = AllocationSuggestion(minutes_item_id=r.minutes_item_id)
                     continue
             if not project and not r.draft_key:
@@ -162,7 +166,9 @@ def suggest(db, config, rid, context):
         "逐条阅读正式事项及引文，优先按工作目标、范围和交付内容的语义匹配已有项目及其条目。"
         "项目名称措辞不同也可能是同一项工作；共同词语本身不能证明归属。"
         "当前项目为空或无匹配时，原文明示有清晰工作边界和名称的独立项目或专项工作，就推荐按原文名称新建。"
-        "同一新项目复用 draft_key。禁止编造项目名或用会议标题兜底。"
+        "结合 transcript 中的完整讨论和各事项引文，把简称对应到正文中的项目全称，逐项判断工作内容是否属于该项目。"
+        "一场会议明确提出多个独立新项目时，为各项目分别推荐不同的 draft_key，"
+        "同一项目的全部行动项与结论共用同一 draft_key 和项目全称。禁止编造项目名或用会议标题兜底。"
         "泛泛交流、单次行政通知、证据不足或多个项目无法区分时暂不归属，留空所有项目、目标和修改字段。"
         "行动项可新建或更新任务，结论可新建或更新结论，也可推进已有任务。"
         "仅在证据明确表明目标任务整体完成时更新为 done。仅修改本场会议有依据的字段。任务字段："
