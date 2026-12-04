@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.core.errors import register_handlers
 from app.core.trace import TraceMiddleware
 from app.db.session import Database
+from app.services.background import TaskQueue
 
 
 def create_app(settings: Settings | None = None):
@@ -19,10 +20,13 @@ def create_app(settings: Settings | None = None):
         db = Database(config.database_url)
         application.state.settings = config
         application.state.db = db
+        queue = application.state.queue = TaskQueue(db, config)
         try:
             db.migrate()
+            queue.recover()
             yield
         finally:
+            queue.pool.shutdown(wait=True)
             db.engine.dispose()
 
     application = FastAPI(title="可回查原文的会议纪要", version="1.0.0", lifespan=lifespan)

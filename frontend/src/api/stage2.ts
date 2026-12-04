@@ -1,6 +1,6 @@
 import { get, request } from './client'
 import type { Document } from '../types/stage1'
-import type { AllocationConfirm, AllocationsOut, ConclusionOut, ConclusionPayload, EventOut, ProjectCreate,
+import type { BackgroundTaskDetail, BackgroundTaskOut, BackgroundTasksOut, TaskResults, StaleResolution, TaskEdit, ConclusionEdit, AllocationConfirm, AllocationsOut, ConclusionOut, ConclusionPayload, EventOut, ProjectCreate,
   ProjectDetail, ProjectEdit, ProjectOut, ProjectProgress, SpeechConfirm, SpeechOut, TaskOut, TaskPayload } from '../types/stage2'
 
 const project = (id: number) => '/v1/projects/' + id
@@ -15,10 +15,10 @@ export const deleteProject = (id: number) => request<ProjectOut>({ method: 'DELE
 export const getTasks = (id: number) => get<TaskOut[]>(project(id) + '/tasks')
 export const getConclusions = (id: number) => get<ConclusionOut[]>(project(id) + '/conclusions')
 export const createTask = (pid: number, data: TaskPayload) => post<TaskOut>(project(pid) + '/tasks', data)
-export const editTask = (pid: number, id: number, data: TaskPayload) => request<TaskOut>({ method: 'PATCH', url: project(pid) + '/tasks/' + id, data })
+export const editTask = (pid: number, id: number, data: TaskEdit) => request<TaskOut>({ method: 'PATCH', url: project(pid) + '/tasks/' + id, data })
 export const deleteTask = (pid: number, id: number) => request<TaskOut>({ method: 'DELETE', url: project(pid) + '/tasks/' + id })
 export const createConclusion = (pid: number, data: ConclusionPayload) => post<ConclusionOut>(project(pid) + '/conclusions', data)
-export const editConclusion = (pid: number, id: number, data: ConclusionPayload) => request<ConclusionOut>({ method: 'PATCH', url: project(pid) + '/conclusions/' + id, data })
+export const editConclusion = (pid: number, id: number, data: ConclusionEdit) => request<ConclusionOut>({ method: 'PATCH', url: project(pid) + '/conclusions/' + id, data })
 export const deleteConclusion = (pid: number, id: number) => request<ConclusionOut>({ method: 'DELETE', url: project(pid) + '/conclusions/' + id })
 export const linkMeeting = (pid: number, meeting_id: number) => post<ProjectDetail>(project(pid) + '/meetings', { meeting_id })
 export const unlinkMeeting = (pid: number, mid: number) => request<ProjectDetail>({ method: 'DELETE', url: project(pid) + '/meetings/' + mid })
@@ -28,17 +28,21 @@ export const getConclusionHistory = (id: number) => get<EventOut[]>('/v1/conclus
 export const getProjectProgress = (mid: number, project_id?: number) =>
   request<ProjectProgress>({ url: meeting(mid) + '/project-progress', params: { project_id } })
 export const getAllocations = (mid: number) => get<AllocationsOut>(meeting(mid) + '/allocations')
-export const suggestAllocations = (mid: number) => post<AllocationsOut>(meeting(mid) + '/allocations:suggest')
+export const listBackgroundTasks = () => get<BackgroundTasksOut>('/v1/background-tasks')
+export const getBackgroundTask = <K extends keyof TaskResults>(id: number) => get<BackgroundTaskDetail<K>>('/v1/background-tasks/' + id)
+const enqueue = (url: string, data?: FormData) => request<BackgroundTaskOut>({ method: 'POST', url, data, params: { background: true }, timeout: 120_000 })
+export const resolveStaleItem = (pid: number, data: StaleResolution) => post<ProjectDetail>(project(pid) + '/stale-items:resolve', data)
+export const suggestAllocations = (mid: number) => enqueue(meeting(mid) + '/allocations:suggest')
 export const confirmAllocations = (mid: number, data: AllocationConfirm) => post<AllocationsOut>(meeting(mid) + '/allocations:confirm', data)
 export const listJobs = (mid: number) => get<SpeechOut[]>(meeting(mid) + '/audio/jobs')
 export const getJob = (jid: number) => get<SpeechOut>('/v1/speech/jobs/' + jid)
 export const audioUrl = (jid: number) => '/api/v1/speech/jobs/' + jid + '/audio'
-export const retryJob = (jid: number) => post<SpeechOut>('/v1/speech/jobs/' + jid + ':transcribe')
+export const retryJob = (jid: number) => enqueue('/v1/speech/jobs/' + jid + ':transcribe')
 export const confirmJob = (mid: number, jid: number, data: SpeechConfirm) => post<Document>(meeting(mid) + '/audio/' + jid + ':confirm', data)
 export function uploadAudio(mid: number | undefined, file: File, requestId: string, duration?: number) {
   const data = new FormData()
   data.append('file', file)
   data.append('request_id', requestId)
   if (duration !== undefined) data.append('duration_seconds', String(duration))
-  return post<SpeechOut>(mid === undefined ? '/v1/speech/transcribe' : meeting(mid) + '/audio', data)
+  return enqueue(mid === undefined ? '/v1/speech/transcribe' : meeting(mid) + '/audio', data)
 }

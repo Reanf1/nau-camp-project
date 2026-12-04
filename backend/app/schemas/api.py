@@ -283,6 +283,7 @@ class ProjectItemSync(Out):
 
 
 class MeetingOut(Timed, MeetingTime):
+    has_minutes: bool = False
     projects: list[LinkedProjectSummary] = Field(default_factory=list)
     has_active_document: bool = False
     latest_speech_job_status: str | None = None
@@ -342,7 +343,16 @@ class ItemOut(Timed):
     is_manually_edited: bool
 
 
+class DateChangeWarning(Out):
+    item_id: int
+    content: str
+    due_date_raw: str
+    current_due_display: str | None
+    suggested_due_display: str
+
+
 class MinutesOut(Timed):
+    date_change_warnings: list[DateChangeWarning]
     id: int
     meeting_id: int
     document_id: int | None

@@ -11,6 +11,7 @@ from app.models import AuditLog, Meeting, MeetingDocument, MeetingSegment, Minut
 from app.models.projects import MeetingProject, Project, SpeechJob
 from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
 from .project_cleanup import remove_meeting
+from . import date_warnings
 from .project_store import project_row
 from .transcript import NON_SPEAKER, Slice, prepare, prepare_proof
 
@@ -106,9 +107,12 @@ def meeting_out(session, meeting, include_candidates=True):
     if not include_candidates:
         links = links.where(MeetingProject.relation_source == "confirmed")
     out = MeetingOut.model_validate(meeting)
+    has_doc = select(MeetingDocument.id).filter_by(active_meeting_id=meeting.id).exists()
+    has_minutes = select(Minutes.id).filter_by(meeting_id=meeting.id).where(
+        or_(Minutes.document_id.is_not(None), (Minutes.status == "generating") & (Minutes.lease_expires_at > utcnow()))
+    ).exists()
+    out.has_active_document, out.has_minutes = session.execute(select(has_doc, has_minutes)).one()
     out.projects = [LinkedProjectSummary(**row) for row in session.execute(links).mappings()]
-    out.has_active_document = session.scalar(select(MeetingDocument.id).where(
-        MeetingDocument.active_meeting_id == meeting.id)) is not None
     job = latest_job(session, meeting.id)
     out.latest_speech_job_status = job.status if job else None
     if job and job.status == "transcribing" and job.lease_expires_at <= utcnow():
@@ -172,6 +176,8 @@ def edit(db, mid, body):
         before = meeting_out(session, meeting).model_dump(mode="json")
         for key, value in body.model_dump(exclude_unset=True, exclude={"meeting_datetime"}).items():
             setattr(meeting, key, distinct_names(value) if key == "participants" else value)
+        if row and row.document_id and before["meeting_date"] != meeting.meeting_date.isoformat():
+            date_warnings.refresh(session, row.id, meeting.meeting_date)
         if row and row.status == "generating":
             # 租约已过期，旧模型结果使用了编辑前的元数据。
             row.status = "saved" if row.document_id else "failed"

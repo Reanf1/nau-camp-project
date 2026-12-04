@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { newRequestId } from '../utils/requestId'
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, errorText } from '../api/client'
 import { getDocument } from '../api/stage1'
-import { audioUrl, confirmJob, getJob, listJobs, retryJob, uploadAudio } from '../api/stage2'
+import { audioUrl, confirmJob, getBackgroundTask, getJob, listJobs, retryJob, uploadAudio } from '../api/stage2'
 import type { Document } from '../types/stage1'
-import type { SpeechOut, SpeechTurn } from '../types/stage2'
+import type { BackgroundTaskOut, SpeechOut, SpeechTurn } from '../types/stage2'
 import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, speechLabels, timeLabel } from '../utils/audio'
 import { limitsKey } from '../utils/transcript'
+import { taskFailure, useBackgroundTask } from '../utils/backgroundTasks'
 import { ask } from '../utils/decisions'
 import AudioFileInput from './AudioFileInput.vue'
 
-const props = defineProps<{ meetingId?: number; latest?: Document }>()
+const props = defineProps<{ meetingId?: number; latest?: Document; taskId?: number }>()
 const limits = inject(limitsKey)
+const tracker = useBackgroundTask('speech_transcribe', props.meetingId)
+const tracking = ref(false), historical = ref(false)
+let openedTask: number | undefined
 const draftMode = props.meetingId === undefined
 const emit = defineEmits<{ confirmed: [document: Document]; status: [status: SpeechOut['status']] }>()
 const job = ref<SpeechOut>(), finalText = ref(''), savedUncertain = ref<number[]>([]), names = ref<Record<string, string>>({})
@@ -37,24 +41,68 @@ function sync(value: SpeechOut, document?: Document) {
   names.value = { ...Object.fromEntries(detected.value.map(label => [label, ''])), ...state.map }
   applied.value = state.map; savedUncertain.value = state.uncertain; manual.value = false
   baseline.value = signature.value
-  emit('status', value.status)
+  if (!historical.value) emit('status', value.status)
   window.clearTimeout(timer)
   if (waiting.value) timer = window.setTimeout(load, 4000)
+}
+async function followTask(task: number | BackgroundTaskOut) {
+  tracking.value = true
+  try {
+    const result = await tracker.follow(task)
+    if (!result || !alive) return
+    retryId.value = result.id
+    // 任务快照不会随人工校对改变，重开时以当前录音及其已确认的文档为准。
+    const fresh = await getJob(result.id)
+    const did = fresh.confirmed_document_id
+    const doc = did && props.meetingId && did !== props.latest?.id ? await getDocument(props.meetingId, did) : props.latest
+    sync(fresh, doc)
+    tracker.forget(typeof task === 'number' ? task : task.id)
+  } catch (cause) {
+    if (alive && retryId.value) {
+      try { sync(await getJob(retryId.value)) } catch { /* 保留原任务错误及可重试的录音编号。 */ }
+    }
+    throw cause
+  } finally { tracking.value = false }
 }
 async function load() {
   const jid = retryId.value
   loading.value = true; error.value = ''
   try {
-    const latest = props.meetingId !== undefined ? (await listJobs(props.meetingId))[0] : jid ? await getJob(jid) : undefined
+    const latestJob = props.meetingId !== undefined ? (await listJobs(props.meetingId))[0] : jid ? await getJob(jid) : undefined
+    let latest = latestJob
+    const taskId = props.taskId || tracker.pending()
+    if (taskId && props.meetingId) {
+      openedTask = taskId
+      const receipt = await getBackgroundTask(taskId)
+      if (receipt.task_type !== 'speech_transcribe' || receipt.meeting_id !== props.meetingId || !receipt.speech_job_id) {
+        throw new Error('这项任务与本场录音不匹配，请从任务队列重新打开。')
+      }
+      if (receipt.speech_job_id !== latestJob?.id) latest = await getJob(receipt.speech_job_id)
+      if (receipt.status === 'failed') error.value = taskFailure(receipt)
+    }
+    historical.value = !!latestJob && !!latest && latestJob.id !== latest.id
     if (latest && (!draftMode || retryId.value === jid)) {
       const did = latest.confirmed_document_id
       const doc = did && props.meetingId && did !== props.latest?.id ? await getDocument(props.meetingId, did) : props.latest
-      sync(latest, doc)
+      if (taskId && (latest.status === 'uploaded' || latest.status === 'transcribing')) {
+        retryId.value = latest.id
+        loading.value = false
+        await followTask(taskId)
+      } else {
+        sync(latest, doc)
+        if (taskId) tracker.forget(taskId)
+      }
     }
   } catch (cause) { error.value = errorText(cause) }
   finally { loading.value = false }
 }
 onMounted(() => { if (!draftMode) void load() })
+watch([() => props.taskId || tracker.pending(), loading, tracking, busy], ([id, reading, following, submitting]) => {
+  if (props.meetingId && id && id !== openedTask && !reading && !following && !submitting && !dirty.value) {
+    openedTask = id
+    void load()
+  }
+})
 async function select(value: File | null, seconds?: number) {
   window.clearTimeout(timer)
   clearSegment()
@@ -63,18 +111,29 @@ async function select(value: File | null, seconds?: number) {
   if (draftMode && value) await transcribe()
 }
 async function transcribe() {
-  if (busy.value) return
+  if (busy.value || tracking.value) return
   busy.value = true; error.value = ''; message.value = ''
   try {
     const jid = retryId.value ?? job.value?.id
     const result = jid ? await retryJob(jid) : file.value && await uploadAudio(props.meetingId, file.value, requestId.value, duration.value)
-    if (result) { retryId.value = result.id; sync(result) }
+    if (result) {
+      openedTask = props.taskId || result.id
+      retryId.value = result.speech_job_id ?? undefined
+      busy.value = false
+      emit('status', 'transcribing')
+      await followTask(result)
+    }
   } catch (cause) {
     const data = cause instanceof ApiError ? cause.data : null
     if (data && typeof data === 'object' && 'job_id' in data && typeof data.job_id === 'number') {
       // 即使读取任务详情失败，重试仍沿用已上传的录音。
       retryId.value = data.job_id
       try { sync(await getJob(data.job_id)) } catch { /* 保留原转写错误供重试。 */ }
+    }
+    if (cause instanceof ApiError && cause.code === 42200) {
+      file.value = null
+      error.value = '录音文件无法读取或已损坏，请重新选择有效的录音文件。'
+      return
     }
     error.value = draftMode && cause instanceof ApiError && cause.code === 50202 && retryId.value
       ? '转写未完成，已保留录音，可重试转写。' : errorText(cause)
@@ -157,7 +216,7 @@ function draftProof() {
   if (body) return { speech_job_id: job.value.id, raw_text: body.final_text, speaker_map: body.speaker_map, uncertain_segments: body.uncertain_segments }
 }
 async function confirm() {
-  if (!props.meetingId || !job.value || busy.value || !finalText.value.trim()) return false
+  if (historical.value || !props.meetingId || !job.value || busy.value || !finalText.value.trim()) return false
   busy.value = true; error.value = ''; message.value = ''
   try {
     const body = proof()
@@ -179,29 +238,31 @@ async function confirm() {
   } catch (cause) { error.value = errorText(cause); return false }
   finally { busy.value = false }
 }
-const ready = computed(() => job.value?.status === 'pending_review' && !!finalText.value.trim())
+const ready = computed(() => !tracking.value && job.value?.status === 'pending_review' && !!finalText.value.trim())
 const processing = computed(() => busy.value || reading.value || loading.value)
 defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.value), draftProof, save: confirm })
 </script>
 <template>
   <section :class="draftMode ? 'audio-draft' : 'editor-section'">
+    <p v-if="historical" class="notice amber">这是该任务对应的历史录音，可在此回听及查看原文。</p>
     <p v-if="job && !draftMode" class="tag">{{ speechLabels[job.status] }}</p>
     <p v-if="message" role="status" class="notice success">{{ message }}</p>
     <p v-if="loading" class="meta">正在读取录音…</p>
-    <fieldset :disabled="busy || loading">
+    <fieldset :disabled="busy || loading || tracking">
       <AudioFileInput v-if="draftMode || (!loading && !job)" @select="select" @reading="reading = $event" />
-      <p v-if="busy && draftMode" class="meta upload-status" role="status">正在上传并转写录音…</p>
+      <p v-if="busy && draftMode" class="meta upload-status" role="status">正在上传录音…</p>
+      <p v-if="tracking" class="notice" role="status">录音转写 · {{ tracker.progress.value || '排队中' }}</p>
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>
-      <button v-if="!job && (retryId || file) && (!draftMode || error)" :disabled="reading" @click="transcribe">
+      <button v-if="!tracking && !job && (retryId || file) && (!draftMode || error)" :disabled="reading" @click="transcribe">
         {{ retryId ? '重试转写' : '上传并转写' }}</button>
       <button v-if="error && !draftMode && !job && !file && !retryId" @click="load">重新读取录音</button>
       <template v-if="job">
         <p v-if="!draftMode" class="meta">{{ job.original_name }}</p>
         <audio ref="player" controls preload="metadata" :src="audioUrl(job.id)" @timeupdate="timeupdate"
           @seeking="seeking" @play="playing" @pause="player?.paused && clearSegment()" @ended="clearSegment" />
-        <p v-if="waiting" role="status" class="notice amber">录音等待转写完成，状态将自动更新。 <button @click="transcribe">尝试转写</button></p>
+        <p v-if="waiting" role="status" class="notice amber">录音等待转写完成，状态将自动更新。 <button v-if="!historical" @click="transcribe">尝试转写</button></p>
         <div v-if="job.status === 'failed'" class="toolbar-actions"><span v-if="!error">转写未完成，已保留录音。</span>
-          <button @click="transcribe">重试转写</button><button v-if="!draftMode" @click="paste">改为手动粘贴</button></div>
+          <button v-if="!historical" @click="transcribe">重试转写</button><button v-if="!draftMode && !historical" @click="paste">改为手动粘贴</button></div>
         <template v-if="!waiting && (job.status !== 'failed' || manual)">
           <details v-if="turns.length" class="proof-section"><summary class="meeting-field-title">逐段核听（{{ turns.length }}）</summary>
             <div class="proof-turns" tabindex="0" aria-label="逐段核听列表">
@@ -211,7 +272,7 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
               </div>
             </div>
           </details>
-          <details class="proof-section"><summary class="meeting-field-title">替换说话人</summary>
+          <details v-if="!historical" class="proof-section"><summary class="meeting-field-title">替换说话人</summary>
             <div class="form-grid"><div v-for="(_, label) in names" :key="label" class="speaker-row">
               <label>{{ speakerTitle(label) }}<input v-model="names[label]" placeholder="填写真实姓名" maxlength="128" /></label>
               <button v-if="!detected.includes(label)" type="button" :aria-label="'删除' + label" @click="removeSpeaker(label)">删除</button>
@@ -220,10 +281,10 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
             <div class="speaker-apply"><button type="button" @click="replaceNames">替换到原文</button></div>
           </details>
           <label class="meeting-field-title"><span v-if="!draftMode">会议原文</span>
-            <textarea ref="editor" v-model="finalText" aria-label="会议原文" rows="8" placeholder="在此校正或粘贴逐字稿" @input="error = ''"></textarea>
+            <textarea ref="editor" :readonly="historical" v-model="finalText" aria-label="会议原文" rows="8" placeholder="在此校正或粘贴逐字稿" @input="error = ''"></textarea>
           </label>
           <div class="counter">{{ count.toLocaleString() }} / {{ limits?.t1_max_chars.toLocaleString() ?? '上限待同步' }} 字</div>
-          <button v-if="!draftMode" class="primary" :disabled="!finalText.trim()" @click="confirm">{{ busy ? '正在处理…' : '确认校对稿' }}</button>
+          <button v-if="!draftMode && !historical" class="primary" :disabled="!finalText.trim()" @click="confirm">{{ busy ? '正在处理…' : '确认校对稿' }}</button>
         </template>
       </template>
     </fieldset>

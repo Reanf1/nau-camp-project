@@ -1,6 +1,6 @@
 """以会议行串行化短写事务；模型在两次事务之间运行，不持有连接。"""
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -9,7 +9,8 @@ from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import AuditLog, MeetingDocument, MeetingSegment, Minutes, MinutesItem
 from app.schemas.api import ItemOut, MinutesOut, Ref
-from . import llm_client, project_store
+from .background import new_task
+from . import date_warnings, llm_client, project_store
 from .meeting_service import LOCK_FIELDS, latest_job, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
 from .mock_extractor import is_person_label
 from .datetime_parser import resolve_date
@@ -53,7 +54,8 @@ def _view(session, row):
             view.review_hint = "；".join(filter(None, (previous, "转写存疑·建议复核")))
         groups[group].append(view)
     groups["pending_items"].sort(key=lambda item: (item.review_hint is None, item.confidence, item.ordinal))
-    fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups}
+    fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups and key != "date_change_warnings"}
+    fields["date_change_warnings"] = date_warnings.list_for(session, row.id)
     fields["summary_source_refs"] = display_refs(row.summary_source_refs, row.summary)
     if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
         fields["status"] = "saved" if row.document_id else "failed"
@@ -105,7 +107,7 @@ def _summary_cards(session, rid):
     return cards
 
 
-def generate(db, config, mid, body):
+def generate(db, config, mid, body, queue=None):
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
         row = minutes_row(session, mid)
@@ -124,9 +126,12 @@ def generate(db, config, mid, body):
             row.status = "saved"
             clear_lock(row)
         if row and row.status == "saved" and not regenerate:
-            return _view(session, row)
+            result = _view(session, row)
+            return new_task(session, "minutes_generate", "生成纪要 · " + meeting.title, mid=mid, result=result) if queue else result
         # 已获确认的重生成若中断，ensure 可在租约到期后接手同一版原文。
         overwrites = regenerate or bool(row and row.document_id)
+        if queue:
+            llm_client.require_available(config)
         doc = active_doc(session, mid)
         if row is None:
             row = Minutes(meeting_id=mid)
@@ -135,10 +140,22 @@ def generate(db, config, mid, body):
         row.status = "generating"
         row.generation_attempt_id = {"summary": "s-", "items": "i-", "all": ""}[scope] + uuid4().hex
         row.target_document_id, row.source_content_hash, row.base_revision_no = doc.id, doc.content_hash, row.revision_no
-        row.lease_expires_at = utcnow() + timedelta(seconds=180)
+        row.lease_expires_at = datetime.max.replace(microsecond=0) if queue else utcnow() + timedelta(seconds=config.llm_total_timeout_seconds + 30)
         token, rid, meeting_date = _token(row), row.id, meeting.meeting_date
         metadata = dict(title=meeting.title, meeting_date=meeting_date.isoformat(),
                         meeting_hour=meeting.meeting_hour, participants=meeting.participants)
+
+        task = new_task(session, "minutes_generate", ("重新生成纪要 · " if regenerate else "生成纪要 · ") + meeting.title,
+                        mid=mid, attempt=row.generation_attempt_id) if queue else None
+
+    def work():
+        return finish_generation(db, config, mid, token, rid, meeting_date, metadata, body, overwrites)
+
+    return queue.dispatch(task, work) if queue else work()
+
+
+def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body, overwrites):
+    scope = body.scope
 
     try:
         # 建立一致的只读快照后立即释放连接，调用模型时不占事务。
@@ -166,6 +183,8 @@ def generate(db, config, mid, body):
             before = _view(session, row).model_dump(mode="json") if row.document_id else None
             if before:
                 before["status"] = "saved"
+            if overwrites:
+                date_warnings.clear(session, row.id)
             if scope != "summary":
                 if overwrites:
                     session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
@@ -298,6 +317,7 @@ def edit(db, rid, body):
         ids = [e.id for e in body.items if e.id is not None] + body.delete_item_ids
         if len(ids) != len(set(ids)) or any(i not in existing for i in ids):
             raise AppError(422, 42200, "条目编号重复、已删除或不属于本纪要")
+        date_warnings.clear(session, row.id, ids)
         ordinals = Counter()
         for item in existing.values():
             ordinals[item.item_type] = max(ordinals[item.item_type], item.ordinal)
@@ -349,3 +369,14 @@ def edit(db, rid, body):
         after = _view(session, row)
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))
         return after
+
+
+def dismiss_warnings(db, mid):
+    with db.write() as session:
+        meeting_row(session, mid, lock=True)
+        row = minutes_row(session, mid)
+        if not row or not row.document_id:
+            raise AppError(404, 40401, "尚无已保存的纪要")
+        require_unlocked(row)
+        date_warnings.clear(session, row.id)
+        return _view(session, row)

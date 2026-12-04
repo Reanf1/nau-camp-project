@@ -5,9 +5,14 @@ import { errorText } from '../api/client'
 import type { ProjectOut } from '../types/stage2'
 import { localMinute } from '../utils/meetingForm'
 import { confirmDeleteProject } from '../utils/deleteProject'
+import { useDraftGuard } from '../utils/draftGuard'
 import ProjectEditDialog from '../components/ProjectEditDialog.vue'
 const projects = ref<ProjectOut[]>([]), loading = ref(true), error = ref(''), query = ref('')
 const editing = ref<ProjectOut>(), dialog = ref(false), removing = ref(false)
+const form = ref<InstanceType<typeof ProjectEditDialog>>()
+const mayClose = useDraftGuard(computed(() => !!form.value?.dirty), computed(() => !!form.value?.busy),
+  () => form.value?.save() ?? Promise.resolve(true))
+async function closeEditor() { if (await mayClose()) dialog.value = false }
 const results = computed(() => projects.value.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(query.value.trim().toLowerCase())))
 async function load() {
   loading.value = true; error.value = ''
@@ -37,6 +42,6 @@ async function remove(project: ProjectOut) {
     </article></div>
     <div v-else-if="!error" class="paper empty"><h2>{{ query ? '没有匹配的项目' : '还没有项目' }}</h2>
       <p>{{ query ? '试试其他关键词。' : '可直接新建项目，也可在会议纪要中按事项确认归属时创建。' }}</p></div>
-    <ProjectEditDialog v-if="dialog" :project="editing" :projects="projects" @close="dialog = false" @saved="saved" />
+    <ProjectEditDialog v-if="dialog" ref="form" :project="editing" :projects="projects" @close="closeEditor" @saved="saved" />
   </section>
 </template>

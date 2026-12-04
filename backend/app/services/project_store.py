@@ -5,7 +5,7 @@ import json
 from sqlalchemy import select, update
 
 from app.core.errors import AppError
-from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes
+from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes, MinutesItem
 from app.models.projects import MeetingItemAllocation, MeetingProject, Project, ProjectEvent, ProjectFact, ProjectTask
 from app.schemas.api import ProjectItemSync, ProjectRef
 from app.schemas.projects import ProjectDetail, ProjectOut
@@ -81,19 +81,29 @@ def card_links(session, ids):
 
 
 def detail(session, project):
+    from .stale_items import list_for
+
+    stale_items = list_for(session, pid=project.id)
+    stale_meetings = {i.source_meeting_id for i in stale_items}
     meetings = []
     query = select(Meeting, MeetingProject).join(MeetingProject).where(
         MeetingProject.project_id == project.id, Meeting.deleted.is_(False)).order_by(Meeting.meeting_date, Meeting.meeting_hour, Meeting.id)
     for meeting, link in session.execute(query):
         minutes = session.scalar(select(Minutes).filter_by(meeting_id=meeting.id))
         rows = session.scalars(select(MeetingItemAllocation).filter_by(project_id=project.id, meeting_id=meeting.id)).all()
-        outdated_items = any(r.status == "superseded" or
-            (r.status == "confirmed" and r.minutes_revision not in (None, minutes.revision_no))
-            for r in rows) if minutes else False
-        needs = bool(minutes and (minutes.needs_regenerate or outdated_items))
+        needs = bool(minutes and (minutes.needs_regenerate or meeting.id in stale_meetings
+                     or any(r.status == "confirmed" and r.minutes_revision not in (None, minutes.revision_no) for r in rows)))
+        if minutes and not needs and any(r.status == "superseded" for r in rows):
+            # 新版正式事项已有人工归属（包括明确暂不归属）后，即可结束此次复核。
+            decided = select(MeetingItemAllocation.minutes_item_id).where(
+                MeetingItemAllocation.meeting_id == meeting.id, MeetingItemAllocation.confirmed_at.is_not(None),
+                MeetingItemAllocation.status.in_(("confirmed", "unassigned")))
+            needs = session.scalar(select(MinutesItem.id).where(MinutesItem.minutes_id == minutes.id,
+                MinutesItem.deleted_at.is_(None), MinutesItem.confirmation_source != "unconfirmed",
+                MinutesItem.item_type.in_(("action_item", "conclusion")), MinutesItem.id.not_in(decided)).limit(1)) is not None
         meetings.append(dict(id=meeting.id, title=meeting.title, meeting_date=meeting.meeting_date, meeting_hour=meeting.meeting_hour,
                              relation_source=link.relation_source, confirmed_at=link.confirmed_at, needs_resync=needs))
-    return ProjectDetail(**ProjectOut.model_validate(project).model_dump(), meetings=meetings)
+    return ProjectDetail(**ProjectOut.model_validate(project).model_dump(), meetings=meetings, stale_items=stale_items)
 
 
 def soft_delete(session, project):

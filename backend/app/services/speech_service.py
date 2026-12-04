@@ -1,10 +1,9 @@
 """音频持久化与校对。云端调用在事务外，发布时重新核对租约。"""
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
-import wave
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -13,8 +12,10 @@ from app.core.config import AUDIO_FORMATS, BACKEND_DIR
 from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import MeetingDocument
-from app.models.projects import SpeechJob
-from app.schemas.projects import SpeechOut
+from app.models.projects import BackgroundTask, SpeechJob
+from app.schemas.projects import BackgroundTaskOut, SpeechOut
+from .audio_file import check_audio
+from .background import new_task
 from . import asr_client
 from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document, confirm_job
 
@@ -50,7 +51,7 @@ def reuse(session, rid, mid, digest, name):
     return view(job) if job else None
 
 
-def upload(db, config, mid, rid, name, blob, duration):
+def upload(db, config, mid, rid, name, blob, duration, queue=None):
     ext = Path(name).suffix.lower().lstrip(".")
     if ext not in AUDIO_FORMATS:
         raise AppError(415, 41500, "不支持的音频格式")
@@ -58,12 +59,7 @@ def upload(db, config, mid, rid, name, blob, duration):
         raise AppError(422, 42200, "录音为空或文件名过长")
     if len(blob) > config.max_audio_upload_mb * 1024**2:
         raise AppError(413, 41300, "录音超过上传上限")
-    if ext == "wav":
-        try:
-            with wave.open(BytesIO(blob)) as wav:
-                duration = max(duration or 0, wav.getnframes() / wav.getframerate())
-        except (wave.Error, EOFError):
-            pass  # 其他 WAV 编码交由转写服务解析。
+    check_audio(BytesIO(blob), ext, len(blob), config.max_audio_duration_seconds)
     if duration is not None and duration > config.max_audio_duration_seconds:
         raise AppError(413, 41300, "录音超过时长上限")
     digest = sha256(blob).hexdigest()
@@ -74,7 +70,7 @@ def upload(db, config, mid, rid, name, blob, duration):
                 meeting_row(session, mid, lock=True)
             existing = reuse(session, rid, mid, digest, name)
             if existing:
-                return existing
+                return replay_upload(session, existing, queue)
             did = None
             if mid is not None:
                 require_unlocked(minutes_row(session, mid))
@@ -88,43 +84,92 @@ def upload(db, config, mid, rid, name, blob, duration):
             path = audio_path(config, job)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
-            jid = job.id
+            prepared = prepare_transcription(session, config, job, queue)
     except IntegrityError:
         # 不同会议可能同时占用同一全局请求编号，由唯一键仲裁。
         if path:
             path.unlink(missing_ok=True)
-        with db.read() as session:
+        with db.write() as session:
             existing = reuse(session, rid, mid, digest, name)
             if existing:
-                return existing
+                return replay_upload(session, existing, queue)
         raise
     except Exception:
         if path:
             path.unlink(missing_ok=True)
         raise
-    return transcribe(db, config, jid)
+    return execute_transcription(db, config, prepared, queue)
 
 
-def transcribe(db, config, jid):
+def replay_upload(session, job, queue):
+    if queue is None:
+        return job
+    record = session.scalar(select(BackgroundTask).filter_by(speech_job_id=job.id)
+                            .order_by(BackgroundTask.id.desc()).limit(1))
+    if record:
+        return BackgroundTaskOut.model_validate(record)
+    if job.status == "transcribing":
+        raise AppError(409, 40902, "正在转写")
+    cached = new_task(session, "speech_transcribe", "录音转写 · " + job.original_name,
+                      mid=job.meeting_id, jid=job.id, result=job)
+    if job.status == "failed":
+        record = session.get(BackgroundTask, cached.id)
+        record.status, record.error_message, record.progress_text = "failed", job.error_message, "处理失败"
+        record.result, record.progress_current = None, 0
+        session.flush()
+        return BackgroundTaskOut.model_validate(record)
+    return cached
+
+
+def prepare_transcription(session, config, job, queue):
+    state = view(job).status
+    if state == "transcribing":
+        raise AppError(409, 40902, "正在转写")
+    if state in ("pending_review", "confirmed"):
+        result = view(job)
+        return (new_task(session, "speech_transcribe", "录音转写 · " + job.original_name,
+                         mid=job.meeting_id, jid=job.id, result=result) if queue else result), None
+    if queue:
+        asr_client.require_available(config)
+    attempt = str(uuid4())
+    job.attempt_id, job.status = attempt, "transcribing"
+    job.lease_expires_at = datetime.max.replace(microsecond=0) if queue else utcnow() + timedelta(seconds=config.asr_timeout_seconds)
+    job.error_code = job.error_message = None
+    task = new_task(session, "speech_transcribe", "录音转写 · " + job.original_name,
+                    mid=job.meeting_id, jid=job.id, attempt=attempt) if queue else None
+    return task, (job.id, attempt, audio_path(config, job), job.mime_type)
+
+
+def transcribe(db, config, jid, queue=None):
     with db.write() as session:
         job = row(session, jid, lock=True)
-        state = view(job).status
-        if state == "transcribing":
-            raise AppError(409, 40902, "正在转写")
-        if state in ("pending_review", "confirmed"):
-            return view(job)
-        attempt = str(uuid4())
-        job.attempt_id, job.status = attempt, "transcribing"
-        job.lease_expires_at = utcnow() + timedelta(seconds=config.asr_timeout_seconds)
-        job.error_code = job.error_message = None
-        path, mime = audio_path(config, job), job.mime_type
+        if view(job).status in ("uploaded", "failed"):
+            path = audio_path(config, job)
+            if not path.is_file():
+                raise AppError(404, 40401, "录音文件不存在")
+            with path.open("rb") as stream:
+                check_audio(stream, path.suffix[1:], path.stat().st_size, config.max_audio_duration_seconds)
+        prepared = prepare_transcription(session, config, job, queue)
+    return execute_transcription(db, config, prepared, queue)
+
+
+def execute_transcription(db, config, prepared, queue):
+    task, arguments = prepared
+    if arguments is None:
+        return task
+    if queue:
+        return queue.dispatch(task, lambda: finish_transcription(db, config, *arguments))
+    return finish_transcription(db, config, *arguments)
+
+
+def finish_transcription(db, config, jid, attempt, path, mime):
     error = None
     try:
         text, turns = asr_client.transcribe(config, path, mime)
     except AppError as exc:
         error = exc
-    except OSError:
-        error = AppError(502, 50202, "录音文件读取失败")
+    except Exception:
+        error = AppError(502, 50202, "录音读取或转写失败")
     with db.write() as session:
         job = row(session, jid, lock=True)
         if job.attempt_id != attempt or job.status != "transcribing":

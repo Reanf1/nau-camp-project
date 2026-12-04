@@ -24,14 +24,15 @@
 | GET /meetings/{meeting_id}/document | 无 | DocumentOut，当前版本 |
 | GET /meetings/{meeting_id}/documents/{document_id} | 无 | DocumentOut，含 is_deleted，会议已删仍可回查 |
 | GET /meetings/{meeting_id}/audit-logs | 无 | AuditOut[] |
-| POST /meetings/{meeting_id}/minutes:generate | Generate，可省略 | MinutesOut |
+| POST /meetings/{meeting_id}/minutes:generate | Generate，可省略，可选查询参数 background | MinutesOut 或 BackgroundTaskOut |
 | GET /meetings/{meeting_id}/minutes | 无 | MinutesOut |
+| POST /meetings/{meeting_id}/minutes:dismiss-date-warnings | 无请求体 | MinutesOut，已清除当前提醒 |
 | PATCH /minutes/{minutes_id} | MinutesEdit | MinutesOut |
 | GET /minutes/{minutes_id}/export | format=docx、xlsx 或 md | 文件，文件名见 Content-Disposition |
 
 建会必填 `title` 和会议时间。既可传 `meeting_date` 与 `meeting_hour`（HH:mm），也可只传 `meeting_datetime`。同时提供时以组合字段为准，编辑会议规则相同。`input_mode` 默认 `text`，JSON 用 `raw_text`，表单用 `file`。元数据预填和原文替换的表单同样用 `file`。支持 UTF-8（可带 BOM）的 .txt 和 .docx，Word 按正文顺序读取非空段落与表格行，单元格间用空格分隔。表单的 `participants` 为 JSON 字符串数组。原文超出文件上限、解压上限或清洗后字符上限均返回 41300。
 
-文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
+文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。TXT 含空字节或 PDF、ZIP 文件头以及 DOCX 缺少有效 Word 正文结构时返回 422/42200。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
 
 提取参会人时，对话稿只采用明确的参会名单和行首真实姓名。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
 
@@ -45,19 +46,36 @@
 
 全量生成和仅重生成摘要时，「本次会议主要讨论」概括实际议题、变化或结论。模型只返回会名和时间时，从已核实事项提炼概述并保留出处。仅重生成摘要时以当前保存的卡片为准。
 
+会议列表与详情的 `has_minutes` 在已有保存纪要或正在生成时为 true。首次建会且未发起生成时为 false，此时可直接展示生成入口。
+
+修改会议日期后，`MinutesOut.date_change_warnings` 返回需核对的相对期限。每条含行动项编号、正文、原时间表达式、卡片上保存的截止时间和按新会议日期计算的建议时间。同一周内改期时，按星期推算的建议时间可能与原值一致。绝对日期和未明确的期限跳过。卡片继续显示原截止时间。编辑并保存对应条目可消除该条提醒，成功重生成纪要或调用清除接口可消除全部提醒。
+
+### 后台任务与长会议
+
+| 方法与路径 | 请求 | 成功 data |
+| --- | --- | --- |
+| GET /background-tasks | 可选 limit，正整数，默认 30 | BackgroundTasksOut，含 active_count 与 tasks |
+| GET /background-tasks/{task_id} | 无 | BackgroundTaskDetail，含进度及结果 |
+
+转写草稿、上传会议录音、重试转写、生成纪要和识别归属建议五个接口均支持查询参数 `background=true`。省略或传 false 时按原接口同步返回。异步请求先校验输入、配置、业务门禁和租约，再返回 HTTP 200 的 `BackgroundTaskOut`。无效文件和业务冲突立即返回对应错误。同一会议只允许一个归属识别请求执行，同步和后台请求共享占位，重复发起返回 409/40902。已有可复用结果时任务可直接为 succeeded。
+
+用后台任务的 `id` 查询进度，用 `speech_job_id` 回听、重试和提交录音校对。列表先返回全部 queued/running 任务，再按 ID 倒序补入最近结束的任务至 limit。活跃数超过 limit 时仍全部返回。轮询详情至 succeeded 或 failed。成功的 `result` 按 task_type 分别为 SpeechOut、MinutesOut 或 AllocationsOut，失败时读取 error_message。转写成功后仍需人工校对，归属建议仍需用户确认。
+
+后台由单个服务进程中的两个工作线程执行。启动时将上次遗留的 queued/running 标为 failed，记录「服务已重启，任务已中断，请重新发起」并释放对应业务租约。录音使用原 speech_job_id 重试，其余任务在原业务入口重新发起。纪要按段更新 progress_current 与 progress_total。默认每段最多 90 秒，整次分段调用最多 600 秒，最后一段也受剩余总预算约束。
+
 ### 把关一 · 录音校对
 
 | 方法与路径 | 请求 | 成功 data / 结果 |
 | --- | --- | --- |
-| POST /speech/transcribe | multipart，file、request_id，可选 duration_seconds | SpeechOut，建会前转写的草稿 |
-| POST /meetings/{meeting_id}/audio | multipart，file、request_id，可选 duration_seconds | SpeechOut，返回转写初稿 |
+| POST /speech/transcribe | multipart，file、request_id，可选 duration_seconds，可选查询参数 background | BackgroundTaskOut 或 SpeechOut，建会前转写的草稿 |
+| POST /meetings/{meeting_id}/audio | multipart，file、request_id，可选 duration_seconds，可选查询参数 background | BackgroundTaskOut 或 SpeechOut，返回转写初稿 |
 | GET /meetings/{meeting_id}/audio/jobs | 无 | SpeechOut[]，最新在前 |
 | GET /speech/jobs/{job_id} | 无 | SpeechOut |
 | GET /speech/jobs/{job_id}/audio | 可选 Range 请求头 | 音频字节，完整 200，范围 206，Range 格式错误 400，范围越界 416 |
-| POST /speech/jobs/{job_id}:transcribe | 无请求体 | SpeechOut，重试失败或租约过期的任务 |
+| POST /speech/jobs/{job_id}:transcribe | 无请求体，可选查询参数 background | BackgroundTaskOut 或 SpeechOut，重试失败或租约过期的任务 |
 | POST /meetings/{meeting_id}/audio/{job_id}:confirm | SpeechConfirm | DocumentOut，新生效版本 |
 
-默认限制为 25 MiB、600 秒，界面读取 capabilities 的实际值。允许 mp3、wav、m4a、ogg、flac、aac、webm。上传端能取得时长时传秒数，可包含小数。服务端同时读取可解析的 PCM WAV 时长。有效音频只需上传一次，上传后的云端错误带 `data.job_id`。播放时使用返回的 MIME 类型和 `Content-Range`。同编号、同会议、同文件名及内容重发可查询同一任务。
+默认限制为 100 MiB、3600 秒，整次录音转写默认最多等待 600 秒，界面读取 capabilities 的实际值。允许 mp3、wav、m4a、ogg、flac、aac、webm。上传端能取得时长时传秒数，可包含小数。服务端核对七种格式的容器文件头，对 WAV 还校验帧数、实际数据及采样率并计算时长。损坏或伪装的录音在转写前返回 422/42200。有效音频只需上传一次，上传后的云端错误带 `data.job_id`。播放时使用返回的 MIME 类型和 `Content-Range`。同编号、同会议、同文件名及内容重发可查询同一任务。
 
 任务从 `uploaded` 进入 `transcribing`，成功进入 `pending_review`，失败进入 `failed`。轮次按毫秒给出起止时间，不能取得的时间或说话人为 null。声学 ID 0 对应“说话人 1”，相邻同人的句子合并成一个轮次。双声道等导致分离失败时自动关闭分离重试一次，共用原超时预算。同步百炼模型使用带 format 的请求，openai_compatible 使用 audio/transcriptions。默认 mock 可离线测试，云端模型默认为 qwen-audio-3.1-asr-flash-filetrans。[百炼临时上传](https://help.aliyun.com/zh/model-studio/get-temporary-file-url) · [录音转写协议](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)
 
@@ -74,29 +92,36 @@
 | DELETE /projects/{project_id} | 无 | ProjectOut，deleted 为 true |
 | GET /projects/{project_id}/tasks | 无 | TaskOut[] |
 | POST /projects/{project_id}/tasks | TaskPayload，必填 title | TaskOut |
-| PATCH /projects/{project_id}/tasks/{task_id} | TaskPayload，至少一个修改字段 | TaskOut |
+| PATCH /projects/{project_id}/tasks/{task_id} | TaskEdit，至少一个修改字段 | TaskOut |
 | DELETE /projects/{project_id}/tasks/{task_id} | 无 | TaskOut，deleted 为 true |
 | GET /tasks/{task_id}/history | 无 | EventOut[]，含已撤回步骤 |
 | GET /projects/{project_id}/conclusions | 无 | ConclusionOut[] |
 | POST /projects/{project_id}/conclusions | ConclusionPayload，必填 content | ConclusionOut |
-| PATCH /projects/{project_id}/conclusions/{conclusion_id} | ConclusionPayload，至少一个修改字段 | ConclusionOut |
+| PATCH /projects/{project_id}/conclusions/{conclusion_id} | ConclusionEdit，至少一个修改字段 | ConclusionOut |
 | DELETE /projects/{project_id}/conclusions/{conclusion_id} | 无 | ConclusionOut，deleted 为 true |
 | GET /conclusions/{conclusion_id}/history | 无 | EventOut[]，含已撤回步骤 |
 | POST /projects/{project_id}/meetings | LinkMeeting，即 {"meeting_id": 7} | ProjectDetail，重复关联只产生一条 add_meeting |
 | DELETE /projects/{project_id}/meetings/{meeting_id} | 无 | ProjectDetail，历史产生 remove_meeting |
+| POST /projects/{project_id}/stale-items:resolve | StaleResolution | ProjectDetail，含处置后的提醒及关联状态 |
 | GET /projects/{project_id}/history | 无 | EventOut[]，项目全部有效历史，最新在前 |
 
 项目详情中的会议按日期、分钟、会议 ID 正序排列。正式关联为 confirmed；旧客户端显式提供的候选关系为 candidate，前端可据此区分。needs_resync 提示会议原文或来源纪要已更新、原归属已失效，需检查事项归属。
 
+项目任务和结论的 PATCH 均可附带列表中的 revision_no 作为 expected_revision。版本过期返回 409/40901，刷新后可核对并重提。省略时仍按原行为更新。
+
 清单仅返回有效条目。任务按进行中、已完成、未开始、已取消排序，同状态按条目 ID 正序。任务编号为 T-001 等，结论编号为 C-001 等。业务结论使用 content 和可选 note。更新可选文本字段时，省略表示保留，传 null 表示清空。仅传 owner 或 due_date 时会推导相应明确程度；明确程度为 explicit 时须有具体值。各清单提供最近来源会议的编号、标题和删除标记，纯手工条目可无会议。
+
+项目详情与会议归属分别在 `stale_items` 列出本项目或本会议中已失去现行纪要来源的有效条目。改稿重新生成前已写入的贡献继续有效，提醒按项目、来源会议与目标条目汇总。`action_kind` 标明旧事项曾新建或推进该目标。向处置接口传 entity_type、entity_id、source_meeting_id 和 decision。keep 确认保留这些旧贡献，withdraw 仅撤回该组旧贡献，按其余有效会议和手工历史重建目标，无剩余贡献时软删除。重复处置或来源已变化时返回 409/40903。两种操作均写入项目人工操作历史（keep_stale_item、withdraw_stale_item），可查来源与快照。已处理的提示消失。当该会议在项目中所有失源提醒及仍待确认的新版事项均已处理，且纪要与原文一致时，needs_resync 恢复为 false。
 
 ### 在会议内确认归属
 
 | 方法与路径 | 请求 | 成功 data |
 | --- | --- | --- |
 | GET /meetings/{meeting_id}/allocations | 无 | AllocationsOut，当前归属与已生效条目，未确认行可含建议 |
-| POST /meetings/{meeting_id}/allocations:suggest | 无 | AllocationsOut，本次建议及原有生效条目 |
+| POST /meetings/{meeting_id}/allocations:suggest | 可选查询参数 background | BackgroundTaskOut 或 AllocationsOut，本次建议及原有生效条目 |
 | POST /meetings/{meeting_id}/allocations:confirm | AllocationConfirm | AllocationsOut，已提交的台账结果 |
+
+已有匹配项目时优先推荐该项目。即使项目库为空，也只有原文明示了有名称和清晰工作边界的独立项目或专项工作，才建议按原文名称新建，同组事项共享 draft_key。闲聊、单次通知和归属不明确的事项留空。
 
 模型输入包括每条正式行动项、正式结论、对应引文，以及所有有效项目的有效任务和结论。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。更新须传对应目标 ID 和至少一个有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
 
@@ -141,14 +166,14 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 
 ### 数据库升级
 
-启动时自动核对 001、002、003、004 的登记与校验和，再升级 SQLite 或 MySQL 8.0。003 保留已有任务、结论、会议和文档 ID，放宽会议分钟约束，并从旧批次快照与已确认关系回填历史事件。旧原型如果只保存过部分字段，升级仅能回填留存的字段；历史上已写入 T1 的卡片值作为既有会议记录保留。004 将既有删除会议的级联撤回事件来源更正为 system。
+启动时自动核对 001 至 005 的登记与校验和，再升级 SQLite 或 MySQL 8.0。003 保留已有任务、结论、会议和文档 ID，放宽会议分钟约束，并从旧批次快照与已确认关系回填历史事件。旧原型如果只保存过部分字段，升级仅能回填留存的字段；历史上已写入 T1 的卡片值作为既有会议记录保留。004 将既有删除会议的级联撤回事件来源更正为 system。005 新增后台任务、会议归属识别占位、相对期限提醒和失源贡献保留记录，沿用原有会议、项目及事件编号。
 
 ### 错误与重试
 
 | HTTP / code | 前端处理 |
 | --- | --- |
 | 404 / 40401 | 资源已删除、尚无纪要或对应原文不存在。历史出处走指定版本的文档接口 |
-| 409 / 40901 | 纪要编辑版本冲突，保留草稿并刷新 revision_no |
+| 409 / 40901 | 纪要、项目任务或项目结论编辑版本冲突，保留草稿并刷新 revision_no |
 | 409 / 40902 | 有效生成或转写租约占用，稍后查询 |
 | 409 / 40903 | 获取最新纪要与归属版本再提交；已直接入账的事项在归属页面修改 |
 | 409 / 40905 | 先确认最新录音校对稿 |
@@ -156,7 +181,7 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 | 409 / 40908 | 已有纪要或原文已更改，提示用户决定是否覆盖 |
 | 413 / 41300 | 文件、时长、字符数或模型输入超过上限 |
 | 415 / 41500 | 输入格式或文件后缀不支持 |
-| 422 / 42200 | 重新检查字段、JSON、文件编码或损坏的 Word 文档 |
+| 422 / 42200 | 重新检查字段、JSON、文件编码、音频容器或 Word 文档内容 |
 | 422 / 42210 | 原文、摘要或条目为空 |
 | 422 / 42212 | T1 手工出处校验失败 |
 | 422 / 42213 | 段号、条目、候选目标或具体变更字段无效 |
@@ -376,7 +401,96 @@ interface ProjectItemSync {
   conflict_notes: string | null
 }
 
+interface DateChangeWarning {
+  item_id: number
+  content: string
+  due_date_raw: string
+  current_due_display: string | null
+  suggested_due_display: string
+}
+
+interface StaleProjectItem {
+  id: number
+  project_id: number
+  project_name: string
+  entity_type: "task" | "conclusion"
+  entity_id: number
+  code: string
+  title: string
+  source_meeting_id: number
+  source_meeting_title: string
+  action_kind: "created" | "updated"
+}
+
+interface StaleResolution {
+  entity_type: "task" | "conclusion"
+  entity_id: number
+  source_meeting_id: number
+  decision: "keep" | "withdraw"
+}
+
+interface TaskEdit {
+  title?: string | null
+  description?: string | null
+  status?: "todo" | "in_progress" | "done" | "cancelled" | null
+  owner?: string | null
+  owner_status?: "explicit" | "tbd" | "unmentioned" | null
+  due_date?: string | null
+  due_date_raw?: string | null
+  due_date_status?: "explicit" | "tbd" | "unmentioned" | null
+  due_time_display?: string | null
+  progress_note?: string | null
+  expected_revision?: number | null
+}
+
+interface ConclusionEdit {
+  content?: string | null
+  note?: string | null
+  expected_revision?: number | null
+}
+
+interface BackgroundTaskOut {
+  created_at: string
+  updated_at: string
+  id: number
+  task_type: "speech_transcribe" | "minutes_generate" | "allocation_suggest"
+  status: "queued" | "running" | "succeeded" | "failed"
+  title: string
+  meeting_id: number | null
+  speech_job_id: number | null
+  progress_current: number
+  progress_total: number
+  progress_text: string
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+interface BackgroundTasksOut {
+  active_count: number
+  tasks: Array<BackgroundTaskOut>
+}
+
+interface BackgroundTaskDetail {
+  created_at: string
+  updated_at: string
+  id: number
+  task_type: "speech_transcribe" | "minutes_generate" | "allocation_suggest"
+  status: "queued" | "running" | "succeeded" | "failed"
+  title: string
+  meeting_id: number | null
+  speech_job_id: number | null
+  progress_current: number
+  progress_total: number
+  progress_text: string
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+  result: SpeechOut | MinutesOut | AllocationsOut | null
+}
+
 interface MeetingOut {
+  has_minutes: boolean
   meeting_date: string
   meeting_hour: string
   created_at: string
@@ -456,6 +570,7 @@ interface ItemOut {
 }
 
 interface MinutesOut {
+  date_change_warnings: Array<DateChangeWarning>
   created_at: string
   updated_at: string
   id: number
@@ -508,6 +623,7 @@ interface ProjectMeeting {
 }
 
 interface ProjectDetail {
+  stale_items: Array<StaleProjectItem>
   created_at: string
   updated_at: string
   id: number
@@ -558,6 +674,7 @@ interface AllocationOut {
 }
 
 interface AllocationsOut {
+  stale_items: Array<StaleProjectItem>
   meeting_id: number
   minutes_revision: number
   allocation_revision: number
@@ -622,7 +739,7 @@ interface AffectedItem {
 interface EventOut {
   id: number
   project_id: number
-  action: "create_task" | "update_task" | "delete_task" | "create_conclusion" | "update_conclusion" | "delete_conclusion" | "add_meeting" | "remove_meeting" | "delete_meeting"
+  action: "create_task" | "update_task" | "delete_task" | "create_conclusion" | "update_conclusion" | "delete_conclusion" | "add_meeting" | "remove_meeting" | "delete_meeting" | "keep_stale_item" | "withdraw_stale_item"
   source_kind: "meeting" | "manual" | "system"
   created_at: string
   target_type: "task" | "conclusion" | "meeting"

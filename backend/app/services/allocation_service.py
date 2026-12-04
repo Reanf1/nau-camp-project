@@ -1,10 +1,14 @@
 """确认归属与写入台账共享一个事务。每个正式事项最多保留一个当前目标。"""
 
-from sqlalchemy import select
+from uuid import uuid4
 
+from sqlalchemy import delete, select
+
+from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import MinutesItem
 from app.models.projects import (
+    MeetingSuggestionLease,
     MeetingDraftProject,
     MeetingItemAllocation,
     MeetingProject,
@@ -12,7 +16,8 @@ from app.models.projects import (
     ProjectEvent,
 )
 from app.schemas.projects import AllocationsOut
-from . import project_ledger as ledger, project_llm
+from . import llm_client, project_ledger as ledger, project_llm, stale_items
+from .background import new_task
 from .meeting_service import audit, meeting_row, minutes_row
 from .project_store import invalid, project_row, refs_with_meetings, remember, replay, stale
 
@@ -103,16 +108,22 @@ def output(session, meeting, *, fresh_suggestions=None):
         meeting_id=meeting.id,
         allocation_revision=meeting.allocation_revision,
         minutes_revision=minutes.revision_no,
-        allocations=rows,
+        allocations=rows, stale_items=stale_items.list_for(session, mid=meeting.id),
     )
 
 
-def suggest(db, config, mid):
-    with db.read() as session:
-        meeting = meeting_row(session, mid)
+def suggest(db, config, mid, queue=None):
+    with db.write() as session:
+        meeting = meeting_row(session, mid, lock=True)
+        if session.get(MeetingSuggestionLease, mid):
+            raise AppError(409, 40902, "正在识别本场会议的归属建议")
         minutes, items = current(session, meeting)
+        title = "识别归属建议 · " + meeting.title
         if not items:
-            return output(session, meeting)
+            result = output(session, meeting)
+            return new_task(session, "allocation_suggest", title, mid=mid, result=result) if queue else result
+        if queue:
+            llm_client.require_available(config)
         token, rid = (minutes.revision_no, meeting.allocation_revision), minutes.id
         projects = []
         for p in session.scalars(select(Project).filter_by(deleted=False).order_by(Project.id)):
@@ -148,9 +159,27 @@ def suggest(db, config, mid):
                 )
             ).all(),
         )
+        attempt = uuid4().hex
+        session.add(MeetingSuggestionLease(meeting_id=mid, attempt_id=attempt))
+        task = new_task(session, "allocation_suggest", title, mid=mid, attempt=attempt) if queue else None
+
+    def work():
+        try:
+            return finish_suggestion(db, config, mid, rid, token, context, attempt)
+        finally:
+            with db.write() as session:
+                session.execute(delete(MeetingSuggestionLease).filter_by(meeting_id=mid, attempt_id=attempt))
+
+    return queue.dispatch(task, work) if queue else work()
+
+
+def finish_suggestion(db, config, mid, rid, token, context, attempt):
     suggestions = project_llm.suggest(db, config, rid, context)
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
+        lease = session.get(MeetingSuggestionLease, mid)
+        if not lease or lease.attempt_id != attempt:
+            raise stale()
         minutes, _ = current(session, meeting)
         if (minutes.revision_no, meeting.allocation_revision) != token:
             raise stale()

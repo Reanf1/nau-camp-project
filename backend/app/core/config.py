@@ -32,13 +32,14 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     llm_max_tokens: int = Field(8192, gt=0)
     llm_stream_upstream: bool = True
+    llm_total_timeout_seconds: float = Field(600, gt=0)
     llm_timeout_seconds: float = Field(90, gt=0)
     asr_mode: Literal["mock", "cloud"] = "mock"
     asr_provider: str = "dashscope"
     asr_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
     asr_api_key: SecretStr = SecretStr("")
     asr_model: str = "qwen-audio-3.1-asr-flash-filetrans"
-    asr_timeout_seconds: float = Field(90, gt=0)
+    asr_timeout_seconds: float = Field(600, gt=0)
     tts_mode: Literal["mock", "cloud"] = "mock"
     tts_provider: str = "dashscope"
     tts_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
@@ -66,8 +67,8 @@ class Settings(BaseSettings):
     rerank_model: str = "qwen3.7-text-rerank"
     t1_max_chars: int = Field(100000, gt=0)
     t3_max_context_chars: int = 120000
-    max_audio_upload_mb: int = Field(25, gt=0)
-    max_audio_duration_seconds: int = Field(600, gt=0)
+    max_audio_upload_mb: int = Field(100, gt=0)
+    max_audio_duration_seconds: int = Field(3600, gt=0)
     max_doc_upload_mb: int = Field(10, gt=0)
     storage_dir: Path = Path("./storage")
 

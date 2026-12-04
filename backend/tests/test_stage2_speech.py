@@ -63,7 +63,10 @@ def test_word_inputs(client, config, endpoint, variant):
             assert result["raw_text"].splitlines() == ["会议主题：活动筹备", "王悦： 确定预算。", "陈晨：收到。"]
 
 
-def upload(client, mid, rid=None, name="现场.mp3", blob=b"mock sound", **fields):
+MP3 = b"\xff\xfb\x90\x00" + bytes(413)
+
+
+def upload(client, mid, rid=None, name="现场.mp3", blob=MP3, **fields):
     url = f"{BASE}/{mid}/audio" if mid is not None else "/api/v1/speech/transcribe"
     return client.post(url, data={"request_id": rid or str(uuid4()), **fields},
                        files={"file": (name, blob)})
@@ -98,9 +101,9 @@ def test_draft_retry_playback_and_atomic_creation(client, config, monkeypatch):
     url = f"/api/v1/speech/jobs/{jid}"
     job = data(client.get(url))
     assert job["status"] == "failed" and job["meeting_id"] is None
-    assert (config.storage_dir / "audio" / "drafts" / f"{jid}.mp3").read_bytes() == b"mock sound"
+    assert (config.storage_dir / "audio" / "drafts" / f"{jid}.mp3").read_bytes() == MP3
     audio = client.get(url + "/audio", headers={"Range": "bytes=1-3"})
-    assert audio.status_code == 206 and audio.content == b"ock"
+    assert audio.status_code == 206 and audio.content == MP3[1:4]
     body = dict(**METADATA, raw_text="说话人 1：我负责整理报名名单。\n说话人 2：会议决定采用蓝色方案。",
                 speaker_map={"说话人 1": "王悦", "说话人 2": "陈晨"}, uncertain_segments=[0], speech_job_id=jid)
     err(client.post(BASE, json=body), 409, 40903)
@@ -130,7 +133,7 @@ def test_draft_retry_playback_and_atomic_creation(client, config, monkeypatch):
     assert data(gen(client, mid))["document_id"] == doc["id"]
     updated = data(client.post(f"{BASE}/{mid}/audio/{jid}:confirm",
                                json={"final_text": "陈晨：重新核对的结论。", "confirm_overwrite": True}))
-    assert updated["version"] == 2 and client.get(url + "/audio").content == b"mock sound"
+    assert updated["version"] == 2 and client.get(url + "/audio").content == MP3
 
 
 def test_replace_document_claims_draft_only_after_confirmation(client):
@@ -197,10 +200,10 @@ def test_gate_range_uncertain_and_reconfirmation(client, config):
     jid = job["id"]
     assert job["status"] == "pending_review" and "说话人 2：" in job["raw_text"]
     assert data(upload(client, mid, rid)) == job
-    err(upload(client, mid, rid, blob=b"other"), 409, 40906)
+    err(upload(client, mid, rid, blob=MP3 + b"other"), 409, 40906)
     audio = client.get(f"/api/v1/speech/jobs/{jid}/audio", headers={"Range": "bytes=1-3"})
-    assert (audio.status_code, audio.content, audio.headers["content-range"]) == (206, b"ock", "bytes 1-3/10")
-    assert (config.storage_dir / "audio" / str(mid) / f"{jid}.mp3").read_bytes() == b"mock sound"
+    assert (audio.status_code, audio.content, audio.headers["content-range"]) == (206, MP3[1:4], f"bytes 1-3/{len(MP3)}")
+    assert (config.storage_dir / "audio" / str(mid) / f"{jid}.mp3").read_bytes() == MP3
     err(gen(client, mid), 409, 40905)
     url = f"{BASE}/{mid}/audio/{jid}:confirm"
     body = dict(final_text="说话人 1：我负责整理报名名单。\n说话人 2：会议决定采用蓝色方案。",
@@ -348,4 +351,4 @@ def test_poll_timeout_preserves_upload(client, config, monkeypatch):
     err(response,504,50401)
     jid = response.json()["data"]["job_id"]
     assert data(client.get(f"/api/v1/speech/jobs/{jid}"))["status"] == "failed"
-    assert client.get(f"/api/v1/speech/jobs/{jid}/audio").content == b"mock sound"
+    assert client.get(f"/api/v1/speech/jobs/{jid}/audio").content == MP3

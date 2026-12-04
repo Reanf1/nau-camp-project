@@ -42,6 +42,7 @@ export interface Meeting extends Stamp {
   participants: string[]
   model_name: string | null
   projects: LinkedProjectSummary[]
+  has_minutes: boolean
   has_active_document: boolean
   latest_speech_job_status: SpeechOut['status'] | null
   allocation_revision: number
@@ -105,7 +106,16 @@ export interface Item extends Stamp {
   is_manually_edited: boolean
 }
 
+export interface DateChangeWarning {
+  item_id: number
+  content: string
+  due_date_raw: string
+  current_due_display: string | null
+  suggested_due_display: string
+}
+
 export interface Minutes extends Stamp {
+  date_change_warnings: DateChangeWarning[]
   id: number
   meeting_id: number
   document_id: number | null

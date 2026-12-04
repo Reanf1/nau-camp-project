@@ -1,4 +1,4 @@
-"""短录音转写协议。仅百炼 API 收到 Bearer，文件上传及结果下载各用自己的凭证。"""
+"""会议录音转写协议。仅百炼 API 收到 Bearer，文件上传及结果下载各用自己的凭证。"""
 import base64
 import time
 from uuid import uuid4
@@ -33,14 +33,21 @@ def merge_speaker_turns(sentences):
     return "\n".join((t["speaker"] + "：" if t["speaker"] else "") + t["text"] for t in turns), turns
 
 
+def require_available(config):
+    if config.asr_mode != "mock":
+        if not config.asr_api_key.get_secret_value():
+            raise AppError(503, 50301, "尚未配置语音转写服务")
+        if config.asr_provider not in ("dashscope", "openai_compatible"):
+            raise AppError(503, 50301, "未配置支持的转写提供方")
+
+
 def transcribe(config, path, mime):
     if config.asr_mode == "mock":
         return merge_speaker_turns([
             dict(speaker_id=0, begin_time=0, end_time=2600, text="今天确认下一步安排。"),
             dict(speaker_id=1, begin_time=2700, end_time=5200, text="我负责跟进后续工作。")])
+    require_available(config)
     key = config.asr_api_key.get_secret_value()
-    if not key:
-        raise AppError(503, 50301, "尚未配置语音转写服务")
     base = config.asr_base_url.rstrip("/")
     model = config.asr_model
     auth = {"Authorization": "Bearer " + key}
@@ -62,8 +69,6 @@ def transcribe(config, path, mime):
                     result = request("POST", base + "/audio/transcriptions", headers=auth, data={"model": model},
                                      files={"file": (path.name, audio, mime)}).raise_for_status().json()
                 return merge_speaker_turns([{"text": result["text"]}])
-            if config.asr_provider != "dashscope":
-                raise AppError(503, 50301, "未配置支持的转写提供方")
             if "filetrans" not in model and not model.startswith(("paraformer", "fun-asr")):
                 uri = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
                 content = [{"type": "input_audio", "input_audio": {"data": uri}}]

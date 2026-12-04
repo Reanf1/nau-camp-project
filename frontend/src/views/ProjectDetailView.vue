@@ -16,6 +16,8 @@ import AppSelect from '../components/AppSelect.vue'
 import ProjectEditDialog from '../components/ProjectEditDialog.vue'
 import ProjectItemDialog from '../components/ProjectItemDialog.vue'
 import ProjectHistory from '../components/ProjectHistory.vue'
+import { useDraftGuard } from '../utils/draftGuard'
+import StaleItems from '../components/StaleItems.vue'
 import TaskDetails from '../components/TaskDetails.vue'
 
 const id = Number(useRoute().params.id), router = useRouter()
@@ -23,6 +25,14 @@ const project = ref<ProjectDetail>(), projects = ref<ProjectOut[]>([]), tasks = 
 const tabs = { overview: '基本情况', conclusions: '结论', tasks: '任务', history: '修改历史' }
 const tab = ref<keyof typeof tabs>('overview'), loading = ref(true), busy = ref(false), error = ref('')
 const editingProject = ref(false), editingItem = ref<{ kind: ItemKind; item?: TaskOut | ConclusionOut }>()
+const projectForm = ref<InstanceType<typeof ProjectEditDialog>>(), itemForm = ref<InstanceType<typeof ProjectItemDialog>>()
+const activeForm = computed(() => itemForm.value ?? projectForm.value)
+const mayClose = useDraftGuard(computed(() => !!activeForm.value?.dirty), computed(() => !!activeForm.value?.busy),
+  () => activeForm.value?.save() ?? Promise.resolve(true))
+async function closeEditor() {
+  if (!await mayClose()) return
+  editingProject.value = false; editingItem.value = undefined
+}
 const opened = ref<{ kind: ItemKind; id: number }>()
 const linking = ref(false), meetings = ref<Meeting[]>([]), selectedMeeting = ref<number>(), linkError = ref(''), linkBusy = ref(false)
 const related = computed(() => project.value?.meetings ?? [])
@@ -38,6 +48,10 @@ async function load() {
   finally { loading.value = false }
 }
 onMounted(load)
+async function refreshStale(updated?: ProjectDetail) {
+  if (updated) project.value = updated
+  await load()
+}
 async function saved() { editingProject.value = false; editingItem.value = undefined; await load() }
 async function removeProject() {
   if (!project.value || busy.value) return
@@ -94,6 +108,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
     <header class="work-heading"><div><h1>{{ project.name }}</h1><p v-if="project.description" class="read-content">{{ project.description }}</p>
       <p class="meta work-meta"><span>创建时间 · {{ localMinute(project.created_at) }}</span><span>最后修改时间 · {{ localMinute(project.updated_at) }}</span></p></div>
       <div class="toolbar-actions"><button @click="editingProject = true">编辑项目</button><button class="quiet delete" :disabled="busy" @click="removeProject">删除项目</button></div></header>
+    <StaleItems :items="project.stale_items" @refresh="refreshStale" />
     <nav class="work-tabs" aria-label="项目页签"><button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key" @click="tab = key">{{ label }}</button></nav>
     <div v-if="tab === 'overview'" class="panel-stack">
       <section class="paper editor-section"><div class="section-head"><h2>相关会议</h2><button class="primary" @click="openLink">＋ 关联会议</button></div>
@@ -130,8 +145,8 @@ async function removeMeeting(meeting: ProjectMeeting) {
       </template>
     </section>
     <section v-else class="paper editor-section"><h2>修改历史</h2><ProjectHistory :project-id="id" :revision="project.state_revision" /></section>
-    <ProjectEditDialog v-if="editingProject" :project="project" :projects="projects" @close="editingProject = false" @saved="saved" />
-    <ProjectItemDialog v-if="editingItem" :project-id="id" :kind="editingItem.kind" :item="editingItem.item" @close="editingItem = undefined" @saved="saved" />
+    <ProjectEditDialog v-if="editingProject" ref="projectForm" :project="project" :projects="projects" @close="closeEditor" @saved="saved" />
+    <ProjectItemDialog v-if="editingItem" ref="itemForm" :project-id="id" :kind="editingItem.kind" :item="editingItem.item" @close="closeEditor" @saved="saved" />
     <AppDialog v-if="linking" compact title="关联会议" @cancel="!linkBusy && (linking = false)">
       <label>选择会议<AppSelect v-model="selectedMeeting" :disabled="linkBusy" label="选择会议" :options="available" placeholder="请选择尚未关联的会议" /></label>
       <p v-if="linkError" class="notice error" role="alert">{{ linkError }} <button @click="openLink">重新读取会议</button></p>

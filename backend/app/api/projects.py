@@ -1,7 +1,7 @@
 """阶段二接口，只暴露前端所需的可编辑字段和历史快照。"""
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
@@ -11,34 +11,35 @@ from app.core.errors import AppError, ok
 from app.models.projects import MeetingProject, Project
 from app.schemas.api import DocumentOut, Envelope
 from app.schemas.projects import (
+    BackgroundTaskOut, BackgroundTaskDetail, BackgroundTasksOut, TaskEdit, ConclusionEdit, StaleResolution,
     AllocationConfirm, AllocationsOut, ConclusionOut, ConclusionPayload, EventOut, LinkMeeting,
     ProjectCreate, ProjectDetail, ProjectEdit, ProjectOut, ProjectProgress, RequestId,
     SpeechConfirm, SpeechOut, TaskOut, TaskPayload,
 )
-from app.services import allocation_service, meeting_progress, project_cleanup, project_ledger as ledger, project_store, speech_service
+from app.services import background as background_tasks, stale_items, allocation_service, meeting_progress, project_cleanup, project_ledger as ledger, project_store, speech_service
 from app.services.meeting_service import meeting_jobs, meeting_row
 
 audio_content = {mime: {"schema": {"type": "string", "format": "binary"}} for mime in speech_service.MIMES.values()}
 router = APIRouter(prefix="/api/v1", responses=error_responses)
 
 
-@router.post("/meetings/{meeting_id}/audio", response_model=Envelope[SpeechOut])
+@router.post("/meetings/{meeting_id}/audio", response_model=Envelope[SpeechOut | BackgroundTaskOut])
 async def upload(request: Request, meeting_id: int, file: Annotated[UploadFile, File()], request_id: Annotated[RequestId, Form()],
-                 duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None):
-    return await upload_recording(request, meeting_id, file, request_id, duration_seconds)
+                 duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None, background: bool = False):
+    return await upload_recording(request, meeting_id, file, request_id, duration_seconds, background)
 
 
-@router.post("/speech/transcribe", response_model=Envelope[SpeechOut])
+@router.post("/speech/transcribe", response_model=Envelope[SpeechOut | BackgroundTaskOut])
 async def draft_audio(request: Request, file: Annotated[UploadFile, File()], request_id: Annotated[RequestId, Form()],
-                      duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None):
-    return await upload_recording(request, None, file, request_id, duration_seconds)
+                      duration_seconds: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None, background: bool = False):
+    return await upload_recording(request, None, file, request_id, duration_seconds, background)
 
 
-async def upload_recording(request, meeting_id, file, request_id, duration_seconds):
+async def upload_recording(request, meeting_id, file, request_id, duration_seconds, background):
     config = request.app.state.settings
     blob = await file.read(config.max_audio_upload_mb * 1024**2 + 1)
     return ok(await run_in_threadpool(speech_service.upload, request.app.state.db, config, meeting_id, request_id,
-                                      file.filename or "", blob, duration_seconds))
+                                      file.filename or "", blob, duration_seconds, request.app.state.queue if background else None))
 
 
 @router.get("/meetings/{meeting_id}/audio/jobs", response_model=Envelope[list[SpeechOut]])
@@ -70,9 +71,9 @@ def playback(request: Request, job_id: int):
         return FileResponse(path, media_type=job.mime_type)
 
 
-@router.post("/speech/jobs/{job_id}:transcribe", response_model=Envelope[SpeechOut])
-def transcribe(request: Request, job_id: int):
-    return ok(speech_service.transcribe(request.app.state.db, request.app.state.settings, job_id))
+@router.post("/speech/jobs/{job_id}:transcribe", response_model=Envelope[SpeechOut | BackgroundTaskOut])
+def transcribe(request: Request, job_id: int, background: bool = False):
+    return ok(speech_service.transcribe(request.app.state.db, request.app.state.settings, job_id, request.app.state.queue if background else None))
 
 
 @router.post("/meetings/{meeting_id}/audio/{job_id}:confirm", response_model=Envelope[DocumentOut])
@@ -140,9 +141,15 @@ def conclusions(request: Request, project_id: int):
 def edit_entity(request, pid, kind, eid, payload, deleting=False):
     with request.app.state.db.write() as session:
         project = project_store.project_row(session,pid,lock=True)
-        target = ledger.get_entity(session,project,kind,eid) if eid is not None else None
-        entity,_ = ledger.write(session,project,kind,target,payload.model_dump(mode="json",exclude_unset=True) if payload else {},
-                                deleting=deleting)
+        expected = getattr(payload, "expected_revision", None)
+        target = (ledger.get_entity(session, project, kind, eid, allow_deleted=expected is not None)
+                  if eid is not None else None)
+        if expected is not None and expected != target.revision_no:
+            raise AppError(409, 40901, "该条目已被他人更新，请刷新最新内容后再修改")
+        if target is not None and target.deleted:
+            raise AppError(404, 40401, "该项目中找不到对应条目")
+        fields = payload.model_dump(mode="json", exclude_unset=True, exclude={"expected_revision"}) if payload else {}
+        entity, _ = ledger.write(session, project, kind, target, fields, deleting=deleting)
         project.state_revision += 1
         return ok(ledger.public(session,kind,entity))
 
@@ -153,7 +160,7 @@ def create_task(request: Request, project_id: int, body: TaskPayload):
 
 
 @router.patch("/projects/{project_id}/tasks/{task_id}", response_model=Envelope[TaskOut])
-def edit_task(request: Request, project_id: int, task_id: int, body: TaskPayload):
+def edit_task(request: Request, project_id: int, task_id: int, body: TaskEdit):
     return edit_entity(request,project_id,"task",task_id,body)
 
 
@@ -168,7 +175,7 @@ def create_conclusion(request: Request, project_id: int, body: ConclusionPayload
 
 
 @router.patch("/projects/{project_id}/conclusions/{conclusion_id}", response_model=Envelope[ConclusionOut])
-def edit_conclusion(request: Request, project_id: int, conclusion_id: int, body: ConclusionPayload):
+def edit_conclusion(request: Request, project_id: int, conclusion_id: int, body: ConclusionEdit):
     return edit_entity(request,project_id,"conclusion",conclusion_id,body)
 
 
@@ -232,10 +239,10 @@ def progress(request: Request, meeting_id: int, project_id: int | None = None):
         return ok(meeting_progress.get(session,meeting_row(session,meeting_id),project_id))
 
 
-@router.post("/meetings/{meeting_id}/allocations:suggest", response_model=Envelope[AllocationsOut])
-def suggest(request: Request, meeting_id: int):
+@router.post("/meetings/{meeting_id}/allocations:suggest", response_model=Envelope[AllocationsOut | BackgroundTaskOut])
+def suggest(request: Request, meeting_id: int, background: bool = False):
     """主动请求本轮建议，可与已生效目标对照。确认前只返回推荐。"""
-    return ok(allocation_service.suggest(request.app.state.db, request.app.state.settings, meeting_id))
+    return ok(allocation_service.suggest(request.app.state.db, request.app.state.settings, meeting_id, request.app.state.queue if background else None))
 
 
 @router.get("/meetings/{meeting_id}/allocations", response_model=Envelope[AllocationsOut])
@@ -248,3 +255,24 @@ def allocations(request: Request, meeting_id: int):
 @router.post("/meetings/{meeting_id}/allocations:confirm", response_model=Envelope[AllocationsOut])
 def confirm(request: Request, meeting_id: int, body: AllocationConfirm):
     return ok(allocation_service.confirm(request.app.state.db, meeting_id, body))
+
+@router.get("/background-tasks", response_model=Envelope[BackgroundTasksOut])
+def background_list(request: Request, limit: Annotated[int, Query(ge=1)] = 30):
+    with request.app.state.db.read() as session:
+        return ok(background_tasks.task_list(session, limit))
+
+
+@router.get("/background-tasks/{task_id}", response_model=Envelope[BackgroundTaskDetail])
+def background_detail(request: Request, task_id: int):
+    with request.app.state.db.read() as session:
+        return ok(background_tasks.detail(session, task_id))
+
+
+@router.post("/projects/{project_id}/stale-items:resolve", response_model=Envelope[ProjectDetail])
+def resolve_stale(request: Request, project_id: int, body: StaleResolution):
+    with request.app.state.db.write() as session:
+        meeting = meeting_row(session, body.source_meeting_id, lock=True)
+        project = project_store.project_row(session, project_id, lock=True)
+        stale_items.resolve(session, project, body)
+        meeting.allocation_revision += 1
+        return ok(project_store.detail(session, project))

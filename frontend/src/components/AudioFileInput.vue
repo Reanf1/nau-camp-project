@@ -24,7 +24,7 @@ async function select(event: Event) {
 <template>
   <label class="file-field">选择会议录音
     <input type="file" :disabled="!limits" :aria-invalid="!!error" :accept="limits?.audio_formats.map(x => '.' + x).join(',')" @change="select" />
-    <small v-if="limits">{{ limits.audio_formats.join('、') }} · 最大 {{ limits.max_audio_upload_mb }} MB · 最长 {{ limits.max_audio_duration_seconds }} 秒</small>
+    <small v-if="limits">{{ limits.audio_formats.join('、') }} · 最大 {{ limits.max_audio_upload_mb }} MiB · 最长 {{ limits.max_audio_duration_seconds % 60 ? limits.max_audio_duration_seconds + ' 秒' : limits.max_audio_duration_seconds / 60 + ' 分钟' }}。长录音推荐使用 MP3 / M4A 格式。</small>
     <small v-else>正在等待服务返回录音上传限制。</small>
   </label>
   <p v-if="error" class="field-error" role="alert">{{ error }}</p>

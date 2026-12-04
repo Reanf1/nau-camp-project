@@ -37,7 +37,7 @@ def verify_schema(db):
         assert set(table.columns.keys()) == {c["name"] for c in schema.get_columns(table.name)}
     with db.read() as session:
         assert {r.version:r.checksum for r in session.scalars(select(SchemaMigration))} == {
-            **{p.stem: sha256(p.read_bytes()).hexdigest() for p in LEDGER.parent.glob("00[34]_*.sql")}, VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
+            **{p.stem: sha256(p.read_bytes()).hexdigest() for p in LEDGER.parent.glob("00[345]_*.sql")}, VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -123,6 +123,17 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
                 else:
                     verify_schema(client.app.state.db)
                 pid, mid, _ = seed(client)
+                # 在真实 MySQL 上执行后台分段生成，覆盖排队租约、JSON 结果与 UTC 时间。
+                task = data(client.post(f"{BASE}/{mid}/minutes:generate", params={"background":True},
+                                        json={"mode":"regenerate","scope":"summary","confirm_overwrite":True}))
+                deadline = time.monotonic() + 5
+                while True:
+                    done = data(client.get(f"/api/v1/background-tasks/{task['id']}"))
+                    if done["status"] not in ("queued","running") or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.02)
+                assert done["status"] == "succeeded" and done["result"]["meeting_id"] == mid, done
+                assert done["finished_at"].endswith("+00:00")
                 clock = data(client.patch(f"{BASE}/{mid}",json={"meeting_datetime":"2026-12-01T23:34"}))
                 assert clock["meeting_hour"]=="23:34" and clock["updated_at"].endswith("+00:00")
                 assert data(client.get(f"{BASE}/{mid}/project-progress"))["current_meeting_changes"]["task_changes"]
@@ -256,6 +267,13 @@ def test_existing_phase2_history_and_manual_edits_upgrade(client,config,tmp_path
             con.execute("DELETE FROM schema_migration WHERE version='004_system_meeting_deletion'")
             con.execute("UPDATE project_event SET source_kind='manual' WHERE action='delete_meeting'")
         upgraded.app.state.db.migrate()
+        # 还原到已有业务数据的 004 库，验证 005 单独升级并可重复启动。
+        with sqlite3.connect(target) as con:
+            con.execute("DELETE FROM schema_migration WHERE version='005_background_tasks_and_guards'")
+            for table in ("background_task","minutes_date_warning","kept_stale_contribution","meeting_suggestion_lease"):
+                con.execute(f"DROP TABLE {table}")
+        verify_schema(upgraded.app.state.db)
+        assert data(upgraded.get("/api/v1/background-tasks")) == {"active_count":0,"tasks":[]}
         events = data(upgraded.get(f"{PROJECTS}/{pid}/history"))
         assert {e["action"]: e["source_kind"] for e in events if e["action"] in ("delete_meeting", "remove_meeting")} == {
             "delete_meeting": "system", "remove_meeting": "manual"}

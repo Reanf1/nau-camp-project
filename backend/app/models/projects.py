@@ -200,3 +200,39 @@ class ProjectEvent(Created, Base):
     after_snapshot: Mapped[dict | None] = mapped_column(JSON)
     affected_items: Mapped[list] = mapped_column(JSON, default=list)
     active: Mapped[bool] = mapped_column(default=True, server_default="1")
+
+
+class BackgroundTask(Timestamps, Base):
+    __tablename__ = "background_task"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_type: Mapped[str] = mapped_column(String(24))
+    status: Mapped[str] = mapped_column(String(12))
+    title: Mapped[str] = mapped_column(Text)
+    meeting_id: Mapped[int | None] = reference("meeting")
+    speech_job_id: Mapped[int | None] = reference("speech_job")
+    attempt_id: Mapped[str | None] = mapped_column(String(36))
+    progress_current: Mapped[int] = mapped_column(default=0)
+    progress_total: Mapped[int] = mapped_column(default=0)
+    progress_text: Mapped[str] = mapped_column(String(128))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class MinutesDateWarning(Base):
+    __tablename__ = "minutes_date_warning"
+    item_id: Mapped[int] = reference("minutes_item", primary_key=True)
+    suggested_due_display: Mapped[str] = mapped_column(String(128))
+
+
+class KeptStaleContribution(Base):
+    __tablename__ = "kept_stale_contribution"
+    event_id: Mapped[int] = reference("project_event", primary_key=True)
+
+
+class MeetingSuggestionLease(Base):
+    """同步与排队的识别请求共用一个会议占位，防止较晚的结果覆盖新建议。"""
+    __tablename__ = "meeting_suggestion_lease"
+    meeting_id: Mapped[int] = reference("meeting", primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(36))

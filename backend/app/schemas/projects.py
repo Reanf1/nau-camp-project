@@ -7,7 +7,7 @@ from pydantic import AfterValidator, ConfigDict, Field, StringConstraints, model
 
 from pydantic.json_schema import SkipJsonSchema
 
-from .api import Input, Out, Presence, ProofFields, LinkedProjectSummary, ProjectRef, Timed, Title, MeetingTime, UtcTime
+from .api import MinutesOut, Input, Out, Presence, ProofFields, LinkedProjectSummary, ProjectRef, Timed, Title, MeetingTime, UtcTime
 
 
 def canonical_uuid(value: str):
@@ -54,7 +54,28 @@ class ProjectMeeting(MeetingTime):
     needs_resync: bool = False
 
 
+class StaleProjectItem(Out):
+    id: int
+    project_id: int
+    project_name: str
+    entity_type: Literal["task", "conclusion"]
+    entity_id: int
+    code: str
+    title: str
+    source_meeting_id: int
+    source_meeting_title: str
+    action_kind: Literal["created", "updated"]
+
+
+class StaleResolution(Input):
+    entity_type: Literal["task", "conclusion"]
+    entity_id: int
+    source_meeting_id: int
+    decision: Literal["keep", "withdraw"]
+
+
 class ProjectDetail(ProjectOut):
+    stale_items: list[StaleProjectItem]
     meetings: list[ProjectMeeting]
 
 
@@ -78,6 +99,14 @@ class TaskPayload(Input):
 class ConclusionPayload(Input):
     content: Reason | None = None
     note: str | None = None
+
+
+class TaskEdit(TaskPayload):
+    expected_revision: int | None = None
+
+
+class ConclusionEdit(ConclusionPayload):
+    expected_revision: int | None = None
 
 
 TargetAction = Literal["create_task", "update_task", "create_conclusion", "update_conclusion"]
@@ -151,6 +180,7 @@ class AllocationOut(Out):
 
 
 class AllocationsOut(Out):
+    stale_items: list[StaleProjectItem] = Field(default_factory=list)
     meeting_id: int
     minutes_revision: int
     allocation_revision: int
@@ -238,7 +268,8 @@ class AffectedItem(Out):
 
 
 EventAction = Literal["create_task", "update_task", "delete_task", "create_conclusion", "update_conclusion",
-                      "delete_conclusion", "add_meeting", "remove_meeting", "delete_meeting"]
+                      "delete_conclusion", "add_meeting", "remove_meeting", "delete_meeting",
+                      "keep_stale_item", "withdraw_stale_item"]
 
 
 class EventOut(Out):
@@ -296,3 +327,26 @@ class ProjectProgress(Out):
     selected_project_id: int | None
     before_meeting: BeforeMeeting
     current_meeting_changes: MeetingChanges
+
+class BackgroundTaskOut(Timed):
+    id: int
+    task_type: Literal["speech_transcribe", "minutes_generate", "allocation_suggest"]
+    status: Literal["queued", "running", "succeeded", "failed"]
+    title: str
+    meeting_id: int | None
+    speech_job_id: int | None
+    progress_current: int
+    progress_total: int
+    progress_text: str
+    error_message: str | None
+    started_at: UtcTime | None
+    finished_at: UtcTime | None
+
+
+class BackgroundTaskDetail(BackgroundTaskOut):
+    result: SpeechOut | MinutesOut | AllocationsOut | None
+
+
+class BackgroundTasksOut(Out):
+    active_count: int
+    tasks: list[BackgroundTaskOut]

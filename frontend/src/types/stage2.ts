@@ -1,5 +1,5 @@
 // 会议出处带所属会议，跨会议回查时保留原文版本及码点区间。
-import type { Ref } from './stage1'
+import type { Minutes, Ref, Stamp } from './stage1'
 export interface ProjectRef extends Ref { meeting_id?: number | null }
 
 export interface LinkedProjectSummary {
@@ -11,7 +11,7 @@ export interface LinkedProjectSummary {
 export interface ProjectItemSync {
   project_id: number
   project_name: string
-  entity_type: 'task' | 'conclusion' | 'fact'
+  entity_type: 'task' | 'conclusion'
   conclusion_id: number | null
   conclusion_code: string | null
   status: string
@@ -107,6 +107,7 @@ export interface ProjectMeeting {
 }
 
 export interface ProjectDetail {
+  stale_items: StaleProjectItem[]
   created_at: string
   updated_at: string
   id: number
@@ -124,7 +125,7 @@ export interface SuggestedTarget {
   target_action: 'create_task' | 'update_task' | 'create_conclusion' | 'update_conclusion' | null
   target_task_id: number | null
   target_conclusion_id: number | null
-  proposed_payload: TaskPayload | ConclusionPayload
+  proposed_payload: (TaskPayload | ConclusionPayload) & Record<string, unknown>
 }
 
 export interface AllocationOut {
@@ -143,7 +144,7 @@ export interface AllocationOut {
   target_action: 'create_task' | 'update_task' | 'create_conclusion' | 'update_conclusion' | null
   target_task_id: number | null
   target_conclusion_id: number | null
-  proposed_payload: TaskPayload | ConclusionPayload
+  proposed_payload: (TaskPayload | ConclusionPayload) & Record<string, unknown>
   applied_task_id: number | null
   applied_conclusion_id: number | null
   applied_payload: TaskSnapshot | ConclusionSnapshot | null
@@ -157,6 +158,7 @@ export interface AllocationOut {
 }
 
 export interface AllocationsOut {
+  stale_items: StaleProjectItem[]
   meeting_id: number
   minutes_revision: number
   allocation_revision: number
@@ -223,7 +225,7 @@ export interface AffectedItem {
 export interface EventOut {
   id: number
   project_id: number
-  action: 'create_task' | 'update_task' | 'delete_task' | 'create_conclusion' | 'update_conclusion' | 'delete_conclusion' | 'add_meeting' | 'remove_meeting' | 'delete_meeting'
+  action: 'create_task' | 'update_task' | 'delete_task' | 'create_conclusion' | 'update_conclusion' | 'delete_conclusion' | 'add_meeting' | 'remove_meeting' | 'delete_meeting' | 'keep_stale_item' | 'withdraw_stale_item'
   source_kind: 'meeting' | 'manual' | 'system'
   created_at: string
   target_type: 'task' | 'conclusion' | 'meeting'
@@ -315,3 +317,42 @@ export interface SpeechOut {
   error_code: number | null
   error_message: string | null
 }
+
+export type TaskEdit = TaskPayload & { expected_revision?: number | null }
+export type ConclusionEdit = ConclusionPayload & { expected_revision?: number | null }
+
+export interface StaleProjectItem {
+  id: number
+  project_id: number
+  project_name: string
+  entity_type: 'task' | 'conclusion'
+  entity_id: number
+  code: string
+  title: string
+  source_meeting_id: number
+  source_meeting_title: string
+  action_kind: 'created' | 'updated'
+}
+export type StaleResolution = Pick<StaleProjectItem, 'entity_type' | 'entity_id' | 'source_meeting_id'> & { decision: 'keep' | 'withdraw' }
+
+export interface TaskResults {
+  minutes_generate: Minutes
+  allocation_suggest: AllocationsOut
+  speech_transcribe: SpeechOut
+}
+export interface BackgroundTaskOut extends Stamp {
+  id: number
+  task_type: keyof TaskResults
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  title: string
+  meeting_id: number | null
+  speech_job_id: number | null
+  progress_current: number
+  progress_total: number
+  progress_text: string
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+export interface BackgroundTasksOut { active_count: number; tasks: BackgroundTaskOut[] }
+export type BackgroundTaskDetail<K extends keyof TaskResults = keyof TaskResults> = BackgroundTaskOut & { result: TaskResults[K] | null }

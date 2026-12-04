@@ -77,7 +77,12 @@ test('逐段核听播到句末暂停一次，手动拖动或使用总播放器�
 const originalDoc = { id: 5, meeting_id: 2, version: 1, raw_text: '旧原文', normalized_text: '旧原文',
   char_count: 3, segments: [], created_at: '2026-12-03T09:00:00Z' }
 const textMeeting = { id: 2, title: '例会', participants: [], meeting_date: '2026-12-03', meeting_hour: '09:00',
-  has_active_document: true, latest_speech_job_status: null }
+  has_minutes: true, has_active_document: true, latest_speech_job_status: null }
+
+// 入队回执只含后台编号，最终结果必须通过详情接口读取。
+const ticket = (task_type, extra = {}) => ({ id: 71, task_type, status: 'queued', meeting_id: 2, speech_job_id: null,
+  title: '机组例检', progress_text: '排队中', progress_current: 0, progress_total: 0, ...extra })
+const success = (task, result) => ({ ...task, status: 'succeeded', progress_text: '已完成', result })
 
 test('编辑原文认领同一录音，覆盖取消保留草稿，确认后刷新纪要和原录音入口', async () => {
   const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
@@ -159,8 +164,8 @@ test('会议进度只读，单项目默认选中，多项目切换重新读取�
 test('任务和结论维护按条目地址提交修改字段，手工新增的任务默认未开始', async () => {
   const calls = []
   respond = ({ url, method, data }) => { calls.push([url, method, JSON.parse(data)]); return { code: 0, data: {} } }
-  for (const [kind, item] of [['task', undefined], ['task', { id: 4, title: '任务', status: 'in_progress', owner: '张三' }],
-    ['conclusion', undefined], ['conclusion', { id: 6, content: '旧结论', note: '原说明' }]]) {
+  for (const [kind, item] of [['task', undefined], ['task', { id: 4, revision_no: 11, title: '任务', status: 'in_progress', owner: '张三' }],
+    ['conclusion', undefined], ['conclusion', { id: 6, revision_no: 5, content: '旧结论', note: '原说明' }]]) {
     await render('ProjectItemDialog', async (name, state) => {
       if (name !== 'ProjectItemDialog') return
       if (kind === 'task') { if (item) state.fields.status = 'done'; else state.fields.title = '联系场地' }
@@ -171,9 +176,9 @@ test('任务和结论维护按条目地址提交修改字段，手工新增的�
   }
   assert.deepEqual(calls, [
     ['/v1/projects/9/tasks', 'post', { title: '联系场地', status: 'todo' }],
-    ['/v1/projects/9/tasks/4', 'patch', { status: 'done' }],
+    ['/v1/projects/9/tasks/4', 'patch', { status: 'done', expected_revision: 11 }],
     ['/v1/projects/9/conclusions', 'post', { content: '安排线下活动' }],
-    ['/v1/projects/9/conclusions/6', 'patch', { note: null }],
+    ['/v1/projects/9/conclusions/6', 'patch', { note: null, expected_revision: 5 }],
   ])
 })
 
@@ -186,7 +191,8 @@ test('物流排期的同组新项目可以直接改名，脱组独立，失败�
   const result = allocations => ({ minutes_revision: 1, allocation_revision: 3, allocations })
   const submissions = []
   respond = ({ url, method, data }) => {
-    if (url.endsWith(':suggest')) return { code: 0, data: result(proposed) }
+    if (url.endsWith(':suggest')) return { code: 0, data: ticket('allocation_suggest') }
+    if (url.endsWith('/background-tasks/71')) return { code: 0, data: success(ticket('allocation_suggest'), result(proposed)) }
     if (url.endsWith('/allocations')) return { code: 0, data: result(rows) }
     if (url.endsWith(':confirm')) {
       submissions.push(JSON.parse(data))
@@ -223,7 +229,7 @@ test('从项目详情关联已有会议，移除时先确认，再重新读取�
   const { answer, decision } = await vite.ssrLoadModule('/src/utils/decisions.ts')
   const meeting = { id: 3, title: '筹备会', meeting_datetime: '2026-12-03T08:03', relation_source: 'confirmed' }
   const extra = { ...meeting, id: 6, title: '宣传会', meeting_datetime: '2026-12-03T09:31' }
-  let project = { id: 2, name: '活动', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 1, meetings: [meeting] }
+  let project = { id: 2, name: '活动', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 1, meetings: [meeting], stale_items: [] }
   const calls = []
   respond = ({ method, url, data }) => {
     calls.push(method + ' ' + url)
@@ -253,7 +259,7 @@ test('从项目详情关联已有会议，移除时先确认，再重新读取�
 })
 
 test('从概览打开结论或任务的发展过程，请求对应条目历史并保留项目最新状态', async () => {
-  const project = { id: 2, name: '宣传', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 2, meetings: [] }
+  const project = { id: 2, name: '宣传', created_at: '2026-12-02T01:00:00Z', updated_at: '2026-12-03T03:00:00Z', state_revision: 2, meetings: [], stale_items: [] }
   const calls = []
   respond = ({ url }) => { calls.push(url); return { code: 0, data: [event] } }
   for (const kind of ['task', 'conclusion']) {
@@ -285,8 +291,9 @@ test('软件发布归属按写入方式列出精简目标，初次打开忽略�
   respond = ({ url }) => {
     requests.push(url)
     if (url.endsWith('/allocations')) return { code: 0, data: result(rows) }
-    if (url.endsWith(':suggest')) return { code: 0, data: result(rows.map((r, i) => ({ ...r, suggestion: i === 0 ? existing : i === 2
-      ? { project_id: null, proposed_new_project_name: null, draft_key: null, target_action: null, proposed_payload: {} } : null }))) }
+    if (url.endsWith(':suggest')) return { code: 0, data: ticket('allocation_suggest') }
+    if (url.endsWith('/background-tasks/71')) return { code: 0, data: success(ticket('allocation_suggest'), result(rows.map((r, i) => ({ ...r, suggestion: i === 0 ? existing : i === 2
+      ? { project_id: null, proposed_new_project_name: null, draft_key: null, target_action: null, proposed_payload: {} } : null })))) }
     return { code: 0, data: url.endsWith('/projects') ? [project] : url.endsWith('/tasks') ? [task] : [conclusion] }
   }
   const initial = await render('AllocationPanel', async (name, s) => {
@@ -474,15 +481,17 @@ test('项目历史事件独立成卡，撤回项展开字段差异，区分系�
 test('首次生成先读取会议和原文，直接生成；确认归属后刷新页头与干净的纪要', async () => {
   const calls = [], fresh = '2026-12-04T11:34:19Z'
   const minutes = { status: 'saved', document_id: 5, revision_no: 1, summary: '完成迁移', summary_source_refs: [], action_items: [], conclusions: [], pending_items: [] }
-  respond = ({ url }) => {
+  respond = ({ url, params }) => {
     calls.push(url.split('/').at(-1))
+    if (url.endsWith(':generate')) { assert.equal(params.background, true); return { code: 0, data: ticket('minutes_generate') } }
+    if (url.endsWith('/background-tasks/71')) return { code: 0, data: success(ticket('minutes_generate'), minutes) }
     return { code: 0, data: url.endsWith('/document') ? originalDoc : url.includes('/minutes') ? minutes
       : { ...textMeeting, updated_at: calls.includes('minutes:generate') ? fresh : '2026-12-03T11:00:00Z' } }
   }
   await render('MeetingWorkbenchView', async (name, s) => {
     if (name !== 'MeetingWorkbenchView') return
     await s.openWorkbench()
-    assert.deepEqual(calls, ['2', 'document', 'minutes:generate', '2', 'document'])
+    assert.deepEqual(calls, ['2', 'document', 'minutes:generate', '71', '2', 'document'])
     calls.length = 0
     respond = ({ url }) => {
       calls.push(url)
@@ -532,17 +541,21 @@ test('窄屏从归属草稿定位原文后可返回同一事项，桌面只移�
 
 test('录音上传失败沿用原任务重试，建会认领最后的校对稿', async () => {
   const calls = [], job = { id: 17, raw_text: '说话人 1：更换滤芯。', raw_segments_json: [], speaker_map_json: {} }
-  respond = ({ url, data }) => {
+  const audioTask = ticket('speech_transcribe', { meeting_id: null, speech_job_id: 17 })
+  respond = ({ url, data, params }) => {
     calls.push(url)
-    if (url.endsWith('/transcribe')) {
-      assert.equal(data.get('duration_seconds'), '12')
-      return { code: 50202, data: { job_id: 17 } }
+    if (url.endsWith('transcribe')) {
+      assert.equal(params.background, true)
+      if (data) assert.equal(data.get('duration_seconds'), '12')
+      return { code: 0, data: { ...audioTask, id: data ? 71 : 72 } }
     }
+    if (url.endsWith('/71')) return { code: 0, data: { ...audioTask, status: 'failed', error_message: '录音服务暂时中断' } }
+    if (url.endsWith('/72')) return { code: 0, data: success({ ...audioTask, id: 72 }, job) }
     if (url.endsWith('/meetings')) {
       assert.equal(JSON.parse(data).speech_job_id, 17); assert.equal(JSON.parse(data).raw_text, '何工：更换两组滤芯。')
       return { code: 0, data: { id: 2 } }
     }
-    return { code: 0, data: { ...job, status: url.endsWith(':transcribe') ? 'pending_review' : 'failed' } }
+    return { code: 0, data: { ...job, status: calls.includes('/v1/background-tasks/72') ? 'pending_review' : 'failed' } }
   }
   globalThis.window = { clearTimeout }
   try {
@@ -555,6 +568,161 @@ test('录音上传失败沿用原任务重试，建会认领最后的校对稿',
       form.audioPanel = { ready: true, draftProof: s.draftProof }
       assert.equal(await form.submit('open'), true)
     })
-    assert.deepEqual(calls, ['/v1/speech/transcribe', '/v1/speech/jobs/17', '/v1/speech/jobs/17:transcribe', '/v1/meetings'])
+    assert.deepEqual(calls, ['/v1/speech/transcribe', '/v1/background-tasks/71', '/v1/speech/jobs/17', '/v1/speech/jobs/17:transcribe',
+      '/v1/background-tasks/72', '/v1/speech/jobs/17', '/v1/meetings'])
   } finally { delete globalThis.window }
+})
+
+test('队列显示活动数、分段进度、失败原因与草稿文件名，会议任务返回对应页签', async () => {
+  const { queue, taskLocation } = await vite.ssrLoadModule('/src/utils/backgroundTasks.ts')
+  const jobs = [
+    ticket('minutes_generate', { status: 'running', progress_text: '第 2/3 段' }),
+    ticket('allocation_suggest', { id: 72, status: 'queued' }),
+    ticket('speech_transcribe', { id: 73, status: 'failed', error_message: '录音服务暂时中断' }),
+    ticket('speech_transcribe', { id: 74, meeting_id: null, status: 'succeeded', title: '录音转写 · 物流排班.m4a' }),
+  ]
+  try {
+    queue.value = { active_count: 2, tasks: jobs }
+    const html = await render('TaskQueue', (name, s) => { if (name === 'TaskQueue') s.open = true })
+    for (const label of ['排队中', '进行中', '第 2/3 段', '已完成', '失败', '录音服务暂时中断', '物流排班.m4a']) assert.ok(html.includes(label), label)
+    assert.match(html, /class="queue-count">2</)
+    assert.deepEqual(jobs.map(job => taskLocation(job)?.query), [
+      { tab: undefined, task: '71' }, { tab: 'projects', task: '72' }, { tab: 'audio', task: '73' }, undefined,
+    ])
+  } finally { queue.value = { active_count: 0, tasks: [] } }
+})
+
+test('会议录音在入队前被判为损坏时提示重选，保留会议且不轮询任务', async () => {
+  const calls = []
+  respond = ({ url, params, data }) => {
+    calls.push(url)
+    assert.equal(params.background, true)
+    assert.equal(data.get('file').name, '站点巡检.m4a')
+    return { code: 42200, message: '录音文件内容无效' }
+  }
+  globalThis.window = { clearTimeout }
+  try {
+    const html = await render('AudioProofreadPanel', async (name, s) => {
+      if (name !== 'AudioProofreadPanel') return
+      s.loading = false
+      await s.select(new File(['无效文件头'], '站点巡检.m4a'), 15)
+      await s.transcribe()
+      assert.equal(s.file, null); assert.equal(s.retryId, undefined)
+    }, { meetingId: 2 })
+    assert.match(html, /请重新选择有效的录音文件/); assert.deepEqual(calls, ['/v1/meetings/2/audio'])
+  } finally { delete globalThis.window }
+})
+
+test('离开页面后可按后台编号重新接回任务，读到进行中进度后再取最终结果', async () => {
+  const { effectScope } = await import('vue')
+  const { useBackgroundTask } = await vite.ssrLoadModule('/src/utils/backgroundTasks.ts')
+  const task = ticket('allocation_suggest'), allocations = { allocations: [], stale_items: [] }
+  const session = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    setItem: (k, v) => session.set(k, v), getItem: k => session.get(k), removeItem: k => session.delete(k),
+  } })
+  const first = effectScope(), second = effectScope()
+  try {
+    const leaving = first.run(() => useBackgroundTask('allocation_suggest', 2))
+    // 入队网络响应可能在卸载后才到，此时仍要记下编号，避免再次提交。
+    first.stop()
+    assert.equal(await leaving.follow(task), undefined)
+    let reads = 0
+    respond = ({ method, url }) => {
+      assert.equal(method, 'get'); assert.equal(url, '/v1/background-tasks/71')
+      return { code: 0, data: ++reads === 1 ? { ...task, status: 'running', progress_text: '正在核对项目条目' } : success(task, allocations) }
+    }
+    const returning = second.run(() => useBackgroundTask('allocation_suggest', 2))
+    assert.equal(returning.pending(), task.id)
+    const completion = returning.follow(returning.pending())
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(returning.progress.value, '正在核对项目条目')
+    assert.deepEqual(await completion, allocations)
+    returning.forget(task.id); assert.equal(returning.pending(), undefined)
+  } finally {
+    second.stop()
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original)
+    else delete globalThis.sessionStorage
+  }
+})
+
+test('过时结论与任务按项目、条目和原会议处置，历史保留来源与快照', async () => {
+  const row = { id: 91, project_id: 9, project_name: '电站轮检', entity_type: 'task', entity_id: 4, code: 'T-004',
+    title: '核对电表', source_meeting_id: 18, source_meeting_title: '值班交接', action_kind: 'created' }
+  const calls = [], updates = []
+  respond = ({ method, url, data }) => { calls.push([method, url, JSON.parse(data)]); return { code: 0, data: { stale_items: [] } } }
+  for (const decision of ['keep', 'withdraw']) {
+    const item = decision === 'keep' ? row : { ...row, entity_type: 'conclusion', code: 'C-004', action_kind: 'updated' }
+    const html = await render('StaleItems', (name, s) => name === 'StaleItems' && s.resolve(item, decision),
+      { items: [item], onRefresh: value => updates.push(value) })
+    assert.ok(html.includes(item.code) && html.includes(item.source_meeting_title))
+    assert.ok(html.includes(item.action_kind === 'created' ? '旧版纪要新建' : '旧版纪要推进'))
+    assert.deepEqual(calls.at(-1), ['post', '/v1/projects/9/stale-items:resolve', { entity_type: item.entity_type, entity_id: 4, source_meeting_id: 18, decision }])
+  }
+  assert.deepEqual(updates, [{ stale_items: [] }, { stale_items: [] }])
+  assert.doesNotMatch(await render('StaleItems', () => {}, { items: [] }), /待核对的过时项目条目/)
+  const html = await render('ProjectEvents', () => {}, { events: ['keep', 'withdraw'].map((d, i) => ({
+    ...event, id: i + 1, action: d + '_stale_item', source_kind: 'manual', before_snapshot: { status: 'done' }, after_snapshot: { status: i ? 'todo' : 'done' },
+  })) })
+  for (const label of ['确认保留旧条目', '撤回过时条目', '已完成', '未开始', '相关会议']) assert.ok(html.includes(label), label)
+})
+
+test('仅建会直接展示生成入口，修改会议日期显示建议，关闭提醒保留纪要草稿', async () => {
+  const calls = []
+  respond = ({ url }) => { calls.push(url); return { code: 0, data: url.endsWith('/document') ? originalDoc : { ...textMeeting, has_minutes: false } } }
+  const empty = await render('MeetingWorkbenchView', (name, s) => name === 'MeetingWorkbenchView' && s.openWorkbench())
+  assert.match(empty, /尚无已保存纪要/); assert.deepEqual(calls, ['/v1/meetings/2', '/v1/meetings/2/document'])
+  const warning = { item_id: 12, content: '复查气压', due_date_raw: '明日下午', current_due_display: '12月5日下午', suggested_due_display: '12月7日下午' }
+  const minutes = { id: 10, revision_no: 3, status: 'saved', document_id: 5, summary: '检修记录', summary_source_refs: [], conclusions: [], action_items: [], pending_items: [] }
+  let view
+  respond = ({ url, method }) => {
+    calls.push(method + ' ' + url)
+    return { code: 0, data: { ...minutes, date_change_warnings: url.endsWith(':dismiss-date-warnings') ? [] : [warning] } }
+  }
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name !== 'MeetingWorkbenchView') return
+    view = s; s.loading = false; s.meeting = textMeeting; s.acceptMinutes(minutes)
+    await s.meetingSaved({ ...textMeeting, meeting_date: '2026-12-06' })
+  })
+  for (const value of [warning.content, warning.due_date_raw, warning.current_due_display, warning.suggested_due_display, '定位编辑']) assert.ok(html.includes(value), value)
+  view.draft.summary = '手填检修结论'; await view.dismissWarnings()
+  assert.equal(calls.at(-1), 'post /v1/meetings/2/minutes:dismiss-date-warnings')
+  assert.deepEqual(view.minutes.date_change_warnings, []); assert.equal(view.draft.summary, '手填检修结论')
+})
+
+test('编辑冲突时保留手填字段，读取新版后合并他人修改，按新版本提交', async () => {
+  const item = { id: 4, title: '切换主泵', owner: '张工', status: 'todo', revision_no: 2 }
+  const latest = { ...item, status: 'in_progress', revision_no: 3 }, writes = []
+  respond = ({ method, data }) => {
+    if (method === 'get') return { code: 0, data: [latest] }
+    writes.push(JSON.parse(data))
+    return writes.length === 1 ? { code: 40901, message: '版本已更新' } : { code: 0, data: {} }
+  }
+  let dialog
+  const html = await render('ProjectItemDialog', async (name, s) => {
+    if (name !== 'ProjectItemDialog') return
+    dialog = s; s.fields.owner = '何工'; assert.equal(await s.save(), false)
+  }, { projectId: 9, kind: 'task', item })
+  assert.match(html, /重新读取最新内容/); assert.equal(dialog.fields.owner, '何工')
+  await dialog.reloadItem()
+  assert.equal(dialog.fields.owner, '何工'); assert.equal(dialog.fields.status, 'in_progress')
+  assert.equal(await dialog.save(), true)
+  assert.deepEqual(writes, [{ owner: '何工', expected_revision: 2 }, { owner: '何工', expected_revision: 3 }])
+})
+
+test('项目和条目编辑共用离开保护，取消保留草稿，保存失败留在原页', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  await render('ProjectDetailView', async (name, s) => {
+    if (name !== 'ProjectDetailView') return
+    for (const key of ['projectForm', 'itemForm']) {
+      s[key] = { dirty: true, busy: false, save: async () => false }
+      for (const [choice, allowed] of [['cancel', false], ['accept', false], ['discard', true]]) {
+        const leaving = s.mayClose()
+        assert.match(decision.value.title, /未保存/)
+        answer(choice); assert.equal(await leaving, allowed)
+      }
+      s[key] = undefined
+    }
+  })
 })

@@ -4,6 +4,7 @@ import { getCapabilities } from './api/stage1'
 import { errorText } from './api/client'
 import type { Capabilities } from './types/stage1'
 import { limitsKey } from './utils/transcript'
+import TaskQueue from './components/TaskQueue.vue'
 import CurrentTimePanel from './components/CurrentTimePanel.vue'
 import AppDialog from './components/AppDialog.vue'
 import { answer, decision } from './utils/decisions'
@@ -35,7 +36,7 @@ onMounted(refresh)
           :title="serviceError || capabilities?.llm.model || '刷新能力状态'" @click="refresh">
           <i></i>{{ serviceError ? '能力未连接' : capabilities ? (capabilities.llm.available ? (capabilities.llm.mode === 'mock' ? '模拟模型' : '模型可用') : '模型未就绪') : '连接中' }}
         </button>
-        <CurrentTimePanel />
+        <TaskQueue /><CurrentTimePanel />
       </div>
     </div>
   </header>

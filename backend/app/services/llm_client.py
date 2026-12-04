@@ -19,6 +19,7 @@ from app.schemas.llm import Extraction, SummarySections
 from .summary_builder import as_sections
 from .meeting_service import distinct_names
 from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
+from .background import batch_progress
 from .transcript import prepare
 
 PROMPT_VERSION = "minutes-v3.6.1"
@@ -66,6 +67,11 @@ def chunks(segments):
             size += len(part) + 1
     if batch:
         yield batch
+
+
+def require_available(config):
+    if config.llm_mode != "mock" and not config.llm_api_key.get_secret_value():
+        raise AppError(503, 50301, "尚未配置模型密钥")
 
 
 def build_client(config):
@@ -143,14 +149,17 @@ def _delay(exc, retries):
     return .25 * 2**retries
 
 
-def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message, *, biz_type=None):
-    """同一次业务请求共享客户端及超时预算，每次模型尝试单独写日志。"""
-    deadline = time.monotonic() + config.llm_timeout_seconds
+def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message, *, biz_type=None, progress=None):
+    """各段独立计时，共享整场总预算与客户端；每次尝试单独写日志。"""
+    overall = time.monotonic() + config.llm_total_timeout_seconds
+    batches = list(batches)
+    progress = progress or batch_progress.get()
     client = None
     results = []
     attempt_no = 0
     try:
-        for payload, offline in batches:
+        for index, (payload, offline) in enumerate(batches, 1):
+            deadline = min(overall, time.monotonic() + config.llm_timeout_seconds)
             messages = [{"role": "system", "content": prompt}, {"role": "user", "content": payload}]
             retries, repaired = 0, False
             while True:
@@ -168,12 +177,13 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                         raw = offline().model_dump_json()
                         stats.update(finish_reason="stop", response_excerpt=raw[:512])
                     else:
-                        if not config.llm_api_key.get_secret_value():
-                            raise AppError(503, 50301, "尚未配置模型密钥")
+                        require_available(config)
                         if client is None:
                             client = build_client(config)
                         raw = _read_completion(client, config, messages, deadline, stats)
                     result = parse(raw)
+                    if time.monotonic() >= deadline:
+                        raise AppError(504, 50401, "模型调用超时")
                     results.append(result)
                     stats["status"] = "success"
                     break
@@ -202,6 +212,8 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                         log_session.add(LLMCallLog(**stats))
                 if delay:
                     time.sleep(delay)
+            if progress:
+                progress(index, len(batches))
     finally:
         if client:
             client.close()

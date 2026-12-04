@@ -235,7 +235,8 @@ def backfill(session):
 
 
 def upgrade(conn):
-    for migration in (LEDGER, LEDGER.with_name("004_system_meeting_deletion.sql")):
+    for migration in (LEDGER, LEDGER.with_name("004_system_meeting_deletion.sql"),
+                      LEDGER.with_name("005_background_tasks_and_guards.sql")):
         sql = migration.read_text(encoding="utf-8")
         checksum = sha256(sql.encode()).hexdigest()
         old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": migration.stem})
@@ -246,7 +247,9 @@ def upgrade(conn):
         if migration == LEDGER:
             minute_constraint(conn)
             add_columns(conn)
-        conn.exec_driver_sql(sql.rstrip().rstrip(";"))
+        for statement in sql.split(";"):
+            if statement.strip():
+                conn.exec_driver_sql(statement)
         if migration == LEDGER:
             with Session(bind=conn) as session:
                 backfill(session)

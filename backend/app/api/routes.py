@@ -12,6 +12,7 @@ from app.core.errors import AppError, ok
 from app.schemas.api import (AuditOut, Capabilities, DocumentCreate, DocumentOut, Envelope, Generate, Health,
                              MeetingCreate, MeetingEdit, MeetingOut, MetadataExtractOut, MinutesEdit, MinutesOut,
                              ParsedDocumentOut, TimeInfo, TranscriptInput)
+from app.schemas.projects import BackgroundTaskOut
 from app.services.transcript_file import read_transcript
 from app.services import export_service, llm_client, meeting_service, minutes_service, system_service
 
@@ -169,9 +170,9 @@ def audit_logs(request: Request, meeting_id: int):
     return ok(meeting_service.history(request.app.state.db, meeting_id))
 
 
-@router.post("/meetings/{meeting_id}/minutes:generate", response_model=Envelope[MinutesOut])
-def generate(request: Request, meeting_id: int, body: Generate = Generate()):
-    return ok(minutes_service.generate(request.app.state.db, request.app.state.settings, meeting_id, body))
+@router.post("/meetings/{meeting_id}/minutes:generate", response_model=Envelope[MinutesOut | BackgroundTaskOut])
+def generate(request: Request, meeting_id: int, body: Generate = Generate(), background: bool = False):
+    return ok(minutes_service.generate(request.app.state.db, request.app.state.settings, meeting_id, body, request.app.state.queue if background else None))
 
 
 @router.get("/meetings/{meeting_id}/minutes", response_model=Envelope[MinutesOut])
@@ -192,3 +193,7 @@ def export(request: Request, minutes_id: int, format: Literal["docx", "xlsx", "m
     encoded = quote(filename, safe="")
     attachment = f'attachment; filename="minutes-{minutes_id}.{format}"; ' + f"filename*=UTF-8''{encoded}"
     return Response(content, media_type=export_service.FORMATS[format], headers={"Content-Disposition": attachment})
+
+@router.post("/meetings/{meeting_id}/minutes:dismiss-date-warnings", response_model=Envelope[MinutesOut])
+def dismiss_date_warnings(request: Request, meeting_id: int):
+    return ok(minutes_service.dismiss_warnings(request.app.state.db, meeting_id))

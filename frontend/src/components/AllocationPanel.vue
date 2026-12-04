@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, errorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
@@ -8,13 +8,20 @@ import { requestNumber } from '../utils/requestId'
 import { ask } from '../utils/decisions'
 import { namedOptions } from '../utils/selectOptions'
 import ActionItemMeta from './ActionItemMeta.vue'
+import { useBackgroundTask } from '../utils/backgroundTasks'
+import StaleItems from './StaleItems.vue'
 import AppSelect from './AppSelect.vue'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 import ProjectItemFields from './ProjectItemFields.vue'
 import ProjectSources from './ProjectSources.vue'
 
-const props = defineProps<{ meetingId: number }>()
+const props = defineProps<{ meetingId: number; taskId?: number; revision?: number }>()
 const emit = defineEmits<{ confirmed: [] }>()
+const tracker = useBackgroundTask('allocation_suggest', props.meetingId)
+const suggesting = ref(false)
+let openedTask: number | undefined
+let alive = true
+onBeforeUnmount(() => { alive = false })
 const decisions = [{ value: 'assign_existing', label: '归入已有项目' }, { value: 'assign_new', label: '新建项目' },
   { value: 'unassign', label: '暂不归属' }] as const
 const projects = ref<ProjectOut[]>([]), data = ref<AllocationsOut>(), choices = ref<Record<number, AllocationDraft>>({})
@@ -43,24 +50,42 @@ async function fetchItems(id: number) {
   try { return items.value[id] = await work }
   finally { if (pending.get(id) === work) pending.delete(id) }
 }
-async function load(suggest = false) {
+async function load(suggest = false, taskId?: number) {
   if (busy.value) return
   if (changed.value.length && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
   busy.value = true; error.value = ''; message.value = ''; failedProject.value = undefined
   reloadNeeded.value = false
-  let reading = !suggest
+  suggesting.value = !!(suggest || taskId)
+  tracker.progress.value = ''
+  let reading = !suggesting.value
   try {
     // 初次读取只显示已确认结果；主动识别后才把本次响应中的建议填入同版本草稿。
-    const response = suggest ? await suggestAllocations(props.meetingId) : undefined
+    let response: AllocationsOut | undefined, receiptId = taskId
+    if (suggest || taskId) {
+      try {
+        const task = taskId || await suggestAllocations(props.meetingId)
+        receiptId = typeof task === 'number' ? task : task.id
+        openedTask = props.taskId || receiptId
+        response = await tracker.follow(task)
+      } catch (cause) {
+        // 从失败任务进入也要展示现行事项，让用户能继续手工归属。
+        if (data.value) throw cause
+        error.value = errorText(cause)
+      }
+    }
+    if (!alive) return
     reading = true
     const [list, value] = await Promise.all([listProjects(), getAllocations(props.meetingId)])
     const recommendations = new Map(response?.allocations.map(r => [r.minutes_item_id, r.suggestion]))
+    if (!alive) return
     projects.value = list
     items.value = {}
     const ids = new Set(value.allocations.map(r => r.applied_project_id))
     for (const rec of recommendations.values()) if (rec?.project_id && list.some(p => p.id === rec.project_id)) ids.add(rec.project_id)
     await Promise.all([...ids].map(id => id ? fetchItems(id) : undefined))
+    if (!alive) return
     accept(value)
+    if (receiptId && response) tracker.forget(receiptId)
     if (response) {
       if (response.minutes_revision !== value.minutes_revision || response.allocation_revision !== value.allocation_revision) {
         message.value = '会议事项已更新，请重新识别建议。'
@@ -77,9 +102,38 @@ async function load(suggest = false) {
       message.value = suggested.value.size ? '建议已填入，请核对后确认归属。' : '没有明确的归属建议，可手动选择。'
     }
   } catch (cause) { error.value = errorText(cause); reloadNeeded.value = reading || isConflict(cause) }
+  finally { busy.value = false; suggesting.value = false }
+}
+onMounted(() => { openedTask = props.taskId || tracker.pending(); void load(false, openedTask) })
+// 用户快速离开再返回时，入队回执可能晚于本页首次读取，等表单空闲再接回任务。
+watch([() => props.taskId || tracker.pending(), busy], ([id, working]) => {
+  if (id && !working && openedTask !== id && (props.taskId || !changed.value.length)) {
+    openedTask = id
+    void load(false, id)
+  }
+})
+watch(() => props.revision, () => {
+  if (!changed.value.length && !busy.value) void load()
+  else { reloadNeeded.value = true; error.value = '会议纪要已更新，请重新读取归属并核对当前修改。' }
+})
+async function refreshStale() {
+  emit('confirmed')
+  if (!changed.value.length) { await load(); return }
+  // 处置旧条目后保留本地编辑和原提交版本，避免用新版本号覆盖并发修改。
+  busy.value = true
+  try {
+    const previous = data.value!
+    const fresh = await getAllocations(props.meetingId)
+    previous.stale_items = fresh.stale_items
+    if (fresh.minutes_revision === previous.minutes_revision && fresh.allocation_revision === previous.allocation_revision + 1 &&
+        changed.value.every(id => fresh.allocations.some(row => row.minutes_item_id === id && JSON.stringify(allocationDraft(row)) === original.value[id]))) {
+      previous.allocation_revision = fresh.allocation_revision
+    }
+    items.value = {}
+    await Promise.all([...new Set(Object.values(choices.value).map(d => d.projectId))].map(id => id && fetchItems(id)))
+  } catch (cause) { error.value = errorText(cause); reloadNeeded.value = true }
   finally { busy.value = false }
 }
-onMounted(() => load())
 function isConflict(cause: unknown) {
   return cause instanceof ApiError && [40901, 40903].includes(cause.code)
 }
@@ -146,7 +200,8 @@ function selectTarget(row: AllocationOut, action: WriteAction, targetId?: number
   else chooseTarget(draft, row, action, targetId, draft.projectId ? items.value[draft.projectId] : undefined)
 }
 async function confirm() {
-  if (!data.value || !changed.value.length || busy.value) return
+  if (busy.value || !data.value) return false
+  if (!changed.value.length) return true
   reloadNeeded.value = false; failedProject.value = undefined; error.value = ''; message.value = ''
   missingProject.value = changed.value.find(id => choices.value[id].decision === 'assign_existing' && !choices.value[id].projectId)
   if (missingProject.value !== undefined) {
@@ -154,7 +209,7 @@ async function confirm() {
     const field = form.value?.querySelector(`[data-project-for="${missingProject.value}"]`)
     field?.querySelector('button')?.focus({ preventScroll: true })
     field?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    return
+    return false
   }
   busy.value = true
   let reading = false
@@ -168,13 +223,16 @@ async function confirm() {
     projects.value = await listProjects()
     const ids = [...new Set(data.value.allocations.map(r => r.applied_project_id))]
     await Promise.all(ids.map(id => id ? fetchItems(id) : undefined))
-  } catch (cause) { error.value = errorText(cause); reloadNeeded.value = reading || isConflict(cause) }
+    return true
+  } catch (cause) { error.value = errorText(cause); reloadNeeded.value = reading || isConflict(cause); return false }
   finally { busy.value = false }
 }
+defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed(() => busy.value && !suggesting.value), save: confirm })
 </script>
 <template>
   <section class="paper editor-section">
     <div class="section-head"><h2>事项归属</h2><button :disabled="busy" @click="load(true)">AI 识别归属建议</button></div>
+    <StaleItems :items="data?.stale_items ?? []" :disabled="busy" @refresh="refreshStale" />
     <p v-if="error" class="notice error" role="alert">{{ error }} <button v-if="failedProject" :disabled="busy" @click="readSelectedItems(failedProject)">重新读取项目条目</button><button v-else-if="reloadNeeded" :disabled="busy" @click="load()">重新读取归属</button></p>
     <p v-else-if="message" class="notice success" role="status">{{ message }}</p>
     <fieldset v-if="data" ref="form" :disabled="busy">
@@ -212,6 +270,6 @@ async function confirm() {
       <button v-if="data.allocations.length" class="primary" :disabled="!changed.length" @click="confirm">确认归属</button>
     </fieldset>
     <ProjectEditDialog v-if="creating" :projects="projects" @saved="projectCreated" @close="creating = undefined" />
-    <p v-if="busy" class="meta" role="status">正在处理事项归属…</p>
+    <p v-if="busy" class="meta" role="status">{{ suggesting ? (tracker.progress.value || '正在提交归属建议任务…') : '正在处理事项归属…' }}</p>
   </section>
 </template>

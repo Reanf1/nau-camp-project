@@ -55,6 +55,13 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
                 fields = re.findall(r"^  (\w+)(\??):", interfaces[name], re.M)
                 assert {k for k, _ in fields} == set(model["properties"]), name
                 assert {k for k, opt in fields if not opt} == set(model.get("required", [])), name
+        for suffix in ("/speech/transcribe", "/meetings/{meeting_id}/audio", "/speech/jobs/{job_id}:transcribe",
+                       "/meetings/{meeting_id}/minutes:generate", "/meetings/{meeting_id}/allocations:suggest"):
+            op = paths["/api/v1" + suffix]["post"]
+            bg = next(p for p in op["parameters"] if p["name"] == "background")
+            assert bg["in"] == "query" and bg["schema"]["default"] is False
+            ref = op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+            assert {"$ref": "#/components/schemas/BackgroundTaskOut"} in schemas[ref]["properties"]["data"]["anyOf"]
         assert set(schemas["MetadataExtractOut"]["required"]) == {"title", "meeting_date", "meeting_hour", "participants"}
         assert schemas["DocumentOut"]["properties"]["created_at"]["format"] == "date-time"
         for url in ["/api/v1/meetings", metadata_url, "/api/v1/meetings/{meeting_id}/documents"]:

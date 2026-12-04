@@ -1,0 +1,341 @@
+"""长会议后台处理、人工复核和并发写入的接口回归，全部使用临时数据库。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from threading import Event
+import time
+import wave
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.core.errors import AppError
+from app.main import create_app
+from app.models.projects import BackgroundTask
+from app.services import asr_client, llm_client
+from conftest import API, BASE, PROJECTS, apply, choice, create, data, err, gen, project, round_of, uid
+
+TASKS = API + "/background-tasks"
+
+
+def wait_result(client, task):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        detail = data(client.get(f"{TASKS}/{task['id']}"))
+        if detail["status"] not in ("queued", "running"):
+            return detail
+        time.sleep(0.01)
+    pytest.fail("后台任务未在测试时限内结束")
+
+
+def wav_file(frames=100, rate=8000):
+    buf = BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((1, 2, rate, frames, "NONE", ""))
+        f.writeframes(bytes(2 * frames))
+    return buf.getvalue()
+
+
+def test_background_minutes_progress_and_allocation(client, config, monkeypatch):
+    monkeypatch.setattr(llm_client, "CHUNK_CHARS", 18)
+    mid = create(client, "林安：我负责校验仪器。\n周晓：我负责标记线缆。\n贺宁：我负责汇总记录。")["id"]
+    base = f"{BASE}/{mid}"
+    assert not data(client.get(base))["has_minutes"]
+    err(client.post(base + "/allocations:suggest?background=true"), 409, 40903)
+    assert data(client.get(TASKS)) == {"tasks": [], "active_count": 0}
+    started, release = Event(), Event()
+    original = llm_client.mock_extract
+    count = 0
+
+    def pause(batch):
+        nonlocal count
+        count += 1
+        if count == 2:
+            started.set()
+            assert release.wait(5)
+        return original(batch)
+
+    monkeypatch.setattr(llm_client, "mock_extract", pause)
+    task = data(client.post(base + "/minutes:generate?background=true"))
+    try:
+        assert task["status"] == "queued" and task["meeting_id"] == mid and started.wait(5)
+        assert data(client.get(base))["has_minutes"]
+        page = data(client.get(TASKS, params={"limit": 1}))
+        (row,) = page["tasks"]
+        assert (page["active_count"], row["status"], row["progress_current"]) == (1, "running", 1)
+        assert row["progress_total"] >= 2 and row["progress_text"] == f"第 1/{row['progress_total']} 段"
+        err(gen(client, mid), 409, 40902)
+    finally:
+        release.set()
+    done = wait_result(client, task)
+    assert done["status"] == "succeeded" and done["result"] == data(client.get(base + "/minutes"))
+    assert all(done[k].endswith("+00:00") for k in ("created_at", "started_at", "updated_at", "finished_at"))
+    cached = data(client.post(base + "/minutes:generate?background=true"))
+    assert wait_result(client, cached)["result"] == done["result"]
+    suggestion = wait_result(client, data(client.post(base + "/allocations:suggest?background=true")))
+    assert suggestion["task_type"] == "allocation_suggest" and len(suggestion["result"]["allocations"]) == 3
+    assert len(data(client.get(TASKS, params={"limit": 1}))["tasks"]) == 1
+
+
+def test_concurrent_sync_and_background_suggestions(client, monkeypatch):
+    from app.services import project_llm
+
+    mid, _ = round_of(client, "林安：我负责校验仪器。")
+    endpoint = f"{BASE}/{mid}/allocations:suggest"
+    original = project_llm.suggest
+    started, release = Event(), Event()
+
+    def waiting(*args):
+        started.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(project_llm, "suggest", waiting)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sync = pool.submit(client.post, endpoint)
+        try:
+            assert started.wait(5)
+            err(client.post(endpoint, params={"background": True}), 409, 40902)
+            assert data(client.get(TASKS))["tasks"] == []
+        finally:
+            release.set()
+        assert data(sync.result())["allocations"]
+    started.clear()
+    release.clear()
+    task = data(client.post(endpoint, params={"background": True}))
+    try:
+        assert started.wait(5)
+        err(client.post(endpoint), 409, 40902)
+    finally:
+        release.set()
+    assert wait_result(client, task)["status"] == "succeeded"
+
+
+def test_batch_timeout_and_total_budget(client, config, monkeypatch):
+    from types import SimpleNamespace
+    from app.schemas.llm import SummarySections
+    from app.services import llm_client as llm
+
+    # 用可控时钟模拟每段耗时，不在测试中等待真实的 90 秒。
+    clock = [0.0]
+    monkeypatch.setattr(llm, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    config.llm_timeout_seconds, config.llm_total_timeout_seconds = 90, 210
+
+    def work():
+        clock[0] += 75
+        return SummarySections()
+
+    progress = []
+    with pytest.raises(AppError) as exc:
+        llm._call_batches(
+            client.app.state.db,
+            config,
+            None,
+            "",
+            [("段", work)] * 3,
+            SummarySections.model_validate_json,
+            "格式无效",
+            progress=lambda i, n: progress.append((i, n)),
+        )
+    assert exc.value.code == 50401 and progress == [(1, 3), (2, 3)]
+
+
+def test_audio_validation_and_async_retry(client, config, monkeypatch):
+    base = f"{BASE}/{data(client.post(BASE, json={'title': '复核', 'input_mode': 'audio', 'meeting_datetime': '2027-05-02T09:30'}))['id']}"
+    opts = dict(params={"background": True}, data={"request_id": uid()})
+    for ext in ("wav", "mp3", "m4a", "flac", "ogg", "aac", "webm"):
+        bad = wav_file()[:-10] if ext == "wav" else b"this is a text document"
+        err(client.post(base + "/audio", files={"file": ("x." + ext, bad)}, **opts), 422, 42200)
+    for blob in (b"text\x00bytes", b"%PDF-1.7", b"PK\x03\x04abc"):
+        err(client.post(BASE + "/parse-document", files={"file": ("x.txt", blob)}), 422, 42200)
+    assert data(client.get(TASKS))["tasks"] == data(client.get(base + "/audio/jobs")) == []
+    assert (config.max_audio_upload_mb, config.max_audio_duration_seconds, config.asr_timeout_seconds) == (
+        100,
+        3600,
+        600,
+    )
+    with monkeypatch.context() as m:
+
+        def fail(*args):
+            raise AppError(502, 50202, "暂时无法转写")
+
+        m.setattr(asr_client, "transcribe", fail)
+        task = data(client.post(base + "/audio", files={"file": ("x.wav", wav_file())}, **opts))
+        error = wait_result(client, task)
+        assert error["status"] == "failed" and error["error_message"] == "暂时无法转写"
+    replay = data(client.post(base + "/audio", files={"file": ("x.wav", wav_file())}, **opts))
+    assert replay["id"] == task["id"] and replay["speech_job_id"] == task["speech_job_id"]
+    retry = data(client.post(f"{API}/speech/jobs/{task['speech_job_id']}:transcribe?background=true"))
+    assert wait_result(client, retry)["result"]["status"] == "pending_review"
+    err(client.post(base + "/minutes:generate?background=true"), 409, 40905)
+
+
+def test_container_headers_and_long_recording(client):
+    from app.services.audio_file import check_audio
+
+    # 各容器的首块单独校验，避免资源文件和外部解码器依赖。
+    prefixes = {
+        "mp3": b"ID3\x04\0\0\0\0\0\0" + b"\xff\xfb\x90\x00" + bytes(413),
+        "m4a": b"\0\0\0\x10ftypM4A " + bytes(4),
+        "flac": b"fLaC\x80\0\0\x22" + bytes(34) + b"\xff\xf8",
+        "ogg": b"OggS" + bytes(22) + b"\x01\x08OpusHead",
+        "aac": b"\xff\xf1\x50\x80\x01\x1f\xfc\0",
+        "webm": b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67",
+    }
+    for ext, blob in prefixes.items():
+        check_audio(BytesIO(blob), ext, len(blob), 3600)
+        with pytest.raises(AppError) as exc:
+            check_audio(BytesIO(blob[:6]), ext, 6, 3600)
+        assert exc.value.code == 42200
+    # 低采样率的合成 WAV 可以精确覆盖整小时边界，不写入超大夹具。
+    endpoint = API + "/speech/transcribe"
+    for seconds in (3600, 3601):
+        blob = wav_file(frames=seconds * 10, rate=10)
+        response = client.post(
+            endpoint, files={"file": ("长会.wav", blob)}, data={"request_id": uid()}, params={"background": True}
+        )
+        if seconds == 3600:
+            assert wait_result(client, data(response))["result"]["status"] == "pending_review"
+        else:
+            err(response, 413, 41300)
+
+
+def test_restart_releases_queued_minutes_and_running_speech(config, monkeypatch):
+    with TestClient(create_app(config)) as first:
+        monkeypatch.setattr(first.app.state.queue, "dispatch", lambda task, work: task)
+        mid = create(first, "周晓：我负责整理库存。")["id"]
+        pending = data(first.post(f"{BASE}/{mid}/minutes:generate?background=true"))
+        audio = data(
+            first.post(
+                API + "/speech/transcribe?background=true",
+                data={"request_id": uid()},
+                files={"file": ("草稿.wav", wav_file())},
+            )
+        )
+        with first.app.state.db.write() as s:
+            s.get(BackgroundTask, audio["id"]).status = "running"
+        assert data(first.get(TASKS, params={"limit": 1}))["active_count"] == 2
+    with TestClient(create_app(config)) as client:
+        for task in (pending, audio):
+            detail = wait_result(client, task)
+            assert detail["status"] == "failed" and detail["error_message"] == "服务已重启，任务已中断，请重新发起"
+        assert not data(client.get(f"{BASE}/{mid}"))["has_minutes"]
+        assert data(gen(client, mid))["status"] == "saved"
+        assert (
+            data(client.post(f"{API}/speech/jobs/{audio['speech_job_id']}:transcribe"))["status"]
+            == "pending_review"
+        )
+
+
+def test_stale_contributions_keep_withdraw_and_resync(client):
+    pid = project(client)
+    project_url = f"{PROJECTS}/{pid}"
+    a, minutes = round_of(client, "林安：我负责校验仪器。\n周晓：我负责标记线缆。\n贺宁：会议决定采用轮班制度。")
+    first, second = [i["id"] for i in minutes["action_items"]]
+    (decision,) = minutes["conclusions"]
+    apply(
+        client,
+        a,
+        choice(first, pid, "create_task"),
+        choice(second, pid, "create_task"),
+        choice(decision["id"], pid, "create_conclusion"),
+    )
+    tid, deleted = [r["id"] for r in data(client.get(project_url + "/tasks"))]
+    b, newer = round_of(client, "林安：会议决定采用校验结果。")
+    apply(client, b, choice(newer["conclusions"][0]["id"], pid, "update_task", target=tid, status="done"))
+    base = f"{BASE}/{a}"
+    data(
+        client.post(base + "/documents", json={"raw_text": "林安：我负责校验传感器。", "confirm_overwrite": True})
+    )
+    updated = data(gen(client, a, mode="regenerate", confirm_overwrite=True))
+    details = data(client.get(project_url))
+    stale = data(client.get(base + "/allocations"))["stale_items"]
+    assert stale == details["stale_items"] and len(stale) == 3
+    for entry in stale:
+        assert entry["action_kind"] == "created" and entry["source_meeting_id"] == a
+        decision = "keep" if entry["entity_type"] == "conclusion" else "withdraw"
+        response = data(
+            client.post(
+                project_url + "/stale-items:resolve",
+                json=dict(
+                    entity_type=entry["entity_type"],
+                    entity_id=entry["entity_id"],
+                    source_meeting_id=a,
+                    decision=decision,
+                ),
+            )
+        )
+    assert not response["stale_items"] and any(m["id"] == a and m["needs_resync"] for m in response["meetings"])
+    apply(client, a, dict(minutes_item_id=updated["action_items"][0]["id"], decision="unassign"))
+    assert not any(m["needs_resync"] for m in data(client.get(project_url))["meetings"])
+    assert [(t["id"], t["status"]) for t in data(client.get(project_url + "/tasks"))] == [(tid, "done")]
+    assert len(data(client.get(project_url + "/conclusions"))) == 1
+    # B 会议当时仅推进既有任务，失源后应标为 updated，并支持单独撤回。
+    data(
+        client.post(f"{BASE}/{b}/documents", json={"raw_text": "林安：记录下次议题。", "confirm_overwrite": True})
+    )
+    data(gen(client, b, mode="regenerate", confirm_overwrite=True))
+    (update,) = data(client.get(f"{BASE}/{b}/allocations"))["stale_items"]
+    assert (update["action_kind"], update["entity_id"], update["source_meeting_id"]) == ("updated", tid, b)
+    data(
+        client.post(
+            project_url + "/stale-items:resolve",
+            json=dict(entity_type="task", entity_id=tid, source_meeting_id=b, decision="withdraw"),
+        )
+    )
+    assert data(client.get(project_url + "/tasks")) == []
+    history = data(client.get(project_url + "/history"))
+    assert {e["action"] for e in history if e["meeting_id"] == a and e["source_kind"] == "manual"} == {
+        "keep_stale_item",
+        "withdraw_stale_item",
+    }
+    assert any(
+        e["target_id"] == deleted and e["after_snapshot"]["deleted"]
+        for e in history
+        if e["action"] == "withdraw_stale_item"
+    )
+
+
+def test_date_warnings_preserve_original_deadlines(client):
+    mid, minutes = round_of(
+        client,
+        "林安：我负责明天下午三点前提交报告。\n周晓：我负责下周三提交清单。\n贺宁：我负责12月15日提交说明。",
+    )
+    base, url = f"{BASE}/{mid}", f"{API}/minutes/{minutes['id']}"
+    original = minutes["action_items"]
+    data(client.patch(base, json={"meeting_date": "2026-12-01"}))
+    same_week = data(client.get(base + "/minutes"))["date_change_warnings"]
+    assert any(w["suggested_due_display"] == w["current_due_display"] for w in same_week)
+    data(client.patch(base, json={"meeting_date": "2026-12-08"}))
+    saved = data(client.get(base + "/minutes"))
+    warnings = saved["date_change_warnings"]
+    assert len(warnings) == 2 and {w["suggested_due_display"] for w in warnings} == {
+        "2026-12-09 15:00",
+        "2026-12-16",
+    }
+    assert saved["action_items"] == original and minutes["date_change_warnings"] == []
+    edited = data(
+        client.patch(
+            url,
+            json={"revision_no": saved["revision_no"], "items": [{"id": warnings[0]["item_id"], "confirm": True}]},
+        )
+    )
+    assert [w["item_id"] for w in edited["date_change_warnings"]] == [warnings[1]["item_id"]]
+    assert not data(client.post(base + "/minutes:dismiss-date-warnings"))["date_change_warnings"]
+    data(client.patch(base, json={"meeting_date": "2026-12-15"}))
+    assert not data(gen(client, mid, mode="regenerate", confirm_overwrite=True))["date_change_warnings"]
+
+
+def test_project_edit_checks_task_and_conclusion_revisions(client):
+    pid = project(client)
+    for group, field in (("tasks", "title"), ("conclusions", "content")):
+        coll = f"{PROJECTS}/{pid}/{group}"
+        row = data(client.post(coll, json={field: "初始"}))
+        endpoint = coll + f"/{row['id']}"
+        patch = {"expected_revision": row["revision_no"], field: "已修改"}
+        assert data(client.patch(endpoint, json=patch))["revision_no"] == row["revision_no"] + 1
+        err(client.patch(endpoint, json=patch), 409, 40901)
+        latest = data(client.patch(endpoint, json={field: "再次修改"}))
+        assert latest[field] == "再次修改"
+        data(client.delete(endpoint))
+        err(client.patch(endpoint, json={field: "并发修改", "expected_revision":latest["revision_no"]}), 409, 40901)
