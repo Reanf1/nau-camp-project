@@ -31,7 +31,7 @@
 - **短音频提问、答案朗读（TTS）与全双工实时语音（`qwen-audio-3.1-realtime-flash`）**：
   - 支持打字提问与「上传短音频提问」（云端 ASR 转写自动去除说话人前缀并回填输入框，人工改字后再提交）；
   - 已发布答案支持点击「语音朗读」（阿里云百炼 `qwen3-tts-flash` + 本地哈希缓存 + 播放/暂停/停止，朗读失败不影响看文字与出处）；
-  - 内置基于 `qwen-audio-3.1-realtime-flash` 的 **WebSocket 全双工实时语音对话**：支持声学静音判停（可调 `silence_duration_ms`）、智能语义判停与手动按键发送，支持播报中途插话三步打断（上游 `response.cancel` + 立即清空本地 24kHz PCM 队列 + 同步已播进度），并在语音提问时通过 `analyze_topic_materials` 工具调用触发后台严谨多源研判，正式五段卡片即时落库渲染、语音同步自然播报。
+  - 内置基于 `qwen-audio-3.1-realtime-flash` 的 **WebSocket 全双工实时语音对话**：支持声学静音判停（可调静音时长 `silence_duration_ms`）、智能语义判停与手动按键发送，支持播报中途插话三步打断（上游 `response.cancel` + 立即清空本地 24kHz PCM 队列 + 同步已播进度），并在语音提问时通过 `analyze_topic_materials` 工具调用触发后台严谨多源研判，正式五段卡片即时落库渲染、语音同步自然播报。
 
 
 ---
@@ -134,13 +134,13 @@ REALTIME_VOICE_VOICE=longanqian_v3.1
 
 ## 自动化测试验证
 
-前后端测试均使用 `/tmp` 隔离数据库，并已完成主控 + 独立 Codex 双线真实云端与真实无头 Edge 浏览器三分辨率回归验收（覆盖 T1 单场纪要、T2 多轮项目台账与后台队列、T3 多源冲突研判、TTS 缓存朗读与 `qwen-audio-3.1-realtime-flash` 全双工插话打断）。
+后端测试使用 `/tmp` 隔离数据库，前端单测使用模拟服务响应；并已完成主控 + 独立 Codex 双线真实云端与真实无头 Edge 浏览器三分辨率回归验收（覆盖 T1 单场纪要、T2 多轮项目台账与后台队列、T3 多源冲突研判、TTS 缓存朗读与 `qwen-audio-3.1-realtime-flash` 全双工插话打断）。
 
 ```bash
-# 后端全量测试（290 项）
+# 后端全量测试（310 项）
 cd backend && .venv/bin/python -m pytest -q
 
-# 前端类型检查、构建与单测（77 项）
+# 前端类型检查、构建与单测（81 项）
 cd frontend && npm run type-check && npm run build && node --test tests/*.test.mjs
 ```
 
@@ -150,8 +150,8 @@ cd frontend && npm run type-check && npm run build && node --test tests/*.test.m
 
 ```text
 nau-camp-project/
-├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 290 项 pytest
-├── frontend/                 # Vue 3 + TypeScript 前端工作台与 77 项单测（0 原生 <select>）
+├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 310 项 pytest
+├── frontend/                 # Vue 3 + TypeScript 前端工作台与 81 项单测（0 原生 <select>）
 ├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–006）
 ├── samples/                  # T1（01–03）、T2（04–08）与 T3（09–12）全套脱敏文本与短录音样例
 ├── docs/

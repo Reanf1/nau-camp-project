@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
 import axios from 'axios'
-import { createSSRApp, h, ref } from 'vue'
+import { createRenderer, createSSRApp, h, ref, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, createRouter, routeLocationKey, RouterView } from 'vue-router'
 import { createServer } from 'vite'
 import { canAddMaterial, canAnalyze, evidenceSlice, lockedSource, validateDocument } from '../src/utils/topic.ts'
 
@@ -283,6 +282,59 @@ test('双页并发编辑及重传遇到版本冲突，保留草稿和文件，�
     assert.equal(reupload ? writes[1].file.name : writes[1].text, reupload ? '巡检.md' : '需要复查泵站')
   }
 })
+test('切回主题页只刷新材料，合并焦点与可见事件，读取失败或离开页面不打扰用户', async t => {
+  const component = (await vite.ssrLoadModule('/src/views/TopicWorkbenchView.vue')).default
+  const tab = new EventTarget(), page = new EventTarget()
+  page.visibilityState = 'visible'
+  replaceForTest(t, globalThis, 'window', tab)
+  replaceForTest(t, globalThis, 'document', page)
+  const material = { id: 7, source_minutes_outdated: false }
+  calls = []
+  handle = ({ url }) => url.endsWith('/materials') ? [material] : url.endsWith('/decisions') ? [answer] : { id: 1 }
+  // 用客户端渲染器挂载工作台，真实执行添加和移除监听的生命周期。
+  const app = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+    .createApp({ ...component, render: () => null })
+  app.provide(ssrContextKey, {})
+  app.provide(routeLocationKey, { params: { id: '1' } })
+  const state = app.mount({}).$.setupState
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  try {
+    await settle()
+    const history = state.answers
+    assert.equal(state.active.id, answer.id)
+    calls = []
+    const pending = Promise.withResolvers()
+    handle = () => pending.promise
+    page.visibilityState = 'hidden'
+    page.dispatchEvent(new Event('visibilitychange'))
+    tab.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(calls.length, 0)
+    page.visibilityState = 'visible'
+    page.dispatchEvent(new Event('visibilitychange'))
+    tab.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.deepEqual(calls.map(c => c.url), ['/v1/topics/1/materials'])
+    assert.equal(state.loading, false)
+    pending.resolve([{ ...material, source_minutes_outdated: true }])
+    await settle()
+    assert.equal(state.materials[0].source_minutes_outdated, true)
+    assert.equal(state.answers, history)
+    assert.equal(state.active.id, answer.id)
+    handle = () => { throw new Error('连接中断') }
+    tab.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(calls.length, 2)
+    assert.equal(state.error, '')
+    assert.equal(state.materials[0].source_minutes_outdated, true)
+  } finally {
+    app.unmount()
+  }
+  tab.dispatchEvent(new Event('focus'))
+  page.dispatchEvent(new Event('visibilitychange'))
+  await settle()
+  assert.equal(calls.length, 2)
+})
 test('实时正式答案自动选中并去重，切换历史仍按各自的原始版本打开出处', async () => {
   const { state } = await render('TopicWorkbenchView')
   state.showAnswer(answer)
@@ -418,7 +470,7 @@ test('五段卡片分开事实、推断、建议与两侧出处，朗读能暂�
     assert.equal(JSON.parse(data).decision_answer_id, 31)
     return fail
       ? {
-          blob: new Blob([JSON.stringify({ code: 50203, message: '朗读服务暂时断开' })]),
+          blob: new Blob([JSON.stringify({ code: 50203, message: 'WAV 文件头无效' })]),
           headers: { 'content-type': 'application/json' }
         }
       : { blob: new Blob(['声音']), headers: { 'content-type': 'audio/mpeg' } }
@@ -463,21 +515,44 @@ test('五段卡片分开事实、推断、建议与两侧出处，朗读能暂�
     assert.equal(calls.length, 1)
     fail = true
     await state.speak()
-    assert.match(state.error, /朗读服务暂时断开/)
+    assert.equal(state.error, '暂时无法播放语音，请重试')
+    const { ApiError } = await vite.ssrLoadModule('/src/api/client.ts')
+    const { topicError } = await vite.ssrLoadModule('/src/utils/topic.ts')
+    assert.match(topicError(new ApiError(409, 40901, '版本冲突')), /材料.*最新版本/)
+    assert.match(topicError(new ApiError(429, 42901, '超过流量阈值')), /使用人数较多/)
     assert.equal(state.reading, 'idle')
   } finally {
     delete globalThis.Audio
   }
 })
-test('采集线程跨回调将 48kHz 两声道变为 16kHz 小端单声道，手动发送前冲出尾帧', async () => {
-  let Input
-  runInNewContext(readFileSync(new URL('../src/audio/pcm-input.worklet.js', import.meta.url), 'utf8'), {
-    sampleRate: 48000,
-    AudioWorkletProcessor: class {
-      port = {}
-    },
-    registerProcessor: (_, ctor) => (Input = ctor)
+function replaceForTest(t, target, name, value) {
+  const old = Object.getOwnPropertyDescriptor(target, name)
+  Object.defineProperty(target, name, { configurable: true, value })
+  t.after(() => old ? Object.defineProperty(target, name, old) : Reflect.deleteProperty(target, name))
+}
+
+function voiceSocket(t) {
+  let ws
+  const frames = []
+  replaceForTest(t, globalThis, 'WebSocket', class {
+    static OPEN = 1
+    readyState = 1
+    constructor(url) {
+      assert.equal(url, 'ws://localhost:5174/api/v1/topics/1/realtime')
+      ws = this
+    }
+    send(raw) { frames.push(JSON.parse(raw)) }
+    close() {}
   })
+  return { frames, packet: e => ws.onmessage({ data: JSON.stringify(e) }) }
+}
+
+test('采集线程跨回调将 48kHz 两声道变为 16kHz 小端单声道，手动发送前冲出尾帧', async t => {
+  let Input
+  replaceForTest(t, globalThis, 'sampleRate', 48000)
+  replaceForTest(t, globalThis, 'AudioWorkletProcessor', class { port = {} })
+  replaceForTest(t, globalThis, 'registerProcessor', (_, ctor) => { Input = ctor })
+  await import('../src/audio/pcm-input.worklet.js?worklet-test')
   const node = new Input(),
     sent = []
   node.port.postMessage = (buffer) => sent.push(buffer)
@@ -495,25 +570,106 @@ test('采集线程跨回调将 48kHz 两声道变为 16kHz 小端单声道，手
   assert.equal(quietFrame(sent[0]), false)
   assert.equal(quietFrame(new ArrayBuffer(1280)), true)
 })
-test('实时会话发送模式与静音设置，逐片播放，插话和手动打断清空队列，正式答案立即送达工作台', async () => {
-  let ws, ctx
-  const frames = [],
-    schedule = [],
-    stops = [],
-    answers = []
-  const previous = globalThis.WebSocket
-  globalThis.WebSocket = class {
-    static OPEN = 1
-    readyState = 1
-    constructor(url) {
-      assert.equal(url, 'ws://localhost:5174/api/v1/topics/1/realtime')
-      ws = this
-    }
-    send(raw) {
-      frames.push(JSON.parse(raw))
-    }
-    close() {}
+test('配置经服务端确认才启用采集，首帧锁定两项设置，重连后可重新配置', async t => {
+  const { frames, packet } = voiceSocket(t)
+  const tracks = [], nodes = [], commands = []
+  replaceForTest(t, navigator, 'mediaDevices', { async getUserMedia() {
+    const track = { stop() { this.stopped = true } }
+    tracks.push(track)
+    return { getTracks: () => [track], getAudioTracks: () => [track] }
+  } })
+  replaceForTest(t, globalThis, 'AudioContext', class {
+    audioWorklet = { async addModule() {} }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+    async resume() {}
+    async close() {}
+  })
+  replaceForTest(t, globalThis, 'AudioWorkletNode', class {
+    port = { postMessage: action => commands.push(action), close() { this.closed = true } }
+    constructor() { nodes.push(this) }
+    connect() {}
+    disconnect() { this.disconnected = true }
+  })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  let view
+  try {
+    const { html } = await render('RealtimeVoice', { topicId: 1 }, async s => {
+      view = s
+      s.expanded = true
+      s.connect()
+      packet({ type: 'session.ready' })
+      s.enableMic()
+      assert.equal(frames.at(-1).mode, 'server_vad')
+      assert.equal(tracks.length, 0)
+      packet({ type: 'session.updated', mode: 'manual', silence_duration_ms: 1500 })
+      await settle()
+      assert.equal(s.mode, 'manual')
+      assert.equal(s.silence, 1500)
+      assert.equal(s.micReady, true)
+      assert.deepEqual(commands, [])
+      // 配置变更前从旧线程发出的消息，在新配置确认后也不能发送。
+      const lateFrame = nodes[0].port.onmessage
+      s.mode = 'server_vad'
+      s.configure()
+      packet({ type: 'session.updated', mode: 'server_vad', silence_duration_ms: 1200 })
+      await settle()
+      lateFrame({ data: new ArrayBuffer(1280) })
+      assert.equal(s.audioStarted, false)
+      assert.deepEqual(commands, ['start'])
+      nodes[1].port.onmessage({ data: new ArrayBuffer(1280) })
+      assert.equal(frames.at(-1).type, 'audio.append')
+      assert.equal(s.audioStarted, true)
+      s.configure()
+      assert.equal(frames.at(-1).type, 'audio.append')
+    })
+    for (const label of ['轮次判断', '静音时长'])
+      assert.match(html, new RegExp('aria-label="' + label + '"[^>]* disabled'))
+    assert.match(html, /结束会话后重新连接/)
+    view.disconnect()
+    assert.ok(tracks.every(track => track.stopped && !track.onended))
+    assert.ok(nodes.every(node => node.port.closed && !node.port.onmessage && node.disconnected))
+    view.connect()
+    packet({ type: 'session.ready' })
+    assert.equal(frames.at(-1).type, 'session.configure')
+    assert.equal(view.audioStarted, false)
+  } finally {
+    view?.disconnect()
   }
+})
+test('兼容采集仅在手动录音时输出，完成时冲出尾帧，断开后释放迟到的授权', async t => {
+  const { useVoiceInput } = await vite.ssrLoadModule('/src/utils/voiceInput.ts')
+  const output = [], track = { stop() { this.stopped = true } }
+  let result = { getTracks: () => [track], getAudioTracks: () => [track] }
+  replaceForTest(t, navigator, 'mediaDevices', { getUserMedia: () => Promise.resolve(result) })
+  const node = { connect() {}, disconnect() { this.disconnected = true } }
+  const context = { sampleRate: 48000, createScriptProcessor: () => node,
+    createMediaStreamSource: () => ({ connect() {}, disconnect() {} }) }
+  const input = useVoiceInput({ frame: pcm => { output.push(pcm.byteLength); return true },
+    commit: () => output.push('commit'), unavailable: () => assert.fail('应能采集') })
+  await input.open(context, 'manual')
+  const block = { inputBuffer: { getChannelData: () => new Float32Array(2048).fill(0.5) } }
+  node.onaudioprocess(block)
+  assert.deepEqual(output, [])
+  input.toggle()
+  node.onaudioprocess(block)
+  input.toggle()
+  assert.deepEqual(output, [1280, 84, 'commit'])
+  input.close()
+  assert.ok(track.stopped && node.disconnected && !node.onaudioprocess)
+  const permission = Promise.withResolvers()
+  result = permission.promise
+  const opening = input.open(context, 'server_vad')
+  input.close()
+  const late = { stop() { this.stopped = true } }
+  permission.resolve({ getTracks: () => [late] })
+  await opening
+  assert.ok(late.stopped)
+  assert.equal(input.micReady.value, false)
+})
+test('实时会话逐片播放，插话清空队列，旧研判只追加历史而不覆盖当前状态', async t => {
+  let ctx
+  const { frames, packet } = voiceSocket(t)
+  const schedule = [], stops = [], answers = []
   globalThis.AudioContext = class {
     currentTime = 1
     destination = {}
@@ -539,19 +695,13 @@ test('实时会话发送模式与静音设置，逐片播放，插话和手动�
       }
     }
   }
-  const packet = (e) => ws.onmessage({ data: JSON.stringify(e) })
   const chunk = btoa('\0'.repeat(4800))
   try {
     const { state } = await render('RealtimeVoice', { topicId: 1, onAnswer: (a) => answers.push(a) })
     state.connect()
     try {
       packet({ type: 'session.ready' })
-      state.silence = 1500
-      state.configure()
-      assert.equal(frames.at(-1).silence_duration_ms, 1500)
-      state.mode = 'manual'
-      state.configure()
-      assert.equal(frames.at(-1).mode, 'manual')
+      packet({ type: 'session.updated', mode: 'manual', silence_duration_ms: 800 })
       assert.match(state.micHint, /http:\/\/localhost:5174\b/)
       state.typed = '核对换班时间'
       state.sendText()
@@ -596,17 +746,59 @@ test('实时会话发送模式与静音设置，逐片播放，插话和手动�
       state.tick()
       packet({ type: 'input_audio_buffer.speech_started' })
       assert.equal(frames.length, completed)
-      packet({ type: 'tool_call_started' })
+      packet({ type: 'response.created', response_id: '工具请求' })
+      packet({ type: 'tool_call_started', call_id: '上一轮', request_id: '旧问题' })
+      packet({ type: 'response.done', response_id: '工具请求', status: 'completed' })
+      state.interrupt()
+      assert.equal(state.status, '已打断')
+      assert.equal(frames.at(-1).type, 'interrupt')
+      packet({ type: 'tool_call_started', call_id: '本轮', request_id: '新问题' })
+      const oldAnswer = { ...answer, request_id: '旧问题' }
+      packet({ type: 'decision_answer_ready', call_id: '上一轮', answer: oldAnswer })
       assert.equal(state.status, '正在分析材料')
-      packet({ type: 'decision_answer_ready', answer })
-      assert.deepEqual(answers, [answer])
+      packet({ type: 'response.created', response_id: '回答中' })
+      packet({ type: 'response.audio.delta', response_id: '回答中', item_id: '语音', delta: chunk })
+      packet({ type: 'decision_answer_ready', call_id: '上一轮', answer: oldAnswer })
+      assert.equal(state.status, '语音播报中')
+      const currentAnswer = { ...answer, id: 32, request_id: '新问题' }
+      packet({ type: 'decision_answer_ready', call_id: '本轮', answer: currentAnswer })
+      assert.equal(state.status, '语音播报中')
+      assert.deepEqual(answers, [oldAnswer, oldAnswer, currentAnswer])
+      packet({ type: 'response.done', response_id: '回答中', status: 'completed' })
+      ctx.currentTime = schedule.at(-1) + 1
+      state.tick()
+      packet({ type: 'tool_call_started', call_id: '最后', request_id: '另一问题' })
+      packet({ type: 'decision_answer_ready', call_id: '最后', answer: oldAnswer })
+      assert.equal(state.status, '正在分析材料')
+      packet({ type: 'decision_answer_ready', call_id: '最后', answer: { ...answer, request_id: '另一问题' } })
+      assert.equal(state.status, '正在倾听')
     } finally {
       state.disconnect()
     }
   } finally {
-    globalThis.WebSocket = previous
     delete globalThis.AudioContext
   }
+})
+test('实时研判重试和新的播报会清除旧错误，迟到答案保留当前提示', async () => {
+  const published = []
+  const { state } = await render('RealtimeVoice', { topicId: 1, onAnswer: a => published.push(a.id) })
+  const first = { call_id: '首轮', request_id: '第一问' }, retry = { call_id: '重试', request_id: '第二问' }
+  const failed = { type: 'error', code: 50201, message: '研判未完成' }
+  state.receive({ type: 'tool_call_started', ...first })
+  state.receive({ ...failed, ...first })
+  assert.match(state.error, /无法得到可核对的分析结果/)
+  state.receive({ type: 'tool_call_started', ...retry })
+  assert.equal(state.error, '')
+  state.error = '连接曾中断'
+  state.receive({ type: 'decision_answer_ready', call_id: first.call_id, answer: { ...answer, request_id: first.request_id } })
+  assert.equal(state.error, '连接曾中断')
+  state.receive({ type: 'decision_answer_ready', call_id: retry.call_id, answer: { ...answer, id: 32, request_id: retry.request_id } })
+  assert.deepEqual(published, [31, 32])
+  assert.equal(state.error, '')
+  state.receive(failed)
+  assert.ok(state.error)
+  state.receive({ type: 'response.created', response_id: '新回答' })
+  assert.equal(state.error, '')
 })
 test('跨模块和详情导航更新标签页标题，取消导航保留原标题，站点图标随页面内嵌', async () => {
   globalThis.document = { title: '', addEventListener() {}, removeEventListener() {} }
@@ -628,6 +820,7 @@ test('跨模块和详情导航更新标签页标题，取消导航保留原标�
     remove()
     assert.equal(document.title, '会议纪要 · 会议工作台')
     const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+    assert.match(html, /<title>会议工作台<\/title>/)
     assert.match(decodeURIComponent(html), /rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,<svg/)
     router.options.history.destroy()
   } finally {

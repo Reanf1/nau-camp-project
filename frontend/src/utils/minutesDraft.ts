@@ -17,7 +17,7 @@ export const kindNames = { conclusion: '结论', question: '议题', action_item
 export const sections = [
   { key: 'conclusions', title: '已确定结论', add: ['conclusion'] },
   { key: 'action_items', title: '行动项清单', add: ['action_item'] },
-  { key: 'pending_items', title: '待确认事项', add: ['question', 'action_item'] },
+  { key: 'pending_items', title: '待确认事项', add: ['question', 'action_item', 'conclusion'] },
 ] as const
 
 function allItems(minutes: Minutes) {
@@ -154,7 +154,8 @@ function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
   const changes = Object.fromEntries(keys.map(key => [key, values[key]]))
   if (!original) {
     const item: ItemPatch = { item_type: row.item_type, content: row.content, ...changes }
-    if (row.item_type === 'action_item' && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
+    // 议题默认待确认；新增的结论和行动项需要显式保留待确认状态。
+    if (row.item_type !== 'question' && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
     return item
   }
   return confirm ? { id: row.id, ...changes, confirm: true } : { id: row.id, ...changes }

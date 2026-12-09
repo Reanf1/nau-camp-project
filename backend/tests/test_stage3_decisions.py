@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import IdempotencyRecord, LLMCallLog
 from app.models.projects import SpeechJob
@@ -100,11 +101,29 @@ def test_length_guard_and_no_relevant_facts(client, config, decision_topic):
 
 
 @pytest.mark.parametrize(
-    "failure", ["invalid_json", "wrong_structure", "rate_limit", "fenced_defaults", "success"]
+    ("thinking", "replies"),
+    [
+        (False, ("success",)),
+        (False, ("fenced_defaults",)),
+        (False, ("invalid", "invalid")),
+        (False, ("wrong_structure", "wrong_structure")),
+        (True, ("length_empty", "success")),
+        (True, ("length_with_json", "success")),
+        (True, ("empty", "success")),
+        (True, ("invalid", "success")),
+        (False, ("invalid", "success")),
+    ],
 )
-def test_streaming_single_call_and_usage(client, config, decision_topic, monkeypatch, failure):
-    cfg = config
-    cfg.llm_mode, cfg.llm_api_key, cfg.llm_decision_model = "openai", SecretStr("isolated"), "decision-test"
+def test_decision_stream_recovery_usage_and_replay(
+    client, config, decision_topic, monkeypatch, thinking, replies
+):
+    assert config.llm_decision_enable_thinking is False
+    config.llm_decision_enable_thinking = thinking
+    config.llm_mode, config.llm_api_key, config.llm_decision_model = (
+        "openai",
+        SecretStr("isolated"),
+        "decision-test",
+    )
     calls = []
 
     class Stream(list):
@@ -112,31 +131,41 @@ def test_streaming_single_call_and_usage(client, config, decision_topic, monkeyp
             pass
 
     def complete(**options):
+        reply = replies[len(calls)]
         calls.append(options)
-        if failure == "rate_limit":
-            exc = RuntimeError()
-            exc.status_code = 429
-            raise exc
         payload = json.loads(options["messages"][1]["content"])
         raw = model.mock(payload["question"], payload["materials"])
-        if failure == "wrong_structure":
+        if reply == "wrong_structure":
             raw["result_json"]["conflicts"] = {}
-        content = "<bad JSON>" if failure == "invalid_json" else json.dumps(raw)
-        if failure == "fenced_defaults":
+        if reply == "fenced_defaults":
             result = raw["result_json"]
             for key in ("speech_script", "unverified_warnings"):
                 del result[key]
             for item in [*result["core_facts"], result["judgment"], *result["next_actions"]]:
                 del item["label"]
-            content = "`" * 3 + "json\n" + json.dumps(raw) + "\n" + "`" * 3
+        content = json.dumps(raw)
+        if reply == "fenced_defaults":
+            content = "`" * 3 + "json\n" + content + "\n" + "`" * 3
+        elif reply == "invalid":
+            content = "<bad JSON>"
+        elif reply in ("empty", "length_empty"):
+            content = ""
+        finish = "length" if reply.startswith("length_") else "stop"
         usage = SimpleNamespace(
-            prompt_tokens=100, completion_tokens=21, prompt_tokens_details=SimpleNamespace(cached_tokens=8)
+            prompt_tokens=100,
+            completion_tokens=21 * len(calls),
+            prompt_tokens_details=SimpleNamespace(cached_tokens=8),
         )
         chunks = [
             SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content=t), finish_reason=finish)], usage=None
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=t, reasoning_content="推理草稿"), finish_reason=f
+                    )
+                ],
+                usage=None,
             )
-            for t, finish in [(content[:5], None), (content[5:], "stop")]
+            for t, f in [(content[:5], None), (content[5:], finish)]
         ]
         return Stream(chunks + [SimpleNamespace(choices=[], usage=usage)])
 
@@ -144,34 +173,116 @@ def test_streaming_single_call_and_usage(client, config, decision_topic, monkeyp
         chat=SimpleNamespace(completions=SimpleNamespace(create=complete)), close=lambda: None
     )
     monkeypatch.setattr(llm_client, "build_client", lambda _: stub)
-    url = decision_topic + "/decisions"
-    body = question()
+    url, body = decision_topic + "/decisions", question()
+    success = ("success", "fenced_defaults")
     for _ in range(2):
-        res = client.post(url, json=body)
-        if failure in ("success", "fenced_defaults"):
-            assert data(res)["model_name"] == "decision-test"
+        response = client.post(url, json=body)
+        if replies[-1] in success:
+            assert data(response)["model_name"] == "decision-test"
         else:
-            code = 42901 if failure == "rate_limit" else 50201
-            err(res, code // 100, code)
+            err(response, 502, 50201)
             progress = data(client.get(url + "/requests/" + body["request_id"]))
-            assert (
-                progress["stage"] == "failed" and progress["error_code"] == code and not progress["answer_id"]
+            assert (progress["stage"], progress["error_code"], progress["answer_id"]) == (
+                "failed",
+                50201,
+                None,
             )
-    assert len(calls) == 1 and calls[0]["stream"] and calls[0]["extra_body"]["enable_thinking"]
+
+    assert [c["extra_body"]["enable_thinking"] for c in calls] == (
+        [thinking, False] if len(replies) == 2 else [thinking]
+    )
+    assert all(c["stream"] for c in calls) and config.llm_decision_enable_thinking == thinking
+    assert len(data(client.get(url))) == int(replies[-1] in success)
     with client.app.state.db.read() as s:
-        log = s.scalars(select(LLMCallLog)).one()
-        assert (
-            log.status == ("success" if failure in ("success", "fenced_defaults") else "failed")
-            and not log.retried
-        )
-        if failure != "rate_limit":
+        logs = s.scalars(select(LLMCallLog).order_by(LLMCallLog.attempt_no)).all()
+        assert len(logs) == len(calls) and len({log.trace_id for log in logs}) == 1
+        for i, (log, reply) in enumerate(zip(logs, replies, strict=True), 1):
+            assert (log.attempt_no, log.retried, log.status, log.error_category) == (
+                i,
+                i == 2,
+                "success" if reply in success else "failed",
+                None if reply in success else "50201",
+            )
+            finish = "length" if reply.startswith("length_") else "stop"
             assert (log.finish_reason, log.cached_tokens, log.prompt_tokens, log.completion_tokens) == (
-                "stop",
+                finish,
                 8,
                 100,
-                21,
+                21 * i,
             )
-            assert log.latency_ms >= log.ttft_ms >= 0 and not log.response_excerpt
+            assert log.response_excerpt is None and log.latency_ms >= 0
+            if reply in ("length_empty", "empty"):
+                assert log.ttft_ms is None
+            else:
+                assert log.latency_ms >= log.ttft_ms >= 0
+
+
+@pytest.mark.parametrize(
+    ("status", "code"), [(429, 42901), (413, 41300), (403, 50301), (504, 50401), (422, 42200)]
+)
+def test_decision_provider_error_keeps_classification(
+    client, config, decision_topic, monkeypatch, status, code
+):
+    config.llm_mode, config.llm_api_key = "openai", SecretStr("isolated")
+    calls = []
+
+    def fail(*args):
+        calls.append(1)
+        exc = RuntimeError("供应商原始内容")
+        exc.status_code = status
+        raise exc
+
+    monkeypatch.setattr(llm_client, "build_client", lambda _: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(llm_client, "_read_completion", fail)
+    body = question()
+    for _ in range(2):
+        err(client.post(decision_topic + "/decisions", json=body), code // 100, code)
+    assert len(calls) == 1
+    with client.app.state.db.read() as s:
+        log = s.scalars(select(LLMCallLog)).one()
+        assert (log.attempt_no, log.retried, log.status, log.error_category) == (
+            1,
+            False,
+            "failed",
+            str(code),
+        )
+        assert log.response_excerpt is None and "供应商原始内容" not in log.error_message
+
+
+@pytest.mark.parametrize(
+    ("single_timeout", "durations", "expected_deadlines", "error_code"),
+    [
+        (8, (6, 2), [108, 110], None),  # 每次限制 8 秒，两次共享 10 秒。
+        (8, (6, 5), [108, 110], 50401),  # 第二次的迟到结果不能返回成功。
+        (30, (9.5,), [110], 50201),  # 首次失败后剩余不足一秒，保留格式错误。
+    ],
+)
+def test_decision_recovery_shares_total_deadline(
+    client, config, monkeypatch, single_timeout, durations, expected_deadlines, error_code
+):
+    now, deadlines = [100.0], []
+    monkeypatch.setattr(model, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    config.llm_mode, config.llm_api_key = "openai", SecretStr("isolated")
+    config.llm_timeout_seconds = single_timeout
+    monkeypatch.setattr(llm_client, "build_client", lambda _: SimpleNamespace(close=lambda: None))
+
+    def respond(_client, _config, _messages, deadline, _stats):
+        now[0] += durations[len(deadlines)]
+        deadlines.append(deadline)
+        return "" if len(deadlines) == 1 else json.dumps(model.mock("综合判断", []))
+
+    monkeypatch.setattr(llm_client, "_read_completion", respond)
+
+    def call():
+        return model.call(client.app.state.db, config, 1, "综合判断", [], "{}", 10)
+
+    if error_code:
+        with pytest.raises(AppError) as error:
+            call()
+        assert error.value.code == error_code
+    else:
+        assert call()["judgment_status"] == "insufficient_evidence"
+    assert deadlines == expected_deadlines
 
 
 @pytest.mark.parametrize("change", ["material", "expire", "publish"])

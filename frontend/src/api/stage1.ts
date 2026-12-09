@@ -26,7 +26,6 @@ function transcriptBody(source: Transcript, fields?: (Pick<MeetingFields, 'title
   return body
 }
 
-export const getHealth = () => request<{ status: string; database: string }>({ baseURL: '', url: '/health' })
 export const getCapabilities = () => get<Capabilities>('/v1/system/capabilities')
 export const listMeetings = (q = '', project_id?: number, include_candidates?: boolean) => request<Meeting[]>({ url: meetings, params: { q: q || undefined, project_id, include_candidates } })
 export const getMeeting = (id: number) => get<Meeting>(meetingUrl(id))

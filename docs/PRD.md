@@ -2,7 +2,7 @@
 
 > **文档版本** v3.9，全三阶段（T1 单场纪要 + T2 项目跟进 + T3 多源决策与全双工实时语音）已完成并验收通过
 > **最后更新** 2026-12-09
-> **回归结果** 后端 290 项 pytest，前端 77 项单测（全站 0 个原生 `<select>`）。接口契约见 [stage1-api.md](stage1-api.md) · [stage2-api.md](stage2-api.md) · [stage3-api.md](stage3-api.md)，双线实测记录见 [stage1-test-report.md](stage1-test-report.md) · [stage2-test-report.md](stage2-test-report.md) · [stage3-test-report.md](stage3-test-report.md)。
+> **回归结果** 后端 310 项 pytest，前端 81 项单测（全站 0 个原生 `<select>`）。接口契约见 [stage1-api.md](stage1-api.md) · [stage2-api.md](stage2-api.md) · [stage3-api.md](stage3-api.md)，双线实测记录见 [stage1-test-report.md](stage1-test-report.md) · [stage2-test-report.md](stage2-test-report.md) · [stage3-test-report.md](stage3-test-report.md)。
 > **代码主目录**：`nau-camp-project/`（独立 GitHub 仓库 `Reanf1/nau-camp-project`，`main` 分支）  
 > **工程参考**：`docs/材料/environment.html`、`backend/app/README.md`、`db/README.md`、`frontend/README.md`、`scripts/README.md`、`backend/tests/README.md`
 
@@ -213,10 +213,10 @@ erDiagram
     "纪要条目(minutes_item)" |o--o| "事项项目归属(meeting_item_allocation)" : "最多归1个项目(0..1)"
     "项目(project)" |o--o{ "事项项目归属(meeting_item_allocation)" : "归入项目(alloc)"
     "项目(project)" ||--o{ "项目任务(project_task)" : "任务清单(owns)"
-    "项目(project)" ||--o{ "项目结论(project_conclusion)" : "结论清单(owns)"
+    "项目(project)" ||--o{ "项目结论(project_fact)" : "结论清单(owns)"
     "项目(project)" ||--o{ "项目事件历史(project_event)" : "事件与快照(1:N)"
     "项目任务(project_task)" |o--o{ "项目事件历史(project_event)" : "任务历史(target)"
-    "项目结论(project_conclusion)" |o--o{ "项目事件历史(project_event)" : "结论历史(target)"
+    "项目结论(project_fact)" |o--o{ "项目事件历史(project_event)" : "结论历史(target)"
     "纪要条目(minutes_item)" |o--o| "项目任务(project_task)" : "首次来源(origin)"
     "后台任务(background_task)" }o--o| "会议(meeting)" : "长任务队列"
 
@@ -242,7 +242,7 @@ erDiagram
 
 ### 4.3 阶段二扩展表（迁移 `002`–`005`，一步归属台账、后台队列与防护表）
 
-> 现行阶段二表结构经 `002_phase2_projects.sql`、`003_speech_drafts.sql`、`004_project_ledger.sql`、`005_background_tasks_and_guards.sql` 演进，完整字段定义以 [db/migrations/](../db/migrations/) 与 [stage2-api.md](stage2-api.md) 为准。
+> 现行阶段二表结构经 `002_phase2_projects.sql`、`003_project_ledger.sql`、`004_system_meeting_deletion.sql`、`005_background_tasks_and_guards.sql` 演进（业务上的「项目结论」复用物理表 `project_fact` 存储，全库完成 `006_phase3_decisions.sql` 后共 28 张表），完整定义见 [db/README.md](../db/README.md) 与 [stage2-api.md](stage2-api.md)。
 
 | 数据表 | 核心字段说明 | 约束与防误删保护 |
 | --- | --- | --- |
@@ -252,11 +252,11 @@ erDiagram
 | `meeting_item_allocation`（事项项目归属） | `id`、`meeting_id`、`minutes_item_id`、`project_id`、`proposed_new_project_name`、`draft_key`、`target_action`、`applied_task_id`、`applied_conclusion_id`、`applied_payload`、`status`（`suggested`/`confirmed`/`unassigned`/`superseded`） | `UNIQUE(minutes_item_id)`；重生成或删条目时旧行置 `superseded` |
 | `speech_job`（语音转写任务） | `id`、`purpose`、`meeting_id`（建会前草稿可空）、`request_id`、`audio_path`、`audio_sha256`、`mime_type`、`file_size`、`status`、`attempt_id`、`lease_expires_at`、`raw_text`、`raw_segments_json`、`speaker_map_json`、`final_text`、`confirmed_document_id`、`provider` | 写回前核对当前 `attempt_id`、`status='transcribing'` 且未超时；草稿建会时一次事务认领绑定 |
 | `project_task`（项目任务清单） | `id`、`project_id`、`task_code`（`T-001`）、`origin_minutes_item_id`、`title`、`description`、负责人及三态、截止时间及三态、`progress_note`、`status`（`todo`/`in_progress`/`done`/`cancelled`）、`revision_no`、`last_source_meeting_id`、`deleted` | `UNIQUE(project_id, task_code)`；编辑支持 `expected_revision` 乐观锁 |
-| `project_conclusion`（项目结论清单） | `id`、`project_id`、`conclusion_code`（`C-001`）、`origin_minutes_item_id`、`current_value`、`note`、`revision_no`、`last_source_meeting_id`、`deleted` | `UNIQUE(project_id, conclusion_code)`；编辑支持 `expected_revision` 乐观锁 |
+| `project_fact`（项目结论清单） | `id`、`project_id`、`fact_code`（业务编号 `C-001`）、`origin_minutes_item_id`、`current_value`、`note`、`revision_no`、`last_source_meeting_id`、`deleted` | `UNIQUE(project_id, fact_code)`；编辑支持 `expected_revision` 乐观锁 |
 | `project_event`（项目事件与历史快照） | `id`、`project_id`、`action`（`create_task`/`update_task`/`delete_task`/`create_conclusion`/`update_conclusion`/`delete_conclusion`/`add_meeting`/`remove_meeting`/`delete_meeting`/`keep_stale_item`/`withdraw_stale_item`）、`source_kind`（`meeting`/`manual`/`system`）、`meeting_id`、`task_id`/`conclusion_id`、`source_minutes_item_id`、`source_refs`、`before_snapshot`、`after_snapshot`、`affected_items`、`active` | 支撑按时间截断的只读项目进度、单条目发展过程、撤回明细与删会重建 |
 | `background_task` / `kept_stale_contribution` / `minutes_date_warning`（`005` 防护表） | 持久化后台任务队列（类型、状态、分段进度、结果、错误与重启中断标记）、已确认保留的失源贡献关联、改期后待核对的相对期限提醒 | 支撑长会议跨页追踪、失源处置幂等与改期正文提醒清除 |
 
-### 4.4 阶段三扩展表与辅助表（迁移 `003_phase3_decisions`，先建决策主题再补 `speech_job.topic_id`）
+### 4.4 阶段三扩展表与辅助表（迁移 `006_phase3_decisions`，先建决策主题再补 `speech_job.topic_id`）
 
 | 数据表 | 核心字段说明 | 约束与防误删保护 |
 | --- | --- | --- |
@@ -265,7 +265,7 @@ erDiagram
 | `material_revision`（材料只读版本） | `id`、`material_id`、`version`、`title`、`source_filename`、`source_format`（`paste`/`minutes`/`txt`/`md`/`docx`/`xlsx`/`pdf`）、`normalized_text`、`content_hash`、`char_count`、`segments_json`、`source_minutes_revision` | `UNIQUE(material_id, version)`；版本保存后不可修改 |
 | `decision_answer`（决策分析记录） | `id`、`topic_id`、`speech_job_id`（可空）、`request_id`（小写 UUID）、`question_text`、`material_set_revision`、`material_snapshot_json`、`judgment_status`（`sufficient`/`insufficient_evidence`）、`result_json`（五段结果 + 核对后的出处 + `unverified_warnings`）、模型与提示词版本 | `UNIQUE(topic_id, request_id)`；在一次简短保存中完成材料版本复查、答案写入和成功记录 |
 | `idempotency_record`（防重复提交记录） | `id`、`scope`、`request_id`（小写 UUID）、`request_hash`、`status`（`processing`/`succeeded`/`failed`）、`stage`（可空，供阶段三查进度：`preparing`/`calling_llm`/`verifying`）、`response_status`、`response_body_json`、`lease_expires_at` | `UNIQUE(scope, request_id)`；阶段一随基础表建好，统一支撑阶段二/三防重复提交、进度查询和断网重发 |
-| `schema_migration`（迁移记录） | `version`（`001_phase1_base` / `002_phase2_projects` / `003_phase3_decisions`）、`applied_at`、`checksum` | 记录已执行过的数据库升级，防止重复建表或漏字段 |
+| `schema_migration`（迁移记录） | `version`（`001_phase1_base` / `002_phase2_projects` / `003_project_ledger` / `004_system_meeting_deletion` / `005_background_tasks_and_guards` / `006_phase3_decisions`）、`applied_at`、`checksum` | 记录已执行过的数据库升级，防止重复建表或漏字段 |
 
 ### 4.5 统一的出处引用格式（`source_refs[]`）
 
@@ -308,7 +308,7 @@ erDiagram
 | | `POST /v1/speech/tts` | 只传 `{ decision_answer_id, voice?, format? }`，调云端朗读返回完整音频并按哈希缓存（`mock` 返回内置音频） |
 | **归属与项目台账（阶段二）** | `POST /v1/meetings/{meeting_id}/allocations:suggest`<br>`GET /v1/meetings/{meeting_id}/allocations`<br>`POST /v1/meetings/{meeting_id}/allocations:confirm` | 生成（支持 `?background=true`）/查询/一步确认事项归属并原子写入项目台账；`confirm` 必传 `request_id`、`expected_minutes_revision`、`expected_allocation_revision`、`allocations[]`（及可选 `new_projects[]`），同时返回 `stale_items` |
 | | `GET/POST /v1/projects/{project_id}/tasks` · `PATCH/DELETE .../tasks/{task_id}`<br>`GET/POST /v1/projects/{project_id}/conclusions` · `PATCH/DELETE .../conclusions/{conclusion_id}` | 项目任务与结论清单查询及项目内人工维护（PATCH 支持 `expected_revision` 乐观锁，过期返 `409/40901`）；单条目历史由 `/v1/tasks/{task_id}/history` 与 `/v1/conclusions/{conclusion_id}/history` 查询 |
-| | `GET /v1/projects/{project_id}/history`<br>`POST/DELETE /v1/projects/{project_id}/meetings`<br>`POST /v1/projects/{project_id}/stale-items:resolve` | 查询项目全部有效历史事件；手动关联/移除会议（移除自动撤回该会贡献）；一键保留或撤回改稿产生的失源项目条目 |
+| | `GET /v1/projects/{project_id}/history`<br>`POST /v1/projects/{project_id}/meetings`<br>`DELETE /v1/projects/{project_id}/meetings/{meeting_id}`<br>`POST /v1/projects/{project_id}/stale-items:resolve` | 查询项目全部有效历史事件；手动关联/移除会议（移除自动撤回该会贡献）；一键保留或撤回改稿产生的失源项目条目 |
 | | `GET /v1/meetings/{meeting_id}/project-progress`<br>`GET /v1/background-tasks` · `GET /v1/background-tasks/{task_id}`<br>`POST /v1/meetings/{meeting_id}/minutes:dismiss-date-warnings` | 按 `(会议时间, 会议 ID)` 截断的只读项目进度；持久化后台任务队列查询；清除改期相对期限提醒（完整 51 个接口见 [stage2-api.md](stage2-api.md)） |
 | **决策主题与材料（阶段三）** | `GET/POST /v1/topics`<br>`GET /v1/topics/{topic_id}` | 主题列表、新建主题、主题详情（含 `material_set_revision` 和有效材料数） |
 | | `GET/POST /v1/topics/{topic_id}/materials`<br>`POST /v1/topics/{topic_id}/materials/upload`<br>`POST /v1/materials/{material_id}/upload`<br>`PATCH/DELETE /v1/materials/{material_id}` | 材料列表；粘贴或一键导入纪要；上传 `.txt`/`.md`/`.docx`/`.xlsx`/`.pdf` 新增材料；重传文件更新已有材料（满 5 份仍允许）；编辑或同步纪要新版本；归档材料 |
@@ -349,19 +349,20 @@ erDiagram
 
 ### 5.4 外部服务配置与仓库安全规范
 
-1. **三类外部服务独立配置（`backend/.env`）**：
-   - 大模型：`LLM_MODE`（`mock` / `openai`）、`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_TEMPERATURE`（结构化任务默认 `0.2`）、`LLM_MAX_TOKENS`、`LLM_STREAM_UPSTREAM`（默认 `true`）
+1. **四类外部服务独立配置（`backend/.env`）**：
+   - 大模型：`LLM_MODE`（`mock` / `openai`）、`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_DECISION_MODEL`、`LLM_ENABLE_THINKING`、`LLM_DECISION_ENABLE_THINKING`、`LLM_TEMPERATURE`（默认 `0.2`）、`LLM_MAX_TOKENS`、`LLM_STREAM_UPSTREAM`（默认 `true`）
    - 语音转文字：`ASR_MODE`（`mock` / `cloud`）、`ASR_PROVIDER`、`ASR_BASE_URL`、`ASR_API_KEY`、`ASR_MODEL`
-   - 语音朗读：`TTS_MODE`（`mock` / `cloud`）、`TTS_PROVIDER`、`TTS_BASE_URL`、`TTS_API_KEY`、`TTS_MODEL`、`TTS_VOICE`
+   - 语音朗读：`TTS_MODE`（`mock` / `cloud`）、`TTS_PROVIDER`、`TTS_BASE_URL`、`TTS_API_KEY`、`TTS_MODEL`、`TTS_VOICE`、`TTS_FORMAT`
+   - 全双工实时语音：`REALTIME_VOICE_MODE`（`disabled` / `mock` / `cloud`）、`REALTIME_VOICE_PROVIDER`、`REALTIME_VOICE_WS_URL`、`REALTIME_VOICE_API_KEY`、`REALTIME_VOICE_MODEL`、`REALTIME_VOICE_VOICE`
 2. **默认兼容参考配置（以阿里云百炼为例，可随时切到 DeepSeek 等其他兼容服务）**：
-   - **大模型**：`qwen-plus`（OpenAI 兼容 Chat Completions，支持结构化输出和流式用量/缓存统计）；
-   - **短音频转文字**：`qwen-audio-3.1-asr-flash-filetrans`（百炼文件转写，使用声学说话人分离）；
-   - **中文语音朗读**：`cosyvoice-v3-plus`（非实时 HTTP 接口，后端取回完整音频后按本地缓存给前端播放）；
-   - 上线联调前须在目标地域和空间完成一次真实端到端测试。
+   - **大模型**：`deepseek-v4.1-flash-1017`（OpenAI 兼容 Chat Completions，支持结构化输出和流式用量/缓存统计）；
+   - **录音转文字**：`qwen-audio-3.1-asr-flash-filetrans`（百炼文件转写，使用声学说话人分离）；
+   - **中文语音朗读**：`qwen3-tts-flash`（默认音色 `Cherry`，非实时 HTTP 接口，后端取回音频并做 WAV 头校验与本地缓存）；
+   - **全双工实时语音**：`qwen-audio-3.1-realtime-flash`（默认音色 `longanqian_v3.1`，WebSocket 实时双工流与工具调用）。
 3. **代码仓库与数据安全**：
    - 主仓库统一维护在 `nau-camp-project/`；
    - `backend/.env`、`backend/storage/`、`backend/peixun.db*`、`logs/*.log`、`.run/` 及本地私有参考资料目录全部写入 `.gitignore`，严禁把个人密钥或未脱敏会议资料传到远程仓库；脱敏样例统一放在 `samples/`。
-   - 默认只监听本机地址 `127.0.0.1`。
+   - 应用配置 `APP_HOST` 默认 `127.0.0.1`；一键启动脚本（`scripts/start.bat` / `scripts/start.sh`）默认绑定 `0.0.0.0:8000` 与 `0.0.0.0:5173` 便于局域网联调。
 
 ---
 
@@ -416,7 +417,7 @@ erDiagram
 | --- | --- | --- |
 | **阶段一：基础底座与单场会议纪要** | 补齐后端核心基础（配置、日志、`trace_id`、统一错误码、SQLite/MySQL 兼容连接、迁移表、防重表、模型重试和排查日志）与前端请求封装；实现 7 张基础表、选填信息和空值保护、多版本原文与分句、三道检查与优先检查提示、左右分栏编辑器、未保存提醒与二次确认、覆盖重生成、三格式导出 | 健康检查与能力接口正常；空库走通单场会议全流程；阶段一 11 项验收全通过；用真实长逐字稿验证定位准、不编造 |
 | **阶段二：项目多轮跟进与状态留痕（已完成）** | 完成 `002`–`005` 迁移（多对多关联、项目任务与结论台账、历史事件快照、持久化后台任务队列、失源保留与改期提醒）；接通百炼云端文件转写与声学说话人分离（支持 100 MiB / 60 分钟与格式内容深度校验）；实现逐段核听校对、会议内一步归属写入（含待新建项目联动与重名拦截）、按会议时间截断的只读项目进度、4 页签项目台账、乐观锁并发编辑、改稿失源处置与删会回滚 | 后端 251 项 pytest + 前端 65 项单测全通过；SQLite 与 MySQL 8.0 迁移全通过；完成隔离库真实云端大模型/ASR 与真实浏览器全流程点选验收，并产出[阶段二测试报告](stage2-test-report.md)（14 条实测记录）与 T2 脱敏样例 |
-| **阶段三：多源决策分析、全双工实时语音与整体收口（已完成）** | 完成 `006_phase3_decisions.sql` 迁移（决策主题、3–5 份锁定版本材料、分析历史与 `speech_job.topic_id`）；实现多格式文档解析（含 Excel 公式缓存值与文字型 PDF 页码）、`deepseek-v4.1-flash-1017` 五步研判与五项保护、单次调用防重与 `40904` 拦截、短音频提问、`qwen3-tts-flash` 缓存朗读及基于 `qwen-audio-3.1-realtime-flash` 的 WebSocket 全双工实时语音（可调 VAD、40ms 早期插话三步打断与工具调用落库）；补齐 `stage3-api.md`、`stage3-test-report.md` 与全三阶段脱敏样例 | 不依赖 T2 即可独立跑通 T3 全流程；后端 290 项 pytest + 前端 77 项单测全绿；SQLite & MySQL 8.0.46 `001`–`006` 迁移全通过；主控与独立 Codex 双线真实云端 + 无头 Edge 三分辨率复测 10/10 全部通过 |
+| **阶段三：多源决策分析、全双工实时语音与整体收口（已完成）** | 完成 `006_phase3_decisions.sql` 迁移（决策主题、3–5 份锁定版本材料、分析历史与 `speech_job.topic_id`）；实现多格式文档解析（含 Excel 公式缓存值与文字型 PDF 页码）、`deepseek-v4.1-flash-1017` 五步研判与五项保护（默认关闭思考模式并支持思考耗尽/格式异常自动降级单次重试）、单次调用防重与 `40904` 拦截、短音频提问、`qwen3-tts-flash` 缓存朗读及基于 `qwen-audio-3.1-realtime-flash` 的 WebSocket 全双工实时语音（来源白名单校验、可调 VAD、首帧锁定设置、40ms 早期插话三步打断与工具调用落库）；补齐 `stage3-api.md`、`stage3-test-report.md` 与全三阶段脱敏样例 | 不依赖 T2 即可独立跑通 T3 全流程；后端 310 项 pytest + 前端 81 项单测全绿；SQLite & MySQL 8.0.46 `001`–`006` 迁移全通过；主控与独立 Codex 双线真实云端 + 无头 Edge 全链路实机验收通过 |
 
 ---
 

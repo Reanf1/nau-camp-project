@@ -20,10 +20,18 @@ mkdir -p "$LOG_DIR" "$RUN_DIR"
 
 is_project_process() {
   local pid="$1"
-  local cmd
+  local cmd cwd
   cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
   [[ -z "$cmd" ]] && return 2
-  if [[ "$cmd" == *"$ROOT"* ]] || [[ "$cmd" == *"uvicorn"*"app.main:app"* ]] || [[ "$cmd" == *"vite"* ]]; then
+  cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+  # Must match THIS project's canonical root (either cwd inside $ROOT or cmd referencing $ROOT) AND be backend/frontend server
+  local in_project=0
+  if [[ -n "$cwd" && ( "$cwd" == "$ROOT" || "$cwd" == "$ROOT/"* ) ]]; then
+    in_project=1
+  elif [[ "$cmd" == *"$ROOT/"* || "$cmd" == *"$ROOT "* ]]; then
+    in_project=1
+  fi
+  if [[ "$in_project" -eq 1 ]] && ( [[ "$cmd" == *"uvicorn"*"app.main:app"* ]] || [[ "$cmd" == *"vite"* ]] || [[ "$cmd" == *"node"* ]] || [[ "$cmd" == *"python"* ]] ); then
     return 0
   fi
   return 1

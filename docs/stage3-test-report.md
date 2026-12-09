@@ -9,9 +9,9 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **290 / 290 通过**（T1+T2 251 项 + T3 39 项，耗时 ~24.5s） |
+| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **310 / 310 通过**（T1+T2 251 项 + T3 59 项，耗时 ~25.9s） |
 | 前端类型检查与生产构建 | `cd frontend && npm run type-check && npm run build` | **0 错误，构建成功** |
-| 前端交互与实时语音单测 | `cd frontend && node --test tests/*.test.mjs` | **77 / 77 通过**（含阶段三 12 项） |
+| 前端交互与实时语音单测 | `cd frontend && node --test tests/*.test.mjs` | **81 / 81 通过**（含阶段三 16 项） |
 | 自定义下拉规范检查 | `grep -rn '<select' frontend/src/ \| wc -l` | **0 处原生 `<select>`**（全站统一 `AppSelect.vue`） |
 | 数据库双引擎迁移 | SQLite & MySQL 8.0.46 执行 `001`–`006` 迁移（含空库、旧库升级与重复迁移） | **全部通过** |
 
@@ -41,13 +41,13 @@
 ## 三、双线对抗验收发现并已闭环修复的 10 项真实问题
 
 在首轮主控与独立 Codex 对抗验收中，真实云端与双标签页浏览器实测共定位 10 项问题，全部闭环修复并在第二轮双线实测中 **10/10 复验通过**：
-1. **早期 40ms 插话触发上游 `50203/1011` 断线**（[realtime.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/realtime.py)）→ 修复极短已播时长安全跳过回填与迟到取消容错，保证同连接连续问答与工具落库。
-2. **双标签页并发编辑材料静默覆盖**（[MaterialDialog.vue](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/components/MaterialDialog.vue)、[materials.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/materials.py)）→ 接入 `expected_version` 乐观锁（`409/40901`）并保留草稿支持读取最新版合并。
-3. **分析进行中原生文件控件仍可触发上传导致错配**（[DecisionQuestion.vue](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/components/DecisionQuestion.vue)）→ 隐藏并禁用原生文件框，补充提问草稿离开保护。
-4. **T1 纪要快照带入内部英文状态 `· open` 引发虚假缺口**（[materials.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/materials.py)）→ 移除结论/议题状态尾缀，行动项统一映射中文状态。
-5. **正常播完后再提问误报 `interrupted` / 重复发 `interrupt`**（[realtime.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/realtime.py)、[RealtimeVoice.vue](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/components/RealtimeVoice.vue)）→ 修正播放完成态重置与收到 `interrupted` 不再回发。
-6. **Excel 公式单元格丢失计算值**（[material_files.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/material_files.py)）→ 优先读取 `data_only=True` 计算缓存并还原百分比格式（`80%`）。
-7. **单人语音提问混入 `说话人 1：`**（[speech_service.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/speech_service.py)）→ 自动去除行首声学编号标签。
-8. **云端 JSON 围栏/偏移误差与超长 WAV 头时长异常**（[decision_model.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/decision_model.py)、[answer_speech.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/answer_speech.py)）→ 兼容围栏/缺省字段与唯一精确引文校准、精简 350 字播报稿并修正流式 WAV 头部长度。
-9. **麦克风权限提示硬编码端口 `5173`**（[RealtimeVoice.vue](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/components/RealtimeVoice.vue)）→ 改为动态读取当前页面端口。
-10. **决策页标题错误与 `/favicon.ico` 404**（[router/index.ts](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/router/index.ts)、[index.html](file:///Volumes/APPLE/工作/nau-camp-project/frontend/index.html)）→ 增加路由动态标题与内联 SVG 图标。
+1. **早期 40ms 插话触发上游 `50203/1011` 断线**（[realtime.py](../backend/app/services/realtime.py)）→ 修复极短已播时长安全跳过回填与迟到取消容错，保证同连接连续问答与工具落库。
+2. **双标签页并发编辑材料静默覆盖**（[MaterialDialog.vue](../frontend/src/components/MaterialDialog.vue)、[materials.py](../backend/app/services/materials.py)）→ 接入 `expected_version` 乐观锁（`409/40901`）并保留草稿支持读取最新版合并。
+3. **分析进行中原生文件控件仍可触发上传导致错配**（[DecisionQuestion.vue](../frontend/src/components/DecisionQuestion.vue)）→ 隐藏并禁用原生文件框，补充提问草稿离开保护。
+4. **T1 纪要快照带入内部英文状态 `· open` 引发虚假缺口**（[materials.py](../backend/app/services/materials.py)）→ 移除结论/议题状态尾缀，行动项统一映射中文状态。
+5. **正常播完后再提问误报 `interrupted` / 重复发 `interrupt`**（[realtime.py](../backend/app/services/realtime.py)、[RealtimeVoice.vue](../frontend/src/components/RealtimeVoice.vue)）→ 修正播放完成态重置与收到 `interrupted` 不再回发。
+6. **Excel 公式单元格丢失计算值**（[material_files.py](../backend/app/services/material_files.py)）→ 优先读取 `data_only=True` 计算缓存并还原百分比格式（`80%`）。
+7. **单人语音提问混入 `说话人 1：`**（[speech_service.py](../backend/app/services/speech_service.py)）→ 自动去除行首声学编号标签。
+8. **云端 JSON 围栏/偏移误差与超长 WAV 头时长异常**（[decision_model.py](../backend/app/services/decision_model.py)、[answer_speech.py](../backend/app/services/answer_speech.py)）→ 兼容围栏/缺省字段与唯一精确引文校准、精简 350 字播报稿并修正流式 WAV 头部长度。
+9. **麦克风权限提示硬编码端口 `5173`**（[RealtimeVoice.vue](../frontend/src/components/RealtimeVoice.vue)）→ 改为动态读取当前页面端口。
+10. **决策页标题错误与 `/favicon.ico` 404**（[router/index.ts](../frontend/src/router/index.ts)、[index.html](../frontend/index.html)）→ 增加路由动态标题与内联 SVG 图标。

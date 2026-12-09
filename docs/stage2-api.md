@@ -351,10 +351,20 @@ interface Limits {
   max_doc_upload_mb: number
 }
 
+interface VoiceCapability {
+  mode: "mock" | "cloud" | "disabled"
+  provider: string
+  model: string
+  available: boolean
+  streaming: boolean
+  voice: string
+}
+
 interface Capabilities {
   llm: Capability
   asr: Capability
-  tts: Capability
+  tts: VoiceCapability
+  realtime_voice: VoiceCapability
   limits: Limits
 }
 

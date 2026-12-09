@@ -42,8 +42,8 @@
 
 ## 三、阶段二多轮实测中发现并已闭环修复的典型问题
 
-1. **冷启动待新建项目不能被下方「归入已有项目」选中**：重构 [AllocationPanel.vue](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/components/AllocationPanel.vue) 与 [allocations.ts](file:///Volumes/APPLE/工作/nau-camp-project/frontend/src/utils/allocations.ts)，将本页待新建项目实时纳入「目标项目」下拉框（标注 `（待新建）`），同组主从展示并支持主行改走自动接棒、草稿新建不提前写库、以及重名拦截。
-2. **多项目会议新项目名被短引文误杀**：修复 [project_llm.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/project_llm.py) 核验逻辑，允许对照本场会议生效原文全文查证新项目全称，同时仍严格拦截原文未出现过的编造项目名。
-3. **长会议超时与坏音频误报**：引入持久化后台任务队列（[background.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/background.py)）与 7 种容器头/帧结构深度校验（[audio_file.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/audio_file.py)），支持 100 MiB / 60 分钟长会，坏文件入队前直接返回 `422`。
-4. **改稿失源与改期相对期限漂移**：新增失源条目保留/撤回闭环（[stale_items.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/stale_items.py)）与改期相对期限正文核对提醒（[date_warnings.py](file:///Volumes/APPLE/工作/nau-camp-project/backend/app/services/date_warnings.py)），在不自动覆盖用户数据的前提下给出明确处置入口。
-5. **启动脚本工程化加固**：升级 [setup.bat](file:///Volumes/APPLE/工作/nau-camp-project/scripts/setup.bat)、[start.bat](file:///Volumes/APPLE/工作/nau-camp-project/scripts/start.bat) 并新增 [start.sh](file:///Volumes/APPLE/工作/nau-camp-project/scripts/start.sh)，补齐 Vite 8 Node 版本检查、停止前进程归属校验、自定义后端端口 `VITE_API_PROXY_TARGET` 代理联动与 CRLF 换行规范。
+1. **冷启动待新建项目不能被下方「归入已有项目」选中**：重构 [AllocationPanel.vue](../frontend/src/components/AllocationPanel.vue) 与 [allocations.ts](../frontend/src/utils/allocations.ts)，将本页待新建项目实时纳入「目标项目」下拉框（标注 `（待新建）`），同组主从展示并支持主行改走自动接棒、草稿新建不提前写库、以及重名拦截。
+2. **多项目会议新项目名被短引文误杀**：修复 [project_llm.py](../backend/app/services/project_llm.py) 核验逻辑，允许对照本场会议生效原文全文查证新项目全称，同时仍严格拦截原文未出现过的编造项目名。
+3. **长会议超时与坏音频误报**：引入持久化后台任务队列（[background.py](../backend/app/services/background.py)）与 7 种容器头/帧结构深度校验（[audio_file.py](../backend/app/services/audio_file.py)），支持 100 MiB / 60 分钟长会，坏文件入队前直接返回 `422`。
+4. **改稿失源与改期相对期限漂移**：新增失源条目保留/撤回闭环（[stale_items.py](../backend/app/services/stale_items.py)）与改期相对期限正文核对提醒（[date_warnings.py](../backend/app/services/date_warnings.py)），在不自动覆盖用户数据的前提下给出明确处置入口。
+5. **启动脚本工程化加固**：升级 [setup.bat](../scripts/setup.bat)、[start.bat](../scripts/start.bat) 并新增 [start.sh](../scripts/start.sh)，补齐 Vite 8 Node 版本检查、停止前进程归属校验、自定义后端端口 `VITE_API_PROXY_TARGET` 代理联动与 CRLF 换行规范。

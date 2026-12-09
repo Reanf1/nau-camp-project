@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { getTopic, listDecisions, listMaterials } from '../api/stage3'
 import type { DecisionAnswerOut, DecisionRef, MaterialOut, Snapshot, TopicOut } from '../types/stage3'
@@ -26,10 +26,20 @@ const source = ref<{
 }>()
 const loading = ref(true),
   error = ref('')
+let readingMaterials: Promise<void> | undefined
+function refreshMaterials() {
+  if (!readingMaterials) {
+    const previous = materials.value
+    readingMaterials = listMaterials(id).then(list => {
+      // 读取期间可能刚保存或归档了材料，保留较新的本地结果。
+      if (materials.value === previous) materials.value = list
+    }).finally(() => { readingMaterials = undefined })
+  }
+  return readingMaterials
+}
 async function refresh() {
-  const [t, ms] = await Promise.all([getTopic(id), listMaterials(id)])
+  const [t] = await Promise.all([getTopic(id), refreshMaterials()])
   topic.value = t
-  materials.value = ms
 }
 async function load() {
   loading.value = true
@@ -44,7 +54,18 @@ async function load() {
     loading.value = false
   }
 }
-onMounted(load)
+function refreshWhenVisible() {
+  if (document.visibilityState === 'visible') void refreshMaterials().catch(() => {})
+}
+onMounted(() => {
+  window.addEventListener('focus', refreshWhenVisible)
+  document.addEventListener('visibilitychange', refreshWhenVisible)
+  void load()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', refreshWhenVisible)
+  document.removeEventListener('visibilitychange', refreshWhenVisible)
+})
 function update(m: MaterialOut) {
   materials.value = [...materials.value.filter((r) => r.id !== m.id), ...(m.archived_at ? [] : [m])].sort(
     (a, b) => a.id - b.id

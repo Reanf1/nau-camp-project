@@ -1,15 +1,18 @@
 """在真实 ASGI WebSocket 会话上验证百炼帧、离线音频、插话与研判发布。"""
 
+import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import pytest
 from app.core.config import Settings
 from app.services import decision_model, realtime
 from app.services.mock_realtime import MockConnection
 from conftest import API, data
+from fastapi import WebSocketDisconnect
 from pydantic import SecretStr
 from websockets.sync.server import serve as local_server
 
@@ -281,3 +284,226 @@ def test_realtime_loopback_websocket_handshake(client, config, decision_topic):
         finally:
             server.shutdown()
             thread.join(timeout=3)
+
+
+def test_browser_origin_checked_before_upstream(client, decision_topic, monkeypatch):
+    original = realtime.upstream
+    connections = []
+
+    def counted(config):
+        connections.append(True)
+        return original(config)
+
+    monkeypatch.setattr(realtime, "upstream", counted)
+    for origin, allowed in (
+        ("https://public.example", False),
+        ("http://172.32.0.1", False),
+        ("null", False),
+        ("https://localhost.example", False),
+        ("http://10.260.0.1", False),
+        ("http://localhost:5173", True),
+        ("http://127.0.0.1", True),
+        ("https://10.0.2.8", True),
+        ("http://172.31.255.254:5173", True),
+        ("https://192.168.1.2", True),
+        (None, True),
+    ):
+        headers = {"Origin": origin} if origin else {}
+        if origin:
+            preflight = client.options(
+                decision_topic, headers={**headers, "Access-Control-Request-Method": "GET"}
+            )
+            assert (preflight.headers.get("access-control-allow-origin") == origin) == allowed
+        before = len(connections)
+        if allowed:
+            with client.websocket_connect(decision_topic + "/realtime", headers=headers) as ws:
+                until(ws, "session.ready")
+                ws.send_json({"type": "close"})
+                assert ws.receive()["type"] == "websocket.close"
+        else:
+            with (
+                pytest.raises(WebSocketDisconnect) as exc,
+                client.websocket_connect(decision_topic + "/realtime", headers=headers),
+            ):
+                pytest.fail("该来源不应完成握手")
+            assert exc.value.code == 1008
+        assert len(connections) == before + int(allowed)
+
+
+class HeldProvider(MockConnection):
+    """回包由用例显式推进，确定性重现供应商尚未确认的窗口。"""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    async def send(self, packet):
+        event = json.loads(packet)
+        self.sent.append(event)
+        if event["type"] == "session.update":
+            self.emit("session.updated")
+
+    def creates(self):
+        return [e["event_id"] for e in self.sent if e["type"] == "response.create"]
+
+
+def session_for(config, provider):
+    messages = asyncio.Queue()
+    ws = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(settings=config, db=None)), send_json=messages.put
+    )
+    session = realtime.Session(ws, 1, provider, "")
+    session.ready = True
+    return session, messages
+
+
+def test_create_reservation_orders_text_audio_and_tool_reply(config):
+    async def check():
+        wire = HeldProvider()
+        s, messages = session_for(config, wire)
+        provider = asyncio.create_task(s.provider_loop())
+        try:
+            await s.create_response(text="第一条问题")
+            next_turn = asyncio.create_task(s.create_response(commit=True))
+            await asyncio.sleep(0)
+            (first,) = wire.creates()
+            assert not next_turn.done() and all(e["type"] != "input_audio_buffer.commit" for e in wire.sent)
+            # 创建被拒绝也必须放行排队的输入，无需等待一个永远不会到来的 done。
+            wire.emit("error", error={"event_id": first, "message": "request rejected"})
+            assert (await messages.get())["code"] == 50203
+            await next_turn
+            second = wire.creates()[1]
+            wire.emit("response.created", response={"id": "语音回答"})
+            assert (await messages.get())["type"] == "response.created"
+            continuation = asyncio.create_task(s.create_response(generation=s.generation))
+            wire.emit("error", error={"event_id": first, "message": "迟到的首轮错误"})
+            await asyncio.sleep(0)
+            assert not continuation.done() and wire.creates() == [first, second]
+            wire.emit("response.done", response={"id": "语音回答"})
+            await continuation
+            # 第三轮尚未收到 created 就直接失败；迟到的第二轮 done 不能释放第三轮。
+            wire.emit("response.done", response={"id": "语音回答"})
+            wire.emit("session.updated")
+            assert (await messages.get())["type"] == "response.done"
+            assert (await messages.get())["type"] == "session.updated" and not s.idle.is_set()
+            wire.emit("response.done", response={"id": "直接拒绝", "status": "failed"})
+            assert (await messages.get())["status"] == "failed" and s.idle.is_set()
+            assert len(set(wire.creates())) == 3
+            assert [e["type"] for e in wire.sent] == [
+                "conversation.item.create",
+                "response.create",
+                "input_audio_buffer.commit",
+                "response.create",
+                "response.create",
+            ]
+            # 输入仍在传输时收到上游拒绝，失去占位的协程恢复后不能再创建回答。
+            entered, resume = asyncio.Event(), asyncio.Event()
+            send = wire.send
+
+            async def delayed(packet):
+                if json.loads(packet)["type"] == "conversation.item.create":
+                    entered.set()
+                    await resume.wait()
+                await send(packet)
+
+            wire.send = delayed
+            user_turn = asyncio.create_task(s.create_response(text="再问"))
+            await entered.wait()
+            wire.emit("error", error={"message": "无法接受输入"})
+            assert (await messages.get())["code"] == 50203
+            resume.set()
+            await user_turn
+            assert s.idle.is_set() and len(wire.creates()) == 3
+        finally:
+            s.release_response()
+            provider.cancel()
+            await asyncio.gather(provider, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(check(), 3))
+
+
+@pytest.mark.parametrize("end", ["disconnect", "await_created", "await_idle"])
+def test_waiting_turn_disconnect_and_timeout(client, decision_topic, monkeypatch, end):
+    closed, first_sent = Event(), Event()
+    wire = HeldProvider()
+    send = wire.send
+
+    async def hold(packet):
+        await send(packet)
+        if json.loads(packet)["type"] == "response.create":
+            if end == "await_idle":
+                # 已创建的响应始终不结束，第二条问题等不到空闲轮次。
+                wire.emit("response.created", response={"id": "第一轮"})
+            first_sent.set()
+
+    wire.send = hold
+
+    @asynccontextmanager
+    async def upstream(_):
+        try:
+            yield wire
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(realtime, "upstream", upstream)
+    monkeypatch.setattr(realtime, "RESPONSE_WAIT_SECONDS", 4 if end == "disconnect" else 0.15)
+    with client.websocket_connect(decision_topic + "/realtime") as ws:
+        until(ws, "session.ready")
+        ws.send_json({"type": "text", "text": "第一问"})
+        assert first_sent.wait(1)
+        if end == "await_idle":
+            until(ws, "response.created")
+        ws.send_json({"type": "text", "text": "第二问"})
+        if end == "disconnect":
+            ws.close()
+        else:
+            assert until(ws, "error")["code"] == 50401
+            assert ws.receive()["code"] == 1011
+        assert closed.wait(1)
+    assert len(wire.creates()) == 1
+
+
+def test_long_session_bounds_history_and_filters_late_events(config):
+    async def check():
+        wire = HeldProvider()
+        s, messages = session_for(config, wire)
+        executed = []
+
+        async def analyze(cid, args, generation):
+            executed.append(cid)
+
+        s.analyze = analyze
+        runner = asyncio.create_task(s.provider_loop())
+        try:
+            n = realtime.RECENT_LIMIT + 8
+            for i in range(n):
+                rid, cid = str(i), f"工具{i}"
+                wire.emit("response.created", response={"id": rid})
+                await messages.get()
+                for _ in range(2):
+                    wire.emit(
+                        "response.function_call_arguments.done", name=realtime.TOOL["name"], call_id=cid
+                    )
+                # 用顺序送达的协议帧确认前面的工具事件均已交给会话。
+                wire.emit("session.updated")
+                assert (await messages.get())["type"] == "session.updated"
+                await s.interrupt()
+                assert (await messages.get())["type"] == "interrupted"
+                cancel_id = s.cancel_id
+                wire.emit("response.done", response={"id": rid})
+                wire.emit("response.audio.delta", response_id=rid, delta="AAA=")
+                wire.emit("error", error={"event_id": cancel_id, "message": "no active response"})
+                wire.emit("session.updated")
+                assert (await messages.get())["type"] == "session.updated"
+                assert s.idle.is_set() and not s.cancel_id and not s.cancel_response
+            wire.emit("response.function_call_arguments.done", name=realtime.TOOL["name"], call_id=cid)
+            wire.emit("session.updated")
+            await messages.get()
+            assert executed == [f"工具{i}" for i in range(n)] and not s.work
+            assert list(s.calls) == executed[-realtime.RECENT_LIMIT :]
+            assert len(s.closed_responses) == len(s.retired_events) == realtime.RECENT_LIMIT
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(check(), 3))

@@ -3,10 +3,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from conftest import API, data, err, round_of
+from conftest import API, data, err, round_of, uid
 from docx import Document
 from openpyxl import Workbook
 from pypdf import PdfWriter
@@ -196,3 +196,85 @@ def test_excel_cached_percent_and_missing_formula_cache(client, decision_topic):
     )
     text = data(client.get(f"{API}/materials/{mat['id']}/revisions/1"))["normalized_text"]
     assert "| 4 | 5 | 80% | =A2+B2 | 0.0% |" in text
+
+
+def test_minutes_confirmation_labels_and_metadata_only_sync(client, decision_topic):
+    mid, minutes = round_of(client)
+    types = [
+        ("conclusion", "manual_confirmed", "已确定结论", "已经通过复核"),
+        ("action_item", "manual_confirmed", "行动项", "交付归档文件"),
+        ("conclusion", "unconfirmed", "待确认结论", "备用供电方案仍待表决"),
+        ("action_item", "unconfirmed", "待确认行动项", "备用供电测试等待授权"),
+        ("question", "unconfirmed", "待确认议题", "是否需要双路输入"),
+    ]
+    minutes = data(
+        client.patch(
+            f"{API}/minutes/{minutes['id']}",
+            json={
+                "revision_no": minutes["revision_no"],
+                "items": [
+                    dict(item_type=kind, confirmation_source=status, content=content)
+                    for kind, status, _, content in types
+                ],
+            },
+        )
+    )
+    url = decision_topic + "/materials"
+    item = data(client.post(url, json={"source_format": "minutes", "source_minutes_id": minutes["id"]}))
+    material = f"{API}/materials/{item['id']}"
+    original = data(client.get(material + "/revisions/1"))
+    for _, _, label, content in types:
+        assert any(
+            line.startswith(label + "：" + content) for line in original["normalized_text"].splitlines()
+        )
+    answer = data(
+        client.post(
+            decision_topic + "/decisions", json={"request_id": uid(), "question_text": "请综合比较各份材料。"}
+        )
+    )
+    assert any(s["material_id"] == item["id"] and s["version"] == 1 for s in answer["material_snapshot_json"])
+
+    # T3 本地改正文不能制造来源变化，也不能屏蔽之后真正发生的 T1 改期。
+    assert not data(client.patch(material, json={"text": "本地补记", "title": "人工材料标题"}))[
+        "source_minutes_outdated"
+    ]
+    for update, expected, version in [
+        ({"meeting_hour": "16:37"}, "2026-11-30 16:37", 3),
+        ({"title": "电源复核🌒"}, "电源复核🌒", 4),
+        ({"meeting_date": "2026-12-01"}, "2026-12-01 16:37", 5),
+    ]:
+        data(client.patch(f"{API}/meetings/{mid}", json=update))
+        current = next(m for m in data(client.get(url)) if m["id"] == item["id"])
+        assert (
+            current["source_minutes_outdated"]
+            and current["source_minutes_revision"] == minutes["revision_no"]
+        )
+        synced = data(client.patch(material, json={"sync_from_minutes": True}))
+        assert not synced["source_minutes_outdated"] and synced["current_version"] == version
+        content = data(client.get(f"{material}/revisions/{version}"))["normalized_text"]
+        assert expected in content.splitlines()[:2] and "待确认结论：备用供电方案仍待表决" in content
+    assert data(client.get(material + "/revisions/1")) == original
+    assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
+
+
+def test_shared_upload_checks_preserve_each_word_representation(client, decision_topic, config):
+    doc = office("docx")
+    t1, t3 = API + "/meetings/parse-document", decision_topic + "/materials/upload"
+    assert (
+        data(client.post(t1, files={"file": ("材料.docx", doc)}))["raw_text"] == "第一段🌒。\n列标题\n末段。"
+    )
+    mat = data(client.post(t3, files={"file": ("材料.docx", doc)}))
+    rev = data(client.get(f"{API}/materials/{mat['id']}/revisions/1"))
+    assert rev["normalized_text"] == "第一段🌒。\n| 列标题 |\n| --- |\n末段。"
+    for segment in rev["segments_json"]:
+        assert rev["normalized_text"][segment["char_start"] : segment["char_end"]] == segment["text"]
+    for endpoint, code in ((t1, 42200), (t3, 42214)):
+        err(client.post(endpoint, files={"file": ("假文本.txt", b"\xef\xbb\xbf%PDF-1.7")}), 422, code)
+
+    # 相同的解压上限在两处都先于 Office 正文解析执行。
+    config.max_doc_upload_mb = 1
+    packed = BytesIO()
+    with ZipFile(packed, "w", ZIP_DEFLATED) as z:
+        z.writestr("word/document.xml", "a" * (16 * 1024**2 + 1))
+    for endpoint in (t1, t3):
+        err(client.post(endpoint, files={"file": ("大文档.docx", packed.getvalue())}), 413, 41300)

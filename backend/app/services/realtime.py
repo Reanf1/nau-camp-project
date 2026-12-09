@@ -3,11 +3,14 @@
 import asyncio
 import base64
 import json
+from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import copy_context
+from functools import partial
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from app.core.config import ALLOWED_ORIGIN
 from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.schemas.decisions import AskDecision, TurnConfig
@@ -17,6 +20,9 @@ from websockets.asyncio.client import connect
 
 from . import decisions, materials
 from .mock_realtime import MockConnection
+
+RESPONSE_WAIT_SECONDS = 15
+RECENT_LIMIT = 200
 
 TOOL = {
     "type": "function",
@@ -78,16 +84,20 @@ class Session:
         self.cfg, self.db = ws.app.state.settings, ws.app.state.db
         self.turn = TurnConfig()
         self.ready = self.buffered = False
-        self.tool_error = asyncio.get_running_loop().create_future()
+        self.failure = asyncio.get_running_loop().create_future()
         self.audio_bytes = 0
         self.playback_reported = False
         self.cut_item = self.heard_text = ""
-        self.cancel_requests = {}
-        self.cancel_response = ""
+        self.create_id = self.cancel_id = self.cancel_response = ""
+        self.ack_timer = None
+        self.retired_events = deque(maxlen=RECENT_LIMIT)
         self.interrupt_lock = asyncio.Lock()
         self.response = self.item = self.transcript = self.played = ""
         self.played_ms = self.generation = 0
-        self.cancelled, self.calls, self.work = set(), set(), {}
+        self.closed_responses = deque(maxlen=RECENT_LIMIT)
+        self.calls = deque(maxlen=RECENT_LIMIT)
+        self.work = {}
+        self.inputs = asyncio.Queue(maxsize=128)
         self.idle = asyncio.Event()
         self.idle.set()
 
@@ -155,9 +165,82 @@ class Session:
             and not (self.played == self.transcript and self.played and total - self.played_ms <= 1)
         )
 
+    def stop_ack_timer(self):
+        if self.ack_timer:
+            self.ack_timer.cancel()
+            self.ack_timer = None
+
+    def release_response(self):
+        self.stop_ack_timer()
+        if self.response:
+            self.closed_responses.append(self.response)
+        self.retired_events.extend(event for event in (self.create_id, self.cancel_id) if event)
+        self.create_id = self.cancel_id = self.cancel_response = self.response = ""
+        self.idle.set()
+
+    def response_timeout(self):
+        # 缺少回包时无法判断上游是否仍在生成。结束该连接，避免迟到回包占用另一轮。
+        if not self.failure.done():
+            self.failure.set_exception(AppError(504, 50401, "实时语音轮次等待超时，请重新连接"))
+        self.release_response()
+
+    async def create_response(self, *, text=None, commit=False, generation=None):
+        if generation is not None and generation != self.generation:
+            return
+        try:
+            async with asyncio.timeout(RESPONSE_WAIT_SECONDS):
+                while not self.idle.is_set():
+                    await self.idle.wait()
+        except TimeoutError:
+            self.response_timeout()
+            return
+        if self.failure.done() or (generation is not None and generation != self.generation):
+            return
+        # asyncio 同一事件循环内，检查与 clear 之间没有 await；多个等待者中仅一个能占用。
+        self.idle.clear()
+        request_id = self.create_id = uuid4().hex
+        self.ack_timer = asyncio.get_running_loop().call_later(RESPONSE_WAIT_SECONDS, self.response_timeout)
+        try:
+            if generation is None:
+                self.generation += 1
+            if text is not None:
+                await self.send(
+                    "conversation.item.create",
+                    item={
+                        "role": "user",
+                        "type": "message",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                )
+            elif commit:
+                await self.send("input_audio_buffer.commit")
+            # 发送输入本身可能让出事件循环，在此期间上游可能拒绝输入或已由 VAD 建轮。
+            if self.create_id == request_id and not (self.response or self.cancel_response):
+                await self.send("response.create", event_id=request_id)
+        except (Exception, asyncio.CancelledError):
+            if self.create_id == request_id:
+                self.release_response()
+            raise
+
+    async def receive_client(self):
+        # 读取独立于轮次等待，使 close 帧和网络断开可以立即取消等待者。
+        while True:
+            try:
+                event = await self.ws.receive_json()
+            except (ValueError, KeyError):
+                await self.emit("error", code=42200, message="语音控制消息格式有误")
+                continue
+            if isinstance(event, dict) and event.get("type") == "close":
+                return
+            await self.inputs.put(event)
+
     async def interrupt(self):
         async with self.interrupt_lock:
-            if not (self.response or self.has_unplayed_audio() or self.generation in self.work.values()):
+            if not (
+                self.response
+                or self.has_unplayed_audio()
+                or any(gen == self.generation for gen, _ in self.work.values())
+            ):
                 return
             self.generation += 1
             self.cut_item, self.item = self.item, ""
@@ -165,16 +248,18 @@ class Session:
             self.remember_playback()
             if self.response:
                 self.cancel_response, self.response = self.response, ""
-                self.cancelled.add(self.cancel_response)
-                event_id = uuid4().hex
-                self.cancel_requests[event_id] = self.cancel_response
-                await self.send("response.cancel", event_id=event_id)
+                self.closed_responses.append(self.cancel_response)
+                self.cancel_id = uuid4().hex
+                self.ack_timer = asyncio.get_running_loop().call_later(
+                    RESPONSE_WAIT_SECONDS, self.response_timeout
+                )
+                await self.send("response.cancel", event_id=self.cancel_id)
             await self.emit("interrupted", played_ms=self.played_ms, played_text=self.played)
 
     async def client_loop(self):
         while True:
             try:
-                event = await self.ws.receive_json()
+                event = await self.inputs.get()
                 if not isinstance(event, dict):
                     raise ValueError
                 kind = event.get("type")
@@ -192,28 +277,15 @@ class Session:
                     self.buffered = True
                 elif kind == "audio.commit" and self.buffered and self.turn.mode == "manual":
                     await self.interrupt()
-                    await self.send("input_audio_buffer.commit")
-                    await self.idle.wait()
-                    await self.send("response.create")
+                    await self.create_response(commit=True)
                     self.buffered = False
                 elif kind == "text" and isinstance(event.get("text"), str) and event["text"].strip():
                     await self.interrupt()
-                    await self.idle.wait()
-                    await self.send(
-                        "conversation.item.create",
-                        item={
-                            "role": "user",
-                            "type": "message",
-                            "content": [{"type": "input_text", "text": event["text"]}],
-                        },
-                    )
-                    await self.send("response.create")
+                    await self.create_response(text=event["text"])
                 elif kind in ("interrupt", "playback"):
                     current = self.playback(event)
                     if current and kind == "interrupt":
                         await self.interrupt()
-                elif kind == "close":
-                    return
                 else:
                     raise ValueError
             except (ValueError, KeyError, TypeError, ValidationError):
@@ -252,14 +324,13 @@ class Session:
                 "output": json.dumps(output, ensure_ascii=False),
             },
         )
-        await self.idle.wait()
-        if generation == self.generation:
-            await self.send("response.create")
+        await self.create_response(generation=generation)
 
-    def tool_finished(self, task):
-        self.work.pop(task, None)
-        if not task.cancelled() and (error := task.exception()) and not self.tool_error.done():
-            self.tool_error.set_exception(error)
+    def tool_finished(self, cid, task):
+        del self.work[cid]
+        self.calls.append(cid)
+        if not task.cancelled() and (error := task.exception()) and not self.failure.done():
+            self.failure.set_exception(error)
 
     async def provider_loop(self):
         while True:
@@ -270,7 +341,7 @@ class Session:
                 isinstance(kind, str)
                 and kind.startswith("response.")
                 and kind != "response.done"
-                and e.get("response_id") in self.cancelled
+                and e.get("response_id") in self.closed_responses
             ):
                 continue
             if kind == "session.updated":
@@ -283,8 +354,13 @@ class Session:
                 self.ready = True
             elif kind == "response.created":
                 rid = (e.get("response") or {}).get("id") or e.get("response_id")
-                if not rid:
+                if not rid or rid in self.closed_responses or rid == self.response:
                     continue
+                if self.response or self.cancel_response:
+                    # 上游 VAD 已开始新轮，旧轮的迟到回包不能释放新轮。
+                    self.release_response()
+                else:
+                    self.stop_ack_timer()
                 self.response = rid
                 self.item = self.transcript = self.played = self.cut_item = ""
                 self.audio_bytes = 0
@@ -297,6 +373,8 @@ class Session:
                 if item.get("type") == "message":
                     self.item = item.get("id") or self.item
             elif kind in ("response.audio.delta", "response.audio_transcript.delta"):
+                if e.get("response_id") and e["response_id"] != self.response:
+                    continue  # 已经离开最近轮次窗口的旧音频也不能混入当前播放。
                 delta = e.get("delta")
                 if not isinstance(delta, str) or not delta:
                     continue
@@ -323,63 +401,82 @@ class Session:
                 await self.emit(kind, transcript=e.get("transcript", ""))
             elif kind == "response.function_call_arguments.done" and e.get("name") == TOOL["name"]:
                 cid = e.get("call_id")
-                if cid and cid not in self.calls:
-                    self.calls.add(cid)
+                if cid and cid not in self.calls and cid not in self.work:
                     task = asyncio.create_task(self.analyze(cid, e.get("arguments", ""), self.generation))
-                    self.work[task] = self.generation
-                    task.add_done_callback(self.tool_finished)
+                    self.work[cid] = (self.generation, task)
+                    task.add_done_callback(partial(self.tool_finished, cid))
             elif kind == "response.done":
                 reply = e.get("response") or {}
                 rid = reply.get("id") or e.get("response_id") or self.cancel_response or self.response
-                if rid in self.cancelled:
+                if rid in self.closed_responses:
                     if rid == self.cancel_response:
-                        self.cancel_response = ""
-                    if not self.response:
-                        self.idle.set()
+                        self.release_response()
                     continue
-                if rid == self.response:
-                    self.response = ""
-                    self.idle.set()
+                if self.response and rid != self.response:
+                    continue
+                if self.create_id and not self.response and rid:
+                    # 有些失败响应直接给 done，省略了 response.created。
+                    self.closed_responses.append(rid)
+                if self.response or self.create_id:
+                    self.release_response()
                 await self.emit(kind, response_id=rid, status=reply.get("status", "completed"))
             elif kind == "error":
                 error = e.get("error") or {}
                 if not isinstance(error, dict):
                     error = {"message": error}
                 message = str(error.get("message", "")).lower()
-                rejected = self.cancel_requests.pop(error.get("event_id"), None)
-                if rejected or (
-                    self.cancel_response
-                    and (
-                        error.get("code") in ("response_cancel_not_active", "no_active_response")
-                        or "no active response" in message
-                        or "no response to cancel" in message
+                eid = error.get("event_id")
+                rid = error.get("response_id") or e.get("response_id")
+                if eid and eid in self.retired_events:
+                    continue
+                if self.cancel_id and (
+                    eid == self.cancel_id
+                    or (
+                        not eid
+                        and (not rid or rid == self.cancel_response)
+                        and (
+                            error.get("code") in ("response_cancel_not_active", "no_active_response")
+                            or "no active response" in message
+                            or "no response to cancel" in message
+                        )
                     )
                 ):
-                    # VAD 可能先结束上轮。只释放被拒绝的那一轮；后到的回包不能抢占新回答。
-                    if not rejected or rejected == self.cancel_response:
-                        self.cancel_response = ""
-                        if not self.response:
-                            self.idle.set()
+                    self.release_response()
                     continue
+                if rid and rid in self.closed_responses and rid != self.cancel_response:
+                    continue
+                if (
+                    (eid and eid == self.create_id)
+                    or (rid and rid == self.response)
+                    or (not eid and self.create_id and not self.response and not self.cancel_response)
+                ):
+                    self.release_response()
                 if not self.ready:
                     raise AppError(502, 50203, "实时语音服务未能初始化会话")
                 await self.emit("error", code=50203, message="实时语音服务未能处理当前请求")
 
     async def run(self):
         await self.configure()
-        loops = [asyncio.create_task(fn()) for fn in (self.client_loop, self.provider_loop)]
+        loops = [
+            asyncio.create_task(fn()) for fn in (self.receive_client, self.client_loop, self.provider_loop)
+        ]
         try:
-            done, _ = await asyncio.wait([*loops, self.tool_error], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait([*loops, self.failure], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            tasks = loops + list(self.work) + [self.tool_error]
+            self.release_response()
+            tasks = loops + [task for _, task in self.work.values()] + [self.failure]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def serve(ws, tid):
+    origins = ws.headers.getlist("origin")
+    if origins and (len(origins) != 1 or not ALLOWED_ORIGIN.fullmatch(origins[0])):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     token = trace_id.set(uuid4().hex)
     try:

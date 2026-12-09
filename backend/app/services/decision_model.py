@@ -1,4 +1,4 @@
-"""单次流式研判，先约束结构，再以锁定的原文独立核对每一侧证据。"""
+"""流式研判在同一请求预算内恢复格式错误，再用锁定的原文核对每一侧证据。"""
 
 import json
 import re
@@ -95,6 +95,8 @@ def mock(question, docs):
 
 
 def parse_reply(text):
+    if not isinstance(text, str):
+        raise ValueError("模型正文应为文本")
     lines = text.strip().splitlines()
     if len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json") and lines[-1].strip() == "```":
         text = "\n".join(lines[1:-1])
@@ -140,30 +142,47 @@ def call(db, cfg, topic_id, question, docs, content, timeout):
             "llm_stream_upstream": True,
         }
     )
+    deadline = time.monotonic() + timeout
+    for attempt in (1, 2):
+        try:
+            return _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt)
+        except AppError as exc:
+            # 仅恢复模型正文格式；给下一次云端请求至少留一秒，沿用原租约与同一份材料。
+            if attempt == 2 or cfg.llm_mode == "mock" or exc.code != 50201 or deadline - time.monotonic() < 1:
+                raise
+            settings.llm_enable_thinking = False
+
+
+def _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt):
     started = time.monotonic()
+    attempt_deadline = min(deadline, started + settings.llm_timeout_seconds)
     stats = dict(
         trace_id=trace_id.get(),
-        attempt_no=1,
+        attempt_no=attempt,
         biz_type="decision_qa",
         biz_id=topic_id,
-        provider="mock" if cfg.llm_mode == "mock" else cfg.llm_provider,
-        model_name="mock" if cfg.llm_mode == "mock" else settings.llm_model,
+        provider="mock" if settings.llm_mode == "mock" else settings.llm_provider,
+        model_name="mock" if settings.llm_mode == "mock" else settings.llm_model,
         prompt_version=VERSION,
-        retried=False,
+        retried=attempt == 2,
         status="failed",
     )
     client = None
     try:
-        if cfg.llm_mode == "mock":
+        if settings.llm_mode == "mock":
             raw = mock(question, docs)
             stats.update(finish_reason="stop", ttft_ms=0)
         else:
             llm_client.require_available(settings)
             client = llm_client.build_client(settings)
             messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]
-            text = llm_client._read_completion(
-                client, settings, messages, started + min(timeout, cfg.llm_timeout_seconds), stats
-            )
+            if time.monotonic() >= attempt_deadline:
+                raise TimeoutError
+            text = llm_client._read_completion(client, settings, messages, attempt_deadline, stats)
+            if time.monotonic() >= attempt_deadline:
+                raise TimeoutError
+            if settings.llm_enable_thinking and stats.get("finish_reason") == "length":
+                raise ValueError("思考模式已耗尽输出额度")
             raw = parse_reply(text)
         if (
             not isinstance(raw, dict)

@@ -50,6 +50,12 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         assert {(op.upper(), p.removeprefix("/api/v1")) for p, ops in paths.items() for op in ops} == set(documented)
         metadata_url = "/api/v1/meetings/extract-metadata"
         schemas = contract["components"]["schemas"]
+        # 两份契约都公开能力接口，逐份核对，避免后一份定义掩盖前一份缺失的字段。
+        caps = {key: field["$ref"].split("/")[-1] for key, field in schemas["Capabilities"]["properties"].items()}
+        caps_interfaces = re.findall(r"^interface Capabilities \{(.*?)^\}", guide, re.M | re.S)
+        assert len(caps_interfaces) == 2
+        for interface in caps_interfaces:
+            assert dict(re.findall(r"^  (\w+): (\w+)", interface, re.M)) == caps
         interfaces = dict(re.findall(r"^interface (\w+) \{(.*?)^\}", guide, re.M | re.S))
         for name, model in schemas.items():
             if not name.startswith(("Envelope", "Body_")):

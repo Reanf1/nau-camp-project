@@ -9,7 +9,7 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **360 / 360 通过**（耗时 ~5.6s） |
+| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **360 / 360 通过**（阶段一基线提交 `34a31b8`，耗时 ~5.6s） |
 | 前端类型检查与生产构建 | `cd frontend && npm run type-check && npm run build` | **0 错误，构建成功** |
 | 前端核心交互单测 | `cd frontend && node --test tests/stage1.test.mjs` | **41 / 41 通过** |
 | 数据库双引擎平滑迁移 | 隔离旧版 `peixun.db` 连续两次迁移 + MySQL 8.0.46 连续两次迁移 | **全部通过，历史数据与外键完整保留** |

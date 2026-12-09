@@ -137,7 +137,7 @@ exit /b 1
 rem %1 = pid; returns 0=project process, 1=foreign/unknown, 2=not running
 set "PROC_INFO="
 set "CHECK_PID=%~1"
-powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $root = [string]$env:ROOT; Write-Output ($p.Name + ' ' + $cmd); if (($root -and $cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'vite')) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
+powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $exe = [string]$p.ExecutablePath; $root = [string]$env:ROOT; Write-Output ($p.Name + ' ' + $cmd); $inRoot = $root -and (($cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($exe.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)); $isSvc = ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'vite') -or ($p.Name -match '^(python|node)(\.exe)?$'); if ($inRoot -and $isSvc) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
 set "PROC_RC=!errorlevel!"
 if exist "%TEMP%\peixun_proc.tmp" (
   set /p PROC_INFO=<"%TEMP%\peixun_proc.tmp"

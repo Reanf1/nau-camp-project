@@ -294,11 +294,11 @@ test('同一卡片的确认、字段与出处合在一组，两种人工确认�
   ])
 })
 
-test('新增两类待确认卡先留在待确认区，二次确认转正并按最终类型一次保存', () => {
-  for (const [kind, formalGroup] of [['question', 'conclusions'], ['action_item', 'action_items']]) {
+test('新增议题、行动项和结论均可先保存为待确认，再确认转正', () => {
+  for (const [kind, formalGroup] of [['question', 'conclusions'], ['action_item', 'action_items'], ['conclusion', 'conclusions']]) {
     const base = fixture(), draft = draftFrom(base), row = newItem(kind, -1, true), fresh = new Set([row.id])
     draft.rows.push(row)
-    assert.deepEqual(groupedRows(draft)[2].add, ['question', 'action_item'])
+    assert.deepEqual(groupedRows(draft)[2].add, ['question', 'action_item', 'conclusion'])
     row.content = '核对预算'
     if (kind === 'action_item') Object.assign(row, { owner: ' 李航 ', due_time_display: ' 周五 ', status: 'done' })
     assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
@@ -309,7 +309,8 @@ test('新增两类待确认卡先留在待确认区，二次确认转正并按�
       assert.deepEqual(pendingPatch, { item_type: kind, content: row.content, owner: '李航', due_time_display: '周五',
         status: 'done', source_refs: [], confirmation_source: 'unconfirmed' })
     } else {
-      assert.equal(pendingPatch.item_type, 'question')
+      assert.equal(pendingPatch.item_type, kind)
+      if (kind === 'conclusion') assert.equal(pendingPatch.confirmation_source, 'unconfirmed')
     }
     assert.equal(confirmDraftEntry(draft, row.id, fresh), true)
     assert.ok(groupedRows(draft).find(group => group.key === formalGroup).rows.includes(row))
@@ -317,7 +318,7 @@ test('新增两类待确认卡先留在待确认区，二次确认转正并按�
     assert.equal(row.confidence, 100)
     const formal = buildSubmission(base, draft).patch.items
     assert.equal(formal.length, 1)
-    assert.equal(formal[0].item_type, kind === 'question' ? 'conclusion' : 'action_item')
+    assert.equal(formal[0].item_type, formalGroup === 'conclusions' ? 'conclusion' : 'action_item')
     assert.equal(Object.hasOwn(formal[0], 'id'), false)
     assert.equal(Object.hasOwn(formal[0], 'confirmation_source'), false)
   }

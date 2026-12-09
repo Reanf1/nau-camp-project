@@ -1,4 +1,5 @@
 """应用配置。测试通过应用工厂显式传入 Settings(_env_file=None)。"""
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -6,6 +7,14 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+# HTTP 与 WebSocket 共用浏览器来源白名单，IP 各段必须是合法的十进制八位组。
+_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+ALLOWED_ORIGIN = re.compile(
+    rf"https?://(?:localhost|127\.0\.0\.1|10(?:\.{_OCTET}){{3}}|192\.168(?:\.{_OCTET}){{2}}|"
+    rf"172\.(?:1[6-9]|2[0-9]|3[01])(?:\.{_OCTET}){{2}})(?::[0-9]+)?"
+)
 
 
 AUDIO_FORMATS = ("mp3", "wav", "m4a", "ogg", "flac", "aac", "webm")
@@ -28,7 +37,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-v4.1-flash-1017"
     llm_decision_model: str = ""
     llm_enable_thinking: bool = False
-    llm_decision_enable_thinking: bool = True
+    llm_decision_enable_thinking: bool = False
     llm_temperature: float = 0.2
     llm_max_tokens: int = Field(8192, gt=0)
     llm_stream_upstream: bool = True

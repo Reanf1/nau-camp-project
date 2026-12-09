@@ -5,7 +5,7 @@ import type { ClientVoiceEvent, DecisionAnswerOut, ServerVoiceEvent, TurnMode } 
 import { capabilitiesKey, topicError } from '../utils/topic'
 import { useDraftGuard } from '../utils/draftGuard'
 import { pcmBase64, quietFrame, VoicePlayback } from '../utils/voiceAudio'
-import inputModule from '../audio/pcm-input.worklet.js?url&no-inline'
+import { useVoiceInput } from '../utils/voiceInput'
 import AppSelect from './AppSelect.vue'
 
 const props = defineProps<{ topicId: number }>()
@@ -22,11 +22,8 @@ const mode = ref<TurnMode>('server_vad'),
   micHint = ref('')
 const captions = ref<{ role: string; text: string }[]>([]),
   events = ref<string[]>([]),
-  speaking = ref(false),
-  recording = ref(false)
-const micReady = ref(false),
-  acquiring = ref(false),
-  committing = ref(false)
+  speaking = ref(false)
+const configuring = ref(false), audioStarted = ref(false)
 const textKey = 'realtime-draft:' + props.topicId,
   savedText = ref('')
 onMounted(() => {
@@ -52,15 +49,25 @@ const localAddress = (protocol === 'https:' ? 'https' : 'http') + '://localhost'
 const fallback = '请在本机 ' + localAddress + ' 允许麦克风权限使用实时语音，或改用打字 / 上传音频提问。'
 const micAvailable = computed(() => typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia)
 let socket: WebSocket | undefined, context: AudioContext | undefined, playback: VoicePlayback | undefined
-let stream: MediaStream | undefined,
-  mic: AudioWorkletNode | undefined,
-  source: MediaStreamAudioSourceNode | undefined
 let interval: ReturnType<typeof setInterval> | undefined,
   response = '',
   captionIndex = -1,
   interrupted = false
 const cutItems = new Set<string>()
-let manualAudioSent = false
+let activeTool: { call_id: string; request_id: string } | undefined
+const microphone = useVoiceInput({
+  frame(pcm, confirmedMode) {
+    if (!ready.value || configuring.value) return false
+    if (caps?.value?.realtime_voice.mode === 'mock' && confirmedMode !== 'manual' && quietFrame(pcm)) return false
+    if (!send({ type: 'audio.append', audio: pcmBase64(pcm) })) return false
+    audioStarted.value = true
+    return true
+  },
+  commit: () => send({ type: 'audio.commit' }),
+  unavailable: () => { micHint.value = fallback }
+})
+const { micReady, acquiring, recording, committing } = microphone
+const settingsLocked = computed(() => configuring.value || audioStarted.value || recording.value || committing.value)
 function log(text: string) {
   if (events.value.at(-1) !== text) events.value = [...events.value.slice(-7), text]
 }
@@ -69,27 +76,29 @@ function caption(role: string, text: string) {
   return captions.value.length - 1
 }
 function send(event: ClientVoiceEvent) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event))
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false
+  socket.send(JSON.stringify(event))
+  return true
 }
 function configure() {
-  if (!ready.value) return
-  mic?.port.postMessage(mode.value === 'manual' ? 'stop' : 'start')
-  recording.value = false
-  committing.value = false
-  send({ type: 'session.configure', mode: mode.value, threshold: 0.5, silence_duration_ms: silence.value })
+  if (!ready.value || settingsLocked.value) return
+  // 确认前暂停旧采集，避免尚在途中的旧帧抢先锁定云端设置。
+  microphone.close()
+  configuring.value = send({ type: 'session.configure', mode: mode.value, threshold: 0.5, silence_duration_ms: silence.value })
 }
 function interrupt(notify = true) {
   // 下一轮可能恰好早于定时回执。先按设备时钟结算已播完的回答。
-  if (notify && playback?.complete && playback.drained) {
+  if (notify && playback?.item && playback.complete && playback.drained) {
     tick()
     return
   }
-  if (interrupted || (!response && !playback?.item && status.value !== '正在分析材料')) return
+  if (interrupted || (!response && !playback?.item && !activeTool)) return
   const pos = playback?.position() ?? { played_ms: 0, played_text: '' }
   if (playback?.item) cutItems.add(playback.item)
   playback?.clear()
   speaking.value = false
   interrupted = true
+  activeTool = undefined
   response = ''
   if (captionIndex >= 0)
     captions.value[captionIndex].text =
@@ -116,15 +125,21 @@ function receive(e: ServerVoiceEvent) {
   switch (e.type) {
     case 'session.ready':
       ready.value = true
-      status.value = '正在倾听'
-      log('开始倾听')
       configure()
-      void enableMic()
       break
     case 'session.updated':
+      if (!configuring.value) break
+      configuring.value = false
+      mode.value = e.mode
+      silence.value = e.silence_duration_ms
+      if (status.value === '连接中') {
+        status.value = '正在倾听'
+        log('开始倾听')
+      }
+      enableMic()
       break
     case 'input_audio_buffer.speech_started':
-      if (response || playback?.item) interrupt()
+      if (response || playback?.item || activeTool) interrupt()
       else {
         status.value = '正在倾听'
         log('听到说话声')
@@ -138,6 +153,7 @@ function receive(e: ServerVoiceEvent) {
       if (e.transcript) caption('我', e.transcript)
       break
     case 'response.created':
+      error.value = ''
       playback?.clear()
       response = e.response_id
       interrupted = false
@@ -169,6 +185,9 @@ function receive(e: ServerVoiceEvent) {
       }
       break
     case 'tool_call_started':
+      error.value = ''
+      interrupted = false
+      activeTool = e
       status.value = '正在分析材料'
       log('调用多源分析')
       break
@@ -176,101 +195,37 @@ function receive(e: ServerVoiceEvent) {
       if (e.answer.topic_id === props.topicId) {
         emit('answer', e.answer)
         log('分析结果已发布')
-        status.value = '正在倾听'
+        if (activeTool && e.call_id === activeTool.call_id && e.answer.request_id === activeTool.request_id) {
+          error.value = ''
+          activeTool = undefined
+          if (status.value === '正在分析材料') status.value = '正在倾听'
+        }
       }
       break
     case 'error':
+      if ((e.call_id && e.call_id !== activeTool?.call_id) || (e.request_id && e.request_id !== activeTool?.request_id)) break
       error.value = topicError(new Error(e.message), e.code)
-      status.value = '正在倾听'
+      if (configuring.value && !e.call_id && !e.request_id) disconnect()
+      else {
+        activeTool = undefined
+        if (!speaking.value) status.value = '正在倾听'
+      }
       break
   }
 }
-async function enableMic() {
-  if (!ready.value || acquiring.value || micReady.value) return
-  if (!micAvailable.value || !context?.audioWorklet) {
+function enableMic() {
+  if (!ready.value || configuring.value) return
+  if (!micAvailable.value || !context) {
     micHint.value = fallback
     return
   }
-  const session = socket,
-    ctx = context
-  acquiring.value = true
   micHint.value = ''
-  try {
-    const media = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
-    })
-    if (session !== socket) {
-      media.getTracks().forEach((t) => t.stop())
-      return
-    }
-    stream = media
-    await ctx.audioWorklet.addModule(inputModule)
-    if (session !== socket) return
-    const node = (mic = new AudioWorkletNode(ctx, 'pcm-input', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      outputChannelCount: [1]
-    }))
-    source = ctx.createMediaStreamSource(media)
-    source.connect(node)
-    node.connect(ctx.destination)
-    node.port.onmessage = ({ data }) => {
-      if (socket !== session || !ready.value) return
-      if (data === 'commit') {
-        if (committing.value && manualAudioSent) send({ type: 'audio.commit' })
-        committing.value = false
-      } else if (data instanceof ArrayBuffer && (mode.value !== 'manual' || recording.value || committing.value)) {
-        if (caps?.value?.realtime_voice.mode === 'mock' && mode.value !== 'manual' && quietFrame(data)) return
-        send({ type: 'audio.append', audio: pcmBase64(data) })
-        manualAudioSent = true
-      }
-    }
-    micReady.value = true
-    for (const track of media.getAudioTracks())
-      track.onended = () => {
-        if (stream === media) {
-          stopMic()
-          micHint.value = fallback
-        }
-      }
-    if (mode.value !== 'manual') node.port.postMessage('start')
-  } catch {
-    if (session === socket) {
-      stopMic()
-      micHint.value = fallback
-    }
-  } finally {
-    if (session === socket) acquiring.value = false
-  }
-}
-function stopMic() {
-  if (mic) {
-    mic.port.onmessage = null
-    mic.port.close()
-    mic.disconnect()
-    mic = undefined
-  }
-  source?.disconnect()
-  source = undefined
-  stream?.getTracks().forEach((t) => t.stop())
-  stream = undefined
-  micReady.value = false
-  recording.value = false
-  acquiring.value = false
-  committing.value = false
+  void microphone.open(context, mode.value)
 }
 function toggleMic() {
-  if (!mic || committing.value) return
-  if (recording.value) {
-    committing.value = true
-    recording.value = false
-    mic.port.postMessage('commit')
-  } else {
-    if (speaking.value) interrupt()
-    manualAudioSent = false
-    recording.value = true
-    mic.port.postMessage('start')
-  }
+  if (!ready.value || configuring.value || mode.value !== 'manual' || !micReady.value || committing.value) return
+  if (!recording.value && (speaking.value || activeTool)) interrupt()
+  microphone.toggle()
 }
 function disconnect() {
   const ws = socket
@@ -281,7 +236,9 @@ function disconnect() {
     ws.close()
   }
   ready.value = connected.value = false
-  stopMic()
+  microphone.close()
+  configuring.value = audioStarted.value = false
+  activeTool = undefined
   clearInterval(interval)
   playback?.clear()
   playback = undefined
@@ -341,7 +298,7 @@ function connect() {
 function sendText() {
   const text = typed.value.trim()
   if (!ready.value || !text) return
-  if (speaking.value) interrupt()
+  if (speaking.value || activeTool) interrupt()
   caption('我', text)
   send({ type: 'text', text })
   typed.value = savedText.value = ''
@@ -366,24 +323,25 @@ onBeforeUnmount(disconnect)
           >轮次判断<AppSelect
             v-model="mode"
             label="轮次判断"
-            :disabled="recording || committing"
+            :disabled="settingsLocked"
             :options="modes"
             @change="configure"
         /></label>
         <label v-if="mode === 'server_vad'"
-          >静音时长<AppSelect v-model="silence" label="静音时长" :options="pauses" @change="configure"
+          >静音时长<AppSelect v-model="silence" label="静音时长" :disabled="settingsLocked" :options="pauses" @change="configure"
         /></label>
       </div>
+      <p v-if="audioStarted" class="meta">已开始传送录音。如需更改判停方式或静音时长，请结束会话后重新连接。</p>
       <div class="toolbar-actions">
         <button v-if="!connected" class="primary" :disabled="!caps?.realtime_voice.available" @click="connect">
           连接实时语音
         </button>
         <button v-else @click="disconnect">结束会话</button
         ><button v-if="ready" @click="interrupt()">立即打断</button>
-        <button v-if="ready && !micReady && micAvailable" :disabled="acquiring" @click="enableMic">
+        <button v-if="ready && !micReady && micAvailable" :disabled="acquiring || configuring" @click="enableMic">
           启用麦克风
         </button>
-        <button v-if="ready && mode === 'manual'" :disabled="!micReady || committing" @click="toggleMic">
+        <button v-if="ready && mode === 'manual'" :disabled="!micReady || committing || configuring" @click="toggleMic">
           {{ recording ? '结束并发送录音' : '开始录音' }}
         </button>
       </div>

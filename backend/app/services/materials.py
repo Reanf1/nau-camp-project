@@ -15,7 +15,7 @@ from app.schemas.decisions import MaterialOut, RevisionOut, TopicOut
 from sqlalchemy import func, select
 from sqlalchemy.orm import defer
 
-from .export_service import STATUS
+from .export_service import KINDS, STATUS
 from .material_files import normalize
 
 
@@ -70,9 +70,33 @@ def history(s, mid, version):
     )
 
 
+def meeting_header(meeting):
+    title = "\n".join(line.strip() for line in meeting.title.splitlines() if line.strip())
+    return f"{title}\n{meeting.meeting_date} {meeting.meeting_hour}"
+
+
+def source_outdated(s, m, r):
+    if not m.source_minutes_id:
+        return False
+    source = s.get(Minutes, m.source_minutes_id)
+    if not source:
+        return False
+    if source.revision_no != r.source_minutes_revision:
+        return True
+    meeting = s.get(Meeting, source.meeting_id)
+    header = meeting_header(meeting)
+    # 局部编辑或文件重传属于材料本身，来源是否变化须与最近导入或同步的纪要比较。
+    prefix = s.scalar(
+        select(func.substr(MaterialRevision.normalized_text, 1, len(header) + 1))
+        .where(MaterialRevision.material_id == m.id, MaterialRevision.source_format == "minutes")
+        .order_by(MaterialRevision.version.desc())
+        .limit(1)
+    )
+    return prefix not in (header, header + "\n")
+
+
 def view(s, m, r=None):
     r = r or revision(s, m.id, m.current_version, metadata_only=True)
-    source = s.get(Minutes, m.source_minutes_id) if m.source_minutes_id else None
     return MaterialOut(
         **{
             k: getattr(m, k)
@@ -92,7 +116,7 @@ def view(s, m, r=None):
             for k in ("title", "source_filename", "source_format", "char_count", "source_minutes_revision")
         },
         material_revision_id=r.id,
-        source_minutes_outdated=bool(source and source.revision_no != r.source_minutes_revision),
+        source_minutes_outdated=source_outdated(s, m, r),
     )
 
 
@@ -103,7 +127,7 @@ def minutes_text(s, rid):
     meeting = s.get(Meeting, row.meeting_id)
     if meeting.deleted:
         raise AppError(404, 40401, "来源会议已删除")
-    lines = [meeting.title, f"{meeting.meeting_date} {meeting.meeting_hour}", row.summary]
+    lines = [meeting_header(meeting), row.summary]
     for i in s.scalars(
         select(MinutesItem)
         .filter_by(minutes_id=rid, deleted_at=None)
@@ -112,11 +136,11 @@ def minutes_text(s, rid):
         details = [i.content, i.owner, i.due_time_display]
         if i.item_type == "action_item":
             details.append(STATUS.get("open" if i.status == "todo" else i.status))
-        lines.append(
-            {"conclusion": "结论", "action_item": "行动项", "question": "待确认问题"}[i.item_type]
-            + "："
-            + " · ".join(filter(None, details))
-        )
+        if i.confirmation_source == "unconfirmed" or i.item_type == "question":
+            label = KINDS[i.item_type]
+        else:
+            label = "已确定结论" if i.item_type == "conclusion" else "行动项"
+        lines.append(label + "：" + " · ".join(filter(None, details)))
     return meeting.title, "\n".join(filter(None, lines)), row.revision_no
 
 

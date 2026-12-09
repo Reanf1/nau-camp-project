@@ -1,5 +1,7 @@
 # 阶段一后端接口契约
 
+> 本文档记录阶段一（T1）基础接口契约。阶段二与阶段三已在此基础上将会议时间扩展为分钟精度、支持 `.docx`/录音上传并新增项目台账与多源决策能力，现行完整契约与能力定义请以 [stage2-api.md](stage2-api.md) 与 [stage3-api.md](stage3-api.md) 为准。
+
 前端 Axios 的 `baseURL` 为 `/api`，业务请求使用 `/v1/...`。健康检查使用绝对路径 `/health`。下表写出完整 HTTP 路径。运行服务的 `/openapi.json` 提供可供代码生成器读取的 JSON Schema，`/docs` 提供交互式接口说明。
 
 ## 请求和返回值

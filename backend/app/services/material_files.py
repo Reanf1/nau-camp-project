@@ -12,6 +12,7 @@ from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
+from .file_checks import check_office_size, decode_text
 from .transcript import sentence_spans
 
 
@@ -76,9 +77,7 @@ def file_text(filename, blob, limit):
         raise AppError(422, 42210, "材料没有正文")
     try:
         if fmt in ("txt", "md"):
-            text = blob.decode("utf-8-sig")
-            if "\x00" in text or blob.removeprefix(b"\xef\xbb\xbf").startswith((b"%PDF-", b"PK\x03\x04")):
-                raise unreadable()
+            text = decode_text(blob, unreadable())
         elif fmt == "pdf":
             if not blob.startswith(b"%PDF-"):
                 raise unreadable()
@@ -91,8 +90,7 @@ def file_text(filename, blob, limit):
             text = "\n".join(f"[第 {n} 页]\n{page}" for n, page in enumerate(pages, 1))
         else:
             with ZipFile(BytesIO(blob)) as package:
-                if sum(i.file_size for i in package.infolist()) > max(16 * 1024**2, limit * 8):
-                    raise AppError(413, 41300, "材料解压后超过上限")
+                check_office_size(package, limit, "材料解压后超过上限")
                 has_media = any("/media/" in n for n in package.namelist())
             blocks = []
             if fmt == "docx":

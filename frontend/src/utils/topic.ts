@@ -51,8 +51,10 @@ export function evidenceSlice(text: string, ref?: DecisionRef) {
 export function topicError(cause: unknown, code?: number) {
   const message = cause instanceof Error ? cause.message : ''
   const businessCode = code ?? (cause instanceof Error && 'code' in cause ? cause.code : undefined)
+  if (businessCode === 40901) return '这份材料刚被其他人更新，请读取最新版本核对后再保存。'
+  if (businessCode === 40904) return '分析期间材料已更新，请读取新版本后重新分析。'
   if (businessCode === 40906) return '提问内容已改变，请核对后重新分析。'
   if (businessCode === 50201) return '暂时无法得到可核对的分析结果，请重试。'
   if (businessCode === 50401 && message.includes('请求编号')) return '本次分析超时，请重新开始分析。'
-  return userErrorText(message, 0, '操作未完成，请重试。')
+  return userErrorText(message, typeof businessCode === 'number' ? businessCode : 0, '操作未完成，请重试。')
 }

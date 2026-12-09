@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.decisions import router as decisions_router
 from app.api.projects import router as projects_router
 from app.api.routes import health_router, router
-from app.core.config import Settings
+from app.core.config import ALLOWED_ORIGIN, Settings
 from app.core.errors import register_handlers
 from app.core.trace import TraceMiddleware
 from app.db.session import Database
@@ -32,7 +32,7 @@ def create_app(settings: Settings | None = None):
 
     application = FastAPI(title="可回查原文的会议纪要", version="1.0.0", lifespan=lifespan)
     application.add_middleware(CORSMiddleware,
-        allow_origin_regex=r"https?://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?",
+        allow_origin_regex=ALLOWED_ORIGIN.pattern,
         allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-Trace-Id", "Range"],
         expose_headers=["Content-Disposition", "X-Trace-Id", "Accept-Ranges", "Content-Range"])
     application.add_middleware(TraceMiddleware)
