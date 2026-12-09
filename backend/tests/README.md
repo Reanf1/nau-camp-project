@@ -1,30 +1,25 @@
-# tests —— 后端测试
+# 后端测试
 
-pytest 用例，重点覆盖分句偏移、溯源匹配、三态规则、并发生成这些容易回归的环节。
+当前 10 个测试模块共收集 **251 项 pytest 用例**（含参数化场景）。[conftest.py](conftest.py) 提供隔离配置、FastAPI 客户端和公共操作。模型相关用例使用离线实现或替换网络传输，保留业务校验与数据库写入。
 
-## 用例
+从仓库根目录运行，pytest 将临时 SQLite 数据库和录音存储放在 `/tmp` 下。
 
-| 文件 | 覆盖点 |
-| --- | --- |
-| `test_segment.py` | 分句结果与 `char_start` / `char_end` 偏移自洽 |
-| `test_trace.py` | 溯源三级匹配（精确 / 归一化 / 模糊） |
-| `test_postprocess.py` | 三态兜底规则、相对时间换算 |
-| `test_participants.py` | 参会人自动回填 |
-| `test_meeting_delete.py` | 会议软删除与关联数据表现 |
-| `test_llm_mock.py` | mock 客户端行为与抽取流水线 |
-| `test_llm_openai.py` | 真实模型集成，缺少 Key 时自动跳过 |
-| `test_concurrent_generate.py` | 并发生成不产生重复纪要 |
-| `smoke_test.py` | 启动级冒烟检查 |
-
-## 运行
-
-```powershell
+```sh
 cd backend
-.\.venv\Scripts\python.exe -m pytest tests -q
+TMPDIR=/tmp .venv/bin/python -m pytest -q
 ```
 
-## 约定
+## 用例索引
 
-- 不依赖外网：真实模型用例在缺少 `LLM_API_KEY` 时 skip
-- 不污染真实库：用临时 SQLite 文件或内存库，用例结束清理
-- 修 bug 先补用例再改实现
+| 测试文件 | 用例数 | 主要覆盖 |
+| --- | ---: | --- |
+| [test_stage1.py](test_stage1.py) | 47 | 建会、输入限额、原文版本、纪要编辑与审计、负责人和截止时间、三种导出格式。 |
+| [test_generation.py](test_generation.py) | 13 | 并发生成、迟到结果、失败后保留保存稿、全量与分项重生成、摘要引用及待复核条目。 |
+| [test_grounding.py](test_grounding.py) | 81 | 发言人和指派关系、否定与数量、相对日期、Unicode 引文定位与区间合并、摘要依据。 |
+| [test_provider.py](test_provider.py) | 43 | 模型协议、流式响应、用量记录、超时与重试、格式修复、元数据与分段摘要。 |
+| [test_stage2_speech.py](test_stage2_speech.py) | 30 | TXT、DOCX 预解析与上传，录音草稿、转写协议、说话人轮次、Range 回听、校对门禁与存疑段落。 |
+| [test_project_ledger.py](test_project_ledger.py) | 12 | 项目与条目管理、结论推进任务、一步归属、幂等与事务回滚、按会议时间截断的进度、撤回历史。 |
+| [test_cross_domain_allocations.py](test_cross_domain_allocations.py) | 8 | 跨行业归属、语义不明时暂不归属、项目全称出处、多项目分组、同键复用和同名项目。 |
+| [test_background_and_guards.py](test_background_and_guards.py) | 9 | 后台进度与重启恢复、分段超时、音频容器与时长、失源处置、改期提醒与条目版本冲突。 |
+| [test_stage2_migration.py](test_stage2_migration.py) | 7 | SQLite 与 MySQL 8.0 的空库和旧库升级、重复迁移、校验和、外键及历史回填。MySQL 用例启动临时服务，缺少 MySQL 8.0 服务端时跳过。 |
+| [test_startup.py](test_startup.py) | 1 | 在临时目录启动真实 Uvicorn，检查健康响应、请求日志，以及 OpenAPI 与接口文档的路径和类型字段。 |

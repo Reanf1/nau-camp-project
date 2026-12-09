@@ -1,46 +1,28 @@
-# app —— 应用主体
+# 会议纪要与项目跟进后端
 
-FastAPI 应用本体：`main.py` 负责装配，其余子目录按职责分层。前端所有数据都从这里进出，是系统唯一的数据入口。
+[main.py](main.py) 的 `create_app()` 装配 FastAPI、局域网 CORS、请求追踪和统一错误响应。启动时先执行数据库迁移，再将上次服务中断的后台任务标为失败并释放占用。根路径 `/health` 检查数据库连接，业务接口统一使用 `/api/v1` 前缀。
 
-## main.py 的职责
+## 模块导航
 
-只做装配，不写业务：
-
-1. 创建 `FastAPI` 实例并注册 CORS（含局域网直连的正则兜底）
-2. `trace_id` 中间件：生成或透传 `X-Trace-Id`，记录访问日志（替代 uvicorn 的 `access_log`）
-3. 全局异常处理：`AppError` → 统一包体；`RequestValidationError` → 422；未捕获异常 → `50000`
-4. lifespan 内执行 `Base.metadata.create_all()` 自动建表，并打印启动信息
-5. 挂载 `api/v1` 路由（前缀 `/api/v1`），额外暴露 `/health`
-
-> 当前 `main.py` 是最小实现：只挂了 `GET /api/v1/time`（返回服务器当前时间），上述 CORS、trace_id 中间件、异常处理与建表随模块补齐后接入。
-
-## 子目录
-
-| 目录 | 职责 |
+| 目录 | 模块与职责 |
 | --- | --- |
-| `core/` | 基础设施：`config.py` 读 `backend/.env` 的 `Settings` 单例；`logging.py` 统一日志格式并写入 `logs/backend.log`；`context.py` 存 trace_id；`errors.py` 定义 `ErrorCode` 与 `AppError` 族（含 `http_status`） |
-| `db/` | 连接层：`base.py` 提供 `Base`、`utcnow()`、跨方言 `UTCDateTime`；`session.py` 提供 `engine`、`SessionLocal`、`get_db()`，SQLite 下开外键与 WAL，MySQL 走连接池 |
-| `models/` | 7 张表的 ORM：`meeting.py`（会议／文档／分句片段）、`minutes.py`（纪要／条目／枚举）、`logs.py`（模型调用、审计）；`__init__.py` 汇总导出保证 `create_all` 不漏表 |
-| `schemas/` | Pydantic 契约：`common.py` 统一响应与分页、`meeting.py`、`minutes.py`、`llm.py`（★ 模型输出的硬约束 `ExtractionResult`） |
-| `services/` | 业务层：`minutes_service`（编排、按会议加锁、条目编辑）、`document_service`（解析归一化）、`segment_service`（分句与偏移）、`trace_service`（三级溯源匹配）、`postprocess`（三态兜底与相对时间）、`export_service`、`text_utils`、`markdown_utils` |
-| `services/llm/` | 模型接入：`client.py`（mock / OpenAI 兼容）、`prompts.py`（模板与 `PROMPT_VERSION`）、`extractor.py`（分块→调用→归并→校验→溯源→兜底） |
-| `api/` | 路由层：`v1/router.py` 聚合，`v1/meetings.py` 与 `v1/minutes.py` 只做参数校验、调 service、`ok()` 包装 |
+| `api/` | `routes.py` 提供健康检查、系统能力、会议、文档、纪要与导出接口。`projects.py` 提供转写与校对、后台任务查询、事项归属、项目台账、会议项目进度与失源处置接口。 |
+| `schemas/` | `api.py` 定义响应包、会议、纪要与原文出处。`llm.py` 定义模型抽取和摘要结构。`projects.py` 定义语音、后台任务、归属、项目与历史事件的请求和响应。 |
+| `models/` | `__init__.py` 定义阶段一的会议、文档、纪要、审计与迁移等 ORM 模型。`projects.py` 定义阶段二的项目、台账事件、转写、任务队列和复核记录。 |
+| `core/` | `config.py` 管理应用配置与限额，`trace.py` 传递请求编号，`logging.py` 配置文件日志，`errors.py` 将校验和业务异常转换为统一响应。 |
+| `db/` | `base.py` 提供 ORM 基类与 UTC 时间。`session.py` 管理 SQLite、MySQL 会话和迁移入口。`legacy_projects.py` 迁入早期项目库，`ledger_migration.py` 应用台账升级并回填历史。 |
+| `services/` | 按下表定位原文处理、模型调用、校对、归属确认与跨会议查询。 |
 
-## 分层规则
+## 业务服务
 
-```text
-api/       路由层：只做参数接收与响应包装
-services/  业务层：编排、算法、模型调用
-models/    数据层：SQLAlchemy ORM
-schemas/   契约层：Pydantic 出入参
-core/ db/  基础设施：配置 / 日志 / 异常 / 会话
-```
+| 流程 | `services/` 下的实现 |
+| --- | --- |
+| 会议与原文 | `meeting_service.py` 管理会议、原文版本和审计。`transcript_file.py` 读取 TXT、DOCX，`transcript.py` 规范化逐字稿、识别发言人并生成带字符偏移的分段。 |
+| 纪要生成与导出 | `minutes_service.py` 管理生成租约、分项重生成与编辑。`llm_client.py` 分段调用模型并校验响应，`mock_extractor.py` 提供离线抽取。`summary_builder.py` 组织摘要，`export_service.py` 从保存稿导出 DOCX、XLSX 或 Markdown。 |
+| 出处与日期 | `grounder.py` 把引文定位到指定文档版本的 Unicode 码点区间。`verifier.py` 核对条目与原话，`datetime_parser.py` 解析期限。`date_warnings.py` 在会议改期后保存相对期限的复核建议，卡片原截止时间由用户编辑。 |
+| 转写与校对 | `audio_file.py` 校验音频容器，`asr_client.py` 调用转写服务并合并连续发言。`speech_service.py` 管理上传、重试和校对确认。用户确认后才写入生效原文。 |
+| 后台任务与系统信息 | `background.py` 使用两个工作线程执行转写、纪要生成和归属建议，持久化进度、结果及错误。`system_service.py` 提供健康、时间和能力查询。 |
+| 一步归属 | `project_llm.py` 推荐归属并核验项目名称和目标条目。`allocation_service.py` 在用户确认后，按同一会议的 `draft_key` 复用待建项目，在一个事务中写入归属、台账和历史。 |
+| 项目跟进与撤回 | `project_store.py` 读取项目详情、卡片关联及幂等记录。`project_ledger.py` 写入任务、结论和变更事件。`meeting_progress.py` 按会议日期、分钟和 ID 重放会议贡献。`project_cleanup.py` 撤回已解除关联或已删除会议的贡献，`stale_items.py` 处理重生成后失去当前来源的条目。 |
 
-依赖只能自上而下单向流动：`api → services → models / schemas → core / db`，反向 import 一律禁止；`main.py` 不被任何子目录引用。
-
-## 关键约定
-
-- 路由层不写业务逻辑，`services` 不出现 `Request` / `HTTPException`，`models` 只描述结构不写查询
-- 配置只从 `settings` 取；时间列统一用 `UTCDateTime`；偏移量按 Unicode 码点计算
-- 模型输出先过 `schemas/llm.py`，再进溯源与后处理；改提示词必须升 `PROMPT_VERSION`
-- 事务边界在 `services`：一个业务动作一次提交，失败回滚后抛 `AppError` 子类
+会议卡片保留该场会议记录的状态、负责人和期限。项目的后续进展通过只读关联展示。接口字段、状态与错误码见[阶段一契约](../../docs/stage1-api.md)和[阶段二契约](../../docs/stage2-api.md)。

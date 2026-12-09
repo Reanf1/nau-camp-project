@@ -72,13 +72,12 @@ flowchart TD
         A4 --> A5["人工修改、二次确认改稿重生成、保存与三格式导出"]
     end
 
-    subgraph P2["阶段二：项目多轮跟进（两步人工把关）"]
-        B1["上传短音频 -> 云端语音转文字"] --> B2["把关一：边听边改错字与说话人名字 -> 确认入库"]
-        B2 --> B3["生成单场会议纪要（复用阶段一）"]
-        B3 --> B4["生成项目归属建议（多项目 / 建议建新项目 / 待确认）"]
-        B4 --> B4B["人工确认事项归属（含确认新建项目）"]
-        B4B --> B5["按已确认归属比对项目变化：任务 + 事实/数字/风险"]
-        B5 --> B6["把关二：核对原文依据并确认 -> 一次性更新当前状态与历史"]
+    subgraph P2["阶段二：项目多轮跟进（录音核听 + 一步归属入账）"]
+        B1["上传音频（≤100MiB/60分钟）-> 文件头校验 -> 后台云端转写"] --> B2["把关一：逐段核听、批量替换说话人与标存疑 -> 确认入库"]
+        B2 --> B3["生成单场会议纪要（支持后台队列与改期相对期限提醒）"]
+        B3 --> B4["AI 识别归属与写入建议（已有项目 / 待新建项目联动 / 暂不归属）"]
+        B4 --> B5["把关二：按「写入方式 | 目标条目」人工核对 -> 一次原子写入项目台账"]
+        B5 --> B6["4 页签项目台账、时间截断只读进度、失源处置与删会回滚"]
     end
 
     subgraph P3["阶段三：多源决策分析"]
@@ -123,7 +122,7 @@ flowchart TD
 
 > **字段名称统一说明**：
 > - `source_refs`：全文统一的原文/材料出处引用数组；
-> - `action_items`：AI 返回结果里的行动项列表；`item_type = action_item`：纪要表里的行动项条目；`project_task`：项目任务清单里的持久任务；`project_fact`：项目关键事实/数字/风险记录。
+> - `action_items`：AI 返回结果里的行动项列表；`item_type = action_item`：纪要表里的行动项条目；`project_task`：项目任务清单里的持久任务；`project_conclusion`：项目结论清单里的持久结论（注：项目台账中统一通过任务与结论及 `project_event` 历史记录承接项目推进）。
 
 ### 3.1 阶段一：单场会议纪要与行动项
 
@@ -159,13 +158,13 @@ flowchart TD
 | 编号 | 功能模块 | 详细说明与验收要点 |
 | --- | --- | --- |
 | `P2-01` | 项目管理与会议多对多关联 | 支持创建、查看和管理多个项目。**每场会议只存一套原文和纪要，但会议和项目是多对多关系（`meeting_project`）**：同一个项目可以按时间顺序汇总 3–5 场乃至更多连续会议（第 4 场及后续会议照常持续积累）；同一场会（比如同时聊了“分享会检查”和“物资借还工具”）也可以关联多个项目。从某项目页新建会议时，默认记一条候选关联（`relation_source = 'candidate'`）；全局「会议」列表按 `?project_id=` 筛选时默认查已确认关联（可切换含候选）。 |
-| `P2-02` | 短音频上传与云端语音转文字 | 支持上传短音频（格式、大小和时长上限由配置下发）。音频保存到本地后自动调用**云端语音转文字接口**（测试可切 `mock`）并记入 `speech_job`；在等待时间内转完就直接返回初稿（及可选说话人轮次时间点），超时返回 `job_id` 方便刷新查询或手动重试。 |
-| `P2-03` | 把关一：边听边改错字、替换说话人与确认入库 | 转写完成进入 `pending_review`，原录音和初始转写稿 `raw_text` 永远原样保留。<br>- **校对工具**：提供音频播放（有时间点时点哪句听哪句，没有时整段播放）、可编辑文本框、**说话人一键批量替换**（把「说话人 1/2」或 `Speaker 1/2` 批量替换成真实姓名）以及「听不清/不确定」标记。<br>- **重点核对清单**：提醒重点查否定词、数字和单位、专有名词、漏句及说话人分错；依赖“不确定”片段整理出的纪要条目会自动标上“转写存疑·建议复核”。<br>- **确认入库**：点「确认校对稿」才把改好的文字按 `P1-02` 规则存成新版生效原文并分句；没确认前禁止直接生成纪要（返 `40905`）。 |
-| `P2-04` | 项目双清单（任务清单 + 关键事实/数字/风险） | 每个项目维护总版本号 `state_revision`（初始 0）和两份简洁的结构化清单：<br>1. **项目任务清单（`project_task`）**：项目内唯一编号 `T-001`、标题、描述、负责人及三种状态、截止时间及三种状态、最新进展备注、状态（`todo`/`in_progress`/`done`/`cancelled`）、版本号 `revision_no`、首次来源行动项 `origin_minutes_item_id`（全局唯一）。取消任务只改状态，不删记录。<br>2. **项目关键事实/数字与风险（`project_fact`）**：项目内唯一编号 `F-001`、类型（`arrangement` 关键安排 / `metric` 关键数字 / `risk` 未决风险 / `scope` 目标范围）、统计项标识 `metric_key`（`fact_type = 'metric'` 时必填并统一转小写下划线，其他类型留空）、标题、当前值、状态（`active`/`resolved`/`conflict`/`archived`）、冲突说明 `conflict_notes`、版本号 `revision_no`。<br>- **数字区分与风险保护**：数据库通过 `UNIQUE(project_id, metric_key)` 保证同项目下同一统计项不会建出两条重复记录（例如“场地容量 `venue_capacity = 60`”和“正式报名 `registered_count = 56`”标识不同，分开保存、互不覆盖；早期的“80 人计划”留在历史里）；同一统计项后续走更新或标冲突，之前归档过的同统计项再次出现时恢复原记录为 `active` 并留快照，不重复新建；部分完成但风险还在（如“设备测过，网络仍不稳定”）时，保持网络风险为开放状态（`active`）。 |
-| `P2-05` | 事项归属建议、核对与新建项目防重 | 纪要保存后，用户触发「识别并确认项目归属」：<br>- **每条事项只归一个项目**：系统为本场会议有效正式条目（没删且不在待核对区）生成归属建议：归进已有项目、采纳「新建独立项目」建议（带稳定建议编号 `draft_key`，同批或分批采纳同一 `draft_key` 都指向同一个项目）、或留为 `unassigned`（归属待确认）。每条条目确认后**最多只归属 1 个项目**（一句话混了两件独立工作的，先在纪要拆成两条再分别归属）。<br>- **一次确认保存（`allocations:confirm`）**：必传小写 UUID `request_id`、`expected_minutes_revision`、`expected_allocation_revision`、可选 `new_projects[]`（有 `assign_new` 时必填）和 `allocations[]`（`assign_existing` 必传 `project_id` 且不能传 `draft_key`；`assign_new` 必传 `draft_key` 且不能传 `project_id`；`unassign` 两个都不传）。保存时：① **先查 `scope = "allocation_confirm:{meeting_id}"` + `request_id` 的成功记录**（同编号改参数返 `40906`）；② 核对纪要已保存、`needs_regenerate = false`、纪要版本与归属版本都未变（变了返 `40903`）；③ 核对每条 `minutes_item_id` 确实属于本场会议当前纪要、没被隐藏且不在待核对区（越界或选错返 `42213`），且**如果这条行动项之前已经在旧项目建过 `project_task`，禁止在普通归属页直接改走或取消归属**（返 `40903`，提示走 `tasks/{task_id}:migrate` 迁移）；④ 按 `(meeting_id, draft_key)` 唯一映射每个建议最多建 1 个新项目（分批采纳同 `draft_key` 直接复用已建项目，允许项目重名），写入或升级为已确认的 `meeting_project(confirmed)` 和 `meeting_item_allocation(confirmed)`，**绝不允许出现指向候选关系的已确认归属**；⑤ 推进 `meeting.allocation_revision`，把受影响项目的未处理更新批次标为 `stale`，记入 `audit_log` 和防重记录。 |
-| `P2-06` | 把关二：按项目比对变化与统一人工确认 | 选定 `(project_id, meeting_id)` 后，触发 `reviews:generate`：<br>- **比对前检查（不通过就不存 0 条建议缓存）**：必须同时满足 ① 纪要已保存且没待重生成（否则返 `40903`）；② 该会议与该项目已有已确认关联（`meeting_project.relation_source = 'confirmed'`），且本场会议至少有 1 条有效已确认归属该项目的正式条目（仅候选关联或没有已确认条目均返 `42215`）。<br>- **批次复用、占位与失败恢复**：① 优先复用已存在的未完结活跃批次（`pending` / `partially_resolved` 且 `expected_state_revision == project.state_revision`），防止分次确认后再点比对多生重复建议；② 如果同一组合 `(project_id, meeting_id, minutes_revision, allocation_revision, base_state_revision)` 已有 0 条建议的 `resolved` 记录且项目版本没变，直接返回该记录不重调模型；③ 如果已有未超时的 `generating` 记录返 `40902`；④ 如果已有 `failed` 或已超时的 `generating` 记录，在原记录上按条件重新改为 `generating` 并刷新超时时间继续重试（不撞唯一键）；⑤ 否则新建 `generating` 占位，只拿本场会议里已确认归属该项目的条目和对应原文调模型比对；模型返回后在短事务内再核对三层版本（纪要版本、`needs_regenerate=false`、归属版本、项目版本）都没变，才写入 `task_change` 和 `fact_change` 并标为 `pending`（0 条建议标为 `resolved`）。<br>- **变更内容**：任务支持 `create`/`progress_update`/`complete`/`modify`/`cancel`（本项目内优先按 `T-xxx` 匹配，有多个相似任务时列出候选快照让人选，同任务多处改动合并成 1 条）；事实/数字/风险支持 `create`/`update`/`resolve`/`mark_conflict`/`archive`（冲突时保留两边出处，当前值维持原已确认内容）。每条建议都必带核对过的 `source_refs`（含 `document_id`）；新增任务必带有效来源行动项。<br>- **一次性确认（`project-reviews/{review_id}:resolve`）**：先查 `scope = "project_resolve:{review_id}"` + `request_id` 的成功记录；在锁住会议、纪要、项目、批次的短事务内，核对批次归属、三层版本一致、`needs_regenerate = false`、选中的每条 `change_id` 属于本批次且仍是 `pending`、目标任务/事实属于本项目且各自版本没被改过、同批没有两条建议指向同一个目标任务或目标事实、也没有两条新建事实撞同一个 `metric_key`；**如果本次全是拒绝操作，只改建议和批次状态，不推进 `project.state_revision`**；有实际修改时一次性保存全部变更、记下前后快照、推进 `project.state_revision` 与本批次 `expected_state_revision`、记下防重记录；有任意一条过期就整批撤回返 `40903`，有目标或统计项冲突就整批撤回返 `40907`。 |
-| `P2-07` | 防连点、分次确认与断网重发保护 | 1. 活跃批次与 0 建议批次复用保证连点或分次确认后再点比对不会重复建建议；`project_task.UNIQUE(origin_minutes_item_id)` 和 `project_fact.UNIQUE(project_id, metric_key)` 从数据库层彻底防重。<br>2. 归属确认、项目更新确认、任务跨项目迁移和人工补录，都按各自业务范围 `scope` + 小写 UUID `request_id` 记入 `idempotency_record`：**一律先查成功记录，再查版本是否过期**——断网没收到回复时原样重发直接返回上次成功结果，同编号改参数返 `40906`。<br>3. 同一批次分次确认时，已经确认的修改会同步推进本批次的 `expected_state_revision`，不影响同批还没审的建议；如果其他会议改了本项目，或者本场会改了原文/重生成了纪要/改了归属，就把受影响的未完结批次里剩余建议标为过期（`stale`）。 |
-| `P2-08` | 四类纠错入口、错归任务迁移与晚到转写防护 | 发现错误按出错位置直接改：<br>1. **转写错了**：回录音校对页改错字并重新确认 → 切新版生效原文、标 `needs_regenerate = true`、未完结批次标 `stale` → 重生成纪要后重新归属比对。<br>2. **整理理解错了**：在纪要页改完保存（版本号加 1；如果删了条目同步把它的归属标为 `superseded` 并推高归属版本）→ 未完结批次标 `stale` → 重新比对。<br>3. **项目归错了**：还没同步进项目的直接改归属即可；**如果来源行动项之前已经在旧项目建好了 `project_task`**，调用跨项目迁移接口（带 `request_id` 防重），在**一次人工确认保存内**完成：① 核对原项目、目标项目和任务版本一致；如果来源行动项仍有效（没被隐藏删除且不在待核对区），确保目标项目与来源会议存在或同时建立已确认关联 `meeting_project(confirmed)` 并同步更新 `meeting_item_allocation`、推进 `allocation_revision`（如果来源条目已被隐藏删除，则只迁任务本身、不复活旧归属）；② 把原 `project_task`（保留原 `id` 和 `origin_minutes_item_id` 不变）的 `project_id` 迁到目标项目，并在目标项目内分配新的 `task_code`；③ 在旧项目追加一条保留原 `task_code`、原快照和原文出处的 `migrated_out` 迁出记录，保证旧项目历史依然完整可查；④ 同时推进两个项目的 `state_revision`、把受影响的未完结批次标为 `stale` 并保存防重记录。<br>4. **后来有新进展或人工更正**：可以通过新会议同步，也可以在项目页通过人工补录/更正入口（必填来源说明、带版本检查和 `request_id`）直接追加并留快照。<br>- **音频报错与迟到转写保护**：格式不支持（`41500`）、超大小（`41300`）、云端转写失败（`50202`）或超时（`50401`）都保留已传录音和 `job_id`，支持重试或改为手动贴字；服务重启中断转写超过 90 秒自动恢复可重试。**转写结果写回数据库前必须同时检查：仍是当前 `attempt_id`、状态仍是 `transcribing`、且未超过超时时限**；超时晚到或晚于人工确认到达的旧转写结果一律丢弃，绝不覆盖新内容。 |
+| `P2-02` | 长短音频上传、深度校验与后台云端转写 | 支持 7 种音频格式（`mp3`/`wav`/`m4a`/`ogg`/`flac`/`aac`/`webm`），默认上限 **100 MiB / 3600 秒（60 分钟）**。入队前做容器魔数与 WAV 帧结构/时长深度校验，损坏或伪装文件直接返 `422` 拦截。音频落盘后通过 `?background=true` 进入持久化后台任务队列调用百炼文件转写（`qwen-audio-3.1-asr-flash-filetrans`，含声学说话人分离，测试可切 `mock`），超时预算 600 秒；顶栏「任务队列」实时显示进度与失败重试入口。 |
+| `P2-03` | 把关一：逐段核听、批量替换说话人与确认入库 | 新建会议与「编辑原文」均支持上传录音。转写完成进入 `pending_review`，原录音和初始转写稿 `raw_text` 永远原样保留。<br>- **核听与校对工具**：提供总播放器连播与逐段单句点播（播完单句 `end_ms` 自动暂停）、可编辑文本框、**说话人一键批量替换**（支持多轮修改并仅替换行首署名）以及「听不清/不确定」标记。<br>- **确认入库与重校**：点「确认校对稿」写入生效原文与分句（引用存疑段落的生成条目自动附 `review_hint="转写存疑·建议复核"`）；未确认前禁止生成纪要（`40905`）；已建会录音支持随时「查看/重校原录音」。 |
+| `P2-04` | 4 页签项目台账（基本情况 / 结论 / 任务 / 修改历史） | 每个项目维护 `state_revision` 与两份结构化清单及完整事件历史：<br>1. **项目任务清单（`project_task`）**：项目内唯一编号 `T-001`、标题、描述、负责人及三态、截止时间及三态、进展备注、状态（`todo`/`in_progress`/`done`/`cancelled`，界面按「进行中 → 已完成 → 未开始 → 已取消」排序）、`revision_no` 乐观锁与最近来源会议。<br>2. **项目结论清单（`project_conclusion`）**：项目内唯一编号 `C-001`、结论内容、补充说明、`revision_no` 乐观锁与最近来源会议。<br>3. **项目事件历史（`project_event`）**：独立卡片记录每次会议归属写入、人工增改删、失源保留/撤回、移除关联与删会回滚的前后快照和具体字段差异；点击任一任务/结论可展开「查看发展过程」并按跨会议原文坐标回查原句。 |
+| `P2-05` | 会议内一步归属写入、待新建项目联动与重名拦截 | 纪要保存后，在会议「事项归属」页签可点击「AI 识别归属建议」（后台队列执行），也可纯手动配置每条正式结论与行动项：<br>- **待新建项目与「归入已有项目」联动**：待新建项目在本页草稿维护，不提前写库；同组多条事项仅第 1 条显示「新建项目」（可改名），其余同组及下方任意事项均可在「归入已有项目 → 目标项目」中选中 `项目名（待新建）`；主行改名全组联动，主行改走自动接棒，空名或与已有/待新建项目重名直接拦截。<br>- **一步写入目标**：直接选「写入方式（新建任务/新建结论/更新已有任务/更新已有结论，支持结论推进已有任务）」并调整字段；点「确认归属」（`allocations:confirm`）带 `request_id`、`expected_minutes_revision` 与 `expected_allocation_revision`，一次事务内防重建项、写入台账、生成 `project_event` 并记录幂等结果（原样重发返回上次结果，同号改参返 `40906`，版本过期返 `40903`）。 |
+| `P2-06` | 按会议时间截断的只读「项目进度」 | 会议工作台「项目进度」页签严格按 `(会议时间, 会议 ID)` 截断，纯只读展示「截止本场会议前的项目发展（相关会议、结论变化、任务变化）」与「本场会议带来的变化」，完全不受后续会议或项目页人工编辑影响；支持在当前页侧边原文栏直接高亮本场出处、跨会出处跳转查看对应历史原文。 |
+| `P2-07` | 并发保护、后台任务队列与草稿离开提醒 | 1. 纪要编辑、项目任务/结论编辑均带 `expected_revision` / `revision_no` 乐观锁（过期返 `409/40901` 并保留用户草稿，支持读取新版核对合并）；`allocations:confirm` 带 `request_id` 幂等防重。<br>2. 录音转写/重试、纪要生成（每段独立限时 90 秒、整场预算 600 秒）与 AI 归属建议统一支持 `?background=true` 持久化后台任务队列，服务重启自动标记中断任务并释放租约。<br>3. 新建会议、编辑原文、编辑纪要、事项归属、项目及条目编辑均接入未保存离开/刷新保护。 |
+| `P2-08` | T1↔T2 单向边界、改期提醒、失源处置与删会回滚 | 1. **T1↔T2 清晰边界**：T2 项目变化不再反向改写 T1 会议纪要与导出；删除项目保留全部 T1 会议、纪要与原文。<br>2. **修改会议日期的相对期限提醒**：修改会议日期后，`MinutesOut.date_change_warnings` 在纪要正文并列展示相对期限原话、当前截止时间与按新日期推算的建议时间，支持定位编辑或关闭提醒，不擅自覆盖卡片原值。<br>3. **改稿重生成后的失源条目处置**：原文改稿并重新生成纪要后，项目详情与事项归属页通过 `stale_items` 列出失去现行纪要来源的项目结论/任务，支持一键「保留（`keep_stale_item`）」或「撤回（`withdraw_stale_item`）」并写入项目历史。<br>4. **移除关联与删除会议回滚**：解除会议关联或删除会议在一个事务内撤回该场贡献，按其余有效会议和人工操作重建台账；删会历史标明「随会议删除自动撤回」并逐项展示被删除或恢复的字段变化；移走最后一场关联会议后项目仍保留。 |
 
 ---
 
@@ -214,14 +213,12 @@ erDiagram
     "纪要条目(minutes_item)" |o--o| "事项项目归属(meeting_item_allocation)" : "最多归1个项目(0..1)"
     "项目(project)" |o--o{ "事项项目归属(meeting_item_allocation)" : "归入项目(alloc)"
     "项目(project)" ||--o{ "项目任务(project_task)" : "任务清单(owns)"
-    "项目(project)" ||--o{ "项目事实与风险(project_fact)" : "事实与风险(owns)"
-    "项目(project)" ||--o{ "项目更新批次(project_review)" : "按项目比对(review)"
-    "会议(meeting)" ||--o{ "项目更新批次(project_review)" : "来源会议(meeting)"
-    "项目更新批次(project_review)" ||--o{ "任务变更记录(task_change)" : "建议与历史(1:N)"
-    "项目更新批次(project_review)" ||--o{ "事实变更记录(fact_change)" : "建议与历史(1:N)"
-    "项目任务(project_task)" |o--o{ "任务变更记录(task_change)" : "目标任务(target)"
-    "项目事实与风险(project_fact)" |o--o{ "事实变更记录(fact_change)" : "目标事实(target)"
+    "项目(project)" ||--o{ "项目结论(project_conclusion)" : "结论清单(owns)"
+    "项目(project)" ||--o{ "项目事件历史(project_event)" : "事件与快照(1:N)"
+    "项目任务(project_task)" |o--o{ "项目事件历史(project_event)" : "任务历史(target)"
+    "项目结论(project_conclusion)" |o--o{ "项目事件历史(project_event)" : "结论历史(target)"
     "纪要条目(minutes_item)" |o--o| "项目任务(project_task)" : "首次来源(origin)"
+    "后台任务(background_task)" }o--o| "会议(meeting)" : "长任务队列"
 
     "决策主题(decision_topic)" ||--o{ "主题材料(topic_material)" : "有效材料(分析需3-5份)"
     "会议纪要(minutes)" |o--o{ "主题材料(topic_material)" : "导入纪要(import)"
@@ -243,22 +240,21 @@ erDiagram
 | `llm_call_log`（模型调用日志） | `id`、`trace_id`、`attempt_no`、`biz_type`（`minutes_extract`/`item_allocate`/`project_diff`/`decision_qa`）、`minutes_id`（可空）、`biz_id`、`provider`、`model_name`、`prompt_version`、`ttft_ms`（可空）、`latency_ms`、`finish_reason`、`prompt_tokens`、`completion_tokens`、`cached_tokens`（可空）、`retried`、`status`、`error_category`、`error_message`、`response_excerpt` | 独立保存，不受人工编辑或重生成影响 |
 | `audit_log`（修改记录） | `id`、`biz_type`、`biz_id`、`action`（`edit` / `regenerate_overwrite` / `allocation_update` / `task_migrate` / `manual_project_change`）、`before_json`、`after_json`、`trace_id`、`created_at` | 记录每次人工编辑、重生成、改归属、迁任务和人工补录的前后内容 |
 
-### 4.3 阶段二扩展表（迁移 `002_phase2_projects`，含多对多归属与轻量项目状态）
+### 4.3 阶段二扩展表（迁移 `002`–`005`，一步归属台账、后台队列与防护表）
 
-> **旧库平滑升级规则**：新库直接建下列多对多和项目状态表；如果存在早期单项目旧库（带 `project.task_set_revision`、`meeting.project_id`、旧 `task_review` 与旧 `task_change`），升级脚本按四步无损迁移：① 把 `project.task_set_revision` 迁为 `project.state_revision`；② 把非空 `meeting.project_id` 回填为 `meeting_project(relation_source='confirmed')`；③ 把旧 `task_review` 迁为 `project_review`（`allocation_revision=0`、`base_state_revision=base_task_set_revision`、`expected_state_revision=expected_task_set_revision`），并给旧 `task_change` 补填对应 `project_id` 保持历史完整；④ 为已有 `project_task.origin_minutes_item_id` 回填 `meeting_item_allocation`：来源条目未隐藏且不在待核对区的写 `confirmed`，来源条目已隐藏删除的历史任务写 `superseded`（不破坏有效归属规则）。验证新旧查询结果一致后再切换主读写。
+> 现行阶段二表结构经 `002_phase2_projects.sql`、`003_speech_drafts.sql`、`004_project_ledger.sql`、`005_background_tasks_and_guards.sql` 演进，完整字段定义以 [db/migrations/](../db/migrations/) 与 [stage2-api.md](stage2-api.md) 为准。
 
 | 数据表 | 核心字段说明 | 约束与防误删保护 |
 | --- | --- | --- |
-| `project`（项目） | `id`、`name`、`description`、`state_revision`（项目状态总版本号，初始 0）、`deleted`、时间字段 | 只有任务清单、关键事实/风险或跨项目迁移产生实际改动时才加 1 |
-| `meeting_project`（会议与项目关联） | `id`、`meeting_id`、`project_id`、`relation_source`（`candidate`/`confirmed`）、`confirmed_at`、时间字段 | `UNIQUE(meeting_id, project_id)`；外键均 `RESTRICT`；支撑 `?project_id=` 筛选 |
-| `meeting_draft_project`（新建项目建议映射） | `id`、`meeting_id`、`draft_key`、`project_id`、`created_at` | `UNIQUE(meeting_id, draft_key)`；外键均 `RESTRICT`；保证同批或分批采纳同一 `draft_key` 复用同一个新建项目 |
-| `meeting_item_allocation`（事项项目归属） | `id`、`meeting_id`、`minutes_item_id`、`project_id`（可空，待确认时为 `NULL`）、`proposed_new_project_name`（可空）、`draft_key`（可空）、`status`（`suggested`/`confirmed`/`unassigned`/`superseded`）、`confirmed_at`、时间字段 | `UNIQUE(minutes_item_id)`（每条最多归 1 个项目）；外键均 `RESTRICT`；保存事务内强核对条目属于本会当前纪要、未隐藏且不在待核对区，且 `confirmed` 时对应 `(meeting_id, project_id)` 已有已确认关联；条目重生成或删除时原行置 `superseded` 退出有效查询 |
-| `speech_job`（语音转写任务） | `id`、`purpose`（`meeting_audio`/`topic_question`）、`meeting_id`（可空）、`topic_id`（**阶段三添加**，可空）、`request_id`（小写 UUID，唯一）、`audio_path`、`audio_sha256`、`mime_type`、`file_size`、`status`（`uploaded`/`transcribing`/`pending_review`/`confirmed`/`failed`）、`attempt_id`、`lease_expires_at`、`raw_text`、`raw_segments_json`、`speaker_map_json`、`final_text`、`provider`、错误码与说明 | 外键均 `RESTRICT`；程序保证会议录音与主题提问二选一；**写回转写结果时必须核对当前 `attempt_id`、`status='transcribing'` 且未超时，防止迟到结果覆盖** |
-| `project_task`（项目任务清单） | `id`、`project_id`、`task_code`（如 `T-001`）、`origin_minutes_item_id`（可空，唯一）、`title`、`description`、负责人及三种状态、截止时间及三种状态、`progress_note`、`status`（`todo`/`in_progress`/`done`/`cancelled`）、`revision_no`、`last_source_meeting_id` | `UNIQUE(project_id, task_code)`、`UNIQUE(origin_minutes_item_id)`；外键均 `RESTRICT`；错归时迁移原记录并重新分配目标项目内的 `task_code` |
-| `project_fact`（项目关键事实/数字与风险） | `id`、`project_id`、`fact_code`（如 `F-001`）、`fact_type`（`arrangement`/`metric`/`risk`/`scope`）、`metric_key`（`fact_type='metric'` 时必填且转小写下划线，其他类为 `NULL`）、`title`、`current_value`、`status`（`active`/`resolved`/`conflict`/`archived`）、`conflict_notes`、`revision_no`、`last_source_meeting_id`、`origin_minutes_item_id`（可空） | `UNIQUE(project_id, fact_code)` 与 **`UNIQUE(project_id, metric_key)`**（SQLite 与 MySQL 都允许多个 `NULL` 且保证非空统计项唯一）；外键均 `RESTRICT`；已归档统计项再出现时恢复原记录不重复建 |
-| `project_review`（项目更新批次） | `id`、`project_id`、`meeting_id`、`minutes_id`、`minutes_revision`、`allocation_revision`、`base_state_revision`、`expected_state_revision`、`status`（`generating`/`pending`/`partially_resolved`/`resolved`/`stale`/`failed`）、`lease_expires_at` | `UNIQUE(project_id, meeting_id, minutes_revision, allocation_revision, base_state_revision)`；外键均 `RESTRICT`；**严禁真删除任何包含 `applied` 记录的批次**，保护历史 |
-| `task_change`（任务变更建议与历史） | `id`、`review_id`（可空，人工补录或迁出记录可只挂项目）、`project_id`、`ordinal`、`change_type`（`create`/`progress_update`/`complete`/`modify`/`cancel`/`migrated_out`/`manual_edit`）、`target_task_id`（可空）、`candidates_json`、`needs_target_selection`、`source_minutes_item_id`（可空）、`expected_task_revision`、`source_refs`（含 `document_id` 或人工来源说明）、`proposed_payload`、`before_snapshot`、`after_snapshot`、`change_reason`、`status`（`pending`/`applied`/`rejected`/`stale`）、`resolve_request_id`、`resolved_at` | `UNIQUE(review_id, ordinal)`；外键均 `RESTRICT`（禁止真删除破坏已生效历史）；`applied` 行构成完整任务和迁出历史 |
-| `fact_change`（事实/数字/风险变更与历史） | `id`、`review_id`（可空，支持人工补录）、`project_id`、`ordinal`、`change_type`（`create`/`update`/`resolve`/`mark_conflict`/`archive`/`restore`/`manual_edit`）、`target_fact_id`（可空）、`proposed_metric_key`（可空，用于拦截同批重复新建同统计项）、`expected_fact_revision`、`source_minutes_item_id`（可空）、`source_refs`、`proposed_payload`、`before_snapshot`、`after_snapshot`、`change_reason`、`status`（`pending`/`applied`/`rejected`/`stale`）、`resolve_request_id`、`resolved_at` | `UNIQUE(review_id, ordinal)`；外键均 `RESTRICT`；`applied` 行构成项目状态与数字变化历史 |
+| `project`（项目） | `id`、`name`、`description`、`state_revision`（项目状态版本号）、`deleted`、时间字段 | 软删除保留所有 T1 会议记录 |
+| `meeting_project`（会议与项目关联） | `id`、`meeting_id`、`project_id`、`relation_source`（`candidate`/`confirmed`）、`confirmed_at`、时间字段 | `UNIQUE(meeting_id, project_id)`；支撑 `?project_id=` 筛选与移除关联回滚 |
+| `meeting_draft_project`（新建项目建议映射） | `id`、`meeting_id`、`draft_key`、`project_id`、`created_at` | `UNIQUE(meeting_id, draft_key)`；保证同批采纳同一 `draft_key` 只建 1 个项目 |
+| `meeting_item_allocation`（事项项目归属） | `id`、`meeting_id`、`minutes_item_id`、`project_id`、`proposed_new_project_name`、`draft_key`、`target_action`、`applied_task_id`、`applied_conclusion_id`、`applied_payload`、`status`（`suggested`/`confirmed`/`unassigned`/`superseded`） | `UNIQUE(minutes_item_id)`；重生成或删条目时旧行置 `superseded` |
+| `speech_job`（语音转写任务） | `id`、`purpose`、`meeting_id`（建会前草稿可空）、`request_id`、`audio_path`、`audio_sha256`、`mime_type`、`file_size`、`status`、`attempt_id`、`lease_expires_at`、`raw_text`、`raw_segments_json`、`speaker_map_json`、`final_text`、`confirmed_document_id`、`provider` | 写回前核对当前 `attempt_id`、`status='transcribing'` 且未超时；草稿建会时一次事务认领绑定 |
+| `project_task`（项目任务清单） | `id`、`project_id`、`task_code`（`T-001`）、`origin_minutes_item_id`、`title`、`description`、负责人及三态、截止时间及三态、`progress_note`、`status`（`todo`/`in_progress`/`done`/`cancelled`）、`revision_no`、`last_source_meeting_id`、`deleted` | `UNIQUE(project_id, task_code)`；编辑支持 `expected_revision` 乐观锁 |
+| `project_conclusion`（项目结论清单） | `id`、`project_id`、`conclusion_code`（`C-001`）、`origin_minutes_item_id`、`current_value`、`note`、`revision_no`、`last_source_meeting_id`、`deleted` | `UNIQUE(project_id, conclusion_code)`；编辑支持 `expected_revision` 乐观锁 |
+| `project_event`（项目事件与历史快照） | `id`、`project_id`、`action`（`create_task`/`update_task`/`delete_task`/`create_conclusion`/`update_conclusion`/`delete_conclusion`/`add_meeting`/`remove_meeting`/`delete_meeting`/`keep_stale_item`/`withdraw_stale_item`）、`source_kind`（`meeting`/`manual`/`system`）、`meeting_id`、`task_id`/`conclusion_id`、`source_minutes_item_id`、`source_refs`、`before_snapshot`、`after_snapshot`、`affected_items`、`active` | 支撑按时间截断的只读项目进度、单条目发展过程、撤回明细与删会重建 |
+| `background_task` / `kept_stale_contribution` / `minutes_date_warning`（`005` 防护表） | 持久化后台任务队列（类型、状态、分段进度、结果、错误与重启中断标记）、已确认保留的失源贡献关联、改期后待核对的相对期限提醒 | 支撑长会议跨页追踪、失源处置幂等与改期正文提醒清除 |
 
 ### 4.4 阶段三扩展表与辅助表（迁移 `003_phase3_decisions`，先建决策主题再补 `speech_job.topic_id`）
 
@@ -310,11 +306,10 @@ erDiagram
 | | `GET /v1/speech/jobs/{job_id}`<br>`GET /v1/speech/jobs/{job_id}/audio`<br>`POST /v1/speech/jobs/{job_id}:transcribe` | 查转写结果（含可选句级时间点）、播放已传音频、转写失败重试（写回时必核对 `attempt_id` 与未超时） |
 | | `POST /v1/meetings/{meeting_id}/audio/{job_id}:confirm` | 提交改完错字的文本、说话人替换表 `speaker_map` 和可选不确定标记，复用 `P1-02` 写入生效原文与分句（已有纪要需 `confirm_overwrite=true`） |
 | | `POST /v1/speech/tts` | 只传 `{ decision_answer_id, voice?, format? }`，调云端朗读返回完整音频并按哈希缓存（`mock` 返回内置音频） |
-| **归属与项目同步（阶段二）** | `POST /v1/meetings/{meeting_id}/allocations:suggest`<br>`GET /v1/meetings/{meeting_id}/allocations`<br>`POST /v1/meetings/{meeting_id}/allocations:confirm` | 生成/查询事项项目归属建议；人工确认归属必传 `{ request_id, expected_minutes_revision, expected_allocation_revision, new_projects?: [{ draft_key, name, description? }], allocations: [{ minutes_item_id, decision: "assign_existing"\|"assign_new"\|"unassign", project_id?, draft_key? }] }`，先查成功记录，一次保存内完成跨表核对、按 `(meeting_id, draft_key)` 防重建项目、写已确认关联与推高 `allocation_revision` |
-| | `GET /v1/projects/{project_id}/tasks`<br>`GET /v1/tasks/{task_id}/history`<br>`GET /v1/projects/{project_id}/facts`<br>`GET /v1/projects/{project_id}/history` | 只读查询项目任务清单、单任务变化历史（含迁出记录）、项目关键事实/数字/风险当前值及项目完整变化时间线 |
-| | `POST /v1/projects/{project_id}/manual-changes`<br>`POST /v1/tasks/{task_id}:migrate` | **人工项目写入接口**：① `manual-changes` 用于人工补录或更正任务/事实/风险（必带 `request_id`、`expected_state_revision`、`entity_type: "task"\|"fact"`、变更内容与必填来源说明 `change_reason`）；② `tasks/{task_id}:migrate` 用于错归任务跨项目一次迁移（必带 `request_id`、`target_project_id`、`expected_source_state_revision`、`expected_target_state_revision`、`expected_task_revision`、`change_reason`，旧项目留 `migrated_out` 历史并同时推进两边 `state_revision`） |
-| | `POST /v1/projects/{project_id}/meetings/{meeting_id}/reviews:generate`<br>`GET /v1/projects/{project_id}/meetings/{meeting_id}/reviews/latest` | 检查纪要已保存且非待重生成、已有已确认关联且至少有 1 条有效已确认事项（否则返 `40903`/`42215`）；优先复用 `expected_state_revision == project.state_revision` 的活跃批次，或返回 0 建议缓存 / 恢复失败或超时占位，仅拿本项目已确认条目比对并在重检三层版本后保存 |
-| | `POST /v1/project-reviews/{review_id}:resolve` | 统一确认项目更新批次：必带 `{ request_id, task_decisions?: [{ change_id, decision: "apply_existing"\|"create_new"\|"reject", target_task_id? }], fact_decisions?: [{ change_id, decision: "apply_existing"\|"create_new"\|"reject", target_fact_id? }] }`；先查成功记录，锁表核对版本和归属、查 `40907` 目标或统计项冲突、一次性保存（纯拒绝不推进 `state_revision`） |
+| **归属与项目台账（阶段二）** | `POST /v1/meetings/{meeting_id}/allocations:suggest`<br>`GET /v1/meetings/{meeting_id}/allocations`<br>`POST /v1/meetings/{meeting_id}/allocations:confirm` | 生成（支持 `?background=true`）/查询/一步确认事项归属并原子写入项目台账；`confirm` 必传 `request_id`、`expected_minutes_revision`、`expected_allocation_revision`、`allocations[]`（及可选 `new_projects[]`），同时返回 `stale_items` |
+| | `GET/POST /v1/projects/{project_id}/tasks` · `PATCH/DELETE .../tasks/{task_id}`<br>`GET/POST /v1/projects/{project_id}/conclusions` · `PATCH/DELETE .../conclusions/{conclusion_id}` | 项目任务与结论清单查询及项目内人工维护（PATCH 支持 `expected_revision` 乐观锁，过期返 `409/40901`）；单条目历史由 `/v1/tasks/{task_id}/history` 与 `/v1/conclusions/{conclusion_id}/history` 查询 |
+| | `GET /v1/projects/{project_id}/history`<br>`POST/DELETE /v1/projects/{project_id}/meetings`<br>`POST /v1/projects/{project_id}/stale-items:resolve` | 查询项目全部有效历史事件；手动关联/移除会议（移除自动撤回该会贡献）；一键保留或撤回改稿产生的失源项目条目 |
+| | `GET /v1/meetings/{meeting_id}/project-progress`<br>`GET /v1/background-tasks` · `GET /v1/background-tasks/{task_id}`<br>`POST /v1/meetings/{meeting_id}/minutes:dismiss-date-warnings` | 按 `(会议时间, 会议 ID)` 截断的只读项目进度；持久化后台任务队列查询；清除改期相对期限提醒（完整 51 个接口见 [stage2-api.md](stage2-api.md)） |
 | **决策主题与材料（阶段三）** | `GET/POST /v1/topics`<br>`GET /v1/topics/{topic_id}` | 主题列表、新建主题、主题详情（含 `material_set_revision` 和有效材料数） |
 | | `GET/POST /v1/topics/{topic_id}/materials`<br>`POST /v1/topics/{topic_id}/materials/upload`<br>`POST /v1/materials/{material_id}/upload`<br>`PATCH/DELETE /v1/materials/{material_id}` | 材料列表；粘贴或一键导入纪要；上传 `.txt`/`.md`/`.docx`/`.xlsx`/`.pdf` 新增材料；重传文件更新已有材料（满 5 份仍允许）；编辑或同步纪要新版本；归档材料 |
 | | `GET /v1/materials/{material_id}/revisions/{version}` | 只读查看任意历史版本正文和分句（已归档带 `is_archived: true`） |
@@ -388,19 +383,16 @@ erDiagram
 | `TC-P1-10` | 改原文与二次确认覆盖重生成 | `regenerate` 没确认返 `40908`；首次失败可直接用 `ensure` 重试；重生成中点保存返 `40902`；重生成失败保旧稿与原标记；成功清 `needs_regenerate`、旧归属置 `superseded`、保留旧条目 ID 和历史原文 |
 | `TC-P1-11` | 并发防覆盖、晚到拦截与排查日志 | 生成中改稿返 `40902`；超时后迟到的旧生成结果被四项核对拦下不覆盖新稿；临时网络/限流在时限内间隔重试；密钥错/超长直接提示；格式错修 1 次仍错返 `50201`；无依据条目进待核对区；`llm_call_log` 完整记下耗时、`finish_reason` 和 Token/缓存用量 |
 
-### 6.2 阶段二验收清单（项目多轮跟进）
+### 6.2 阶段二验收清单（项目多轮跟进，实测记录见 [stage2-test-report.md](stage2-test-report.md)）
 
 | 编号 | 测试场景 | 怎样算通过 |
 | --- | --- | --- |
-| `TC-P2-01` | 把关一：录音核对改字全流程 | 上传短音频 → 云端转文字 → 播放核对否定词/数字/专名 → 批量替换说话人并标不确定 → 点确认入库 → 生成纪要全走通；没确认前禁生成（`40905`） |
-| `TC-P2-02` | 一场会聊两项目与新建项目防重 | 混合会议（如同时聊“分享会”和“物资借还工具”）多条事项共用同一 `draft_key` 确认后只建 1 个新项目，两项目不串项；断网原样重发 `allocations:confirm` 不重复建项目；跨会选错条目返 `42213`；仅候选关联或没已确认条目调 `reviews:generate` 返 `42215` 且不存 0 条缓存 |
-| `TC-P2-03` | 持续积累验证（3 场起步 + 第 4 场） | 前 3 场整理完后，第 4 场新会议进来仍能准确判断归属、增量更新当前状态并续写历史，不用重新拼所有旧摘要 |
-| `TC-P2-04` | 不同数字分开保存与风险保护 | “早期 80 人计划 → 场地容量 60 人 → 正式报名 56 人”分开保存并留历史，不把上限错改成 56；同项目同 `metric_key` 无法重复新建（同批两条新建同统计项返 `40907`，已归档同统计项再确认恢复原记录）；“设备测过但网络仍不稳定”保持网络风险开放 |
-| `TC-P2-05` | 任务与事实变更、人工补录与历史快照 | 确认后自动编 `T-001` / `F-001`，进度更新、完成、改期换人（多项合并）、取消（不删记录）及 `manual-changes` 人工补录都保留前后快照和出处 |
-| `TC-P2-06` | 多候选选择、冲突并存与纯拒绝 | 多候选由人工选目标或转新任务；非法选择返 `42213`；同批冲突目标返 `40907`；事实冲突保留双方出处不覆盖；纯拒绝只改批次状态、不推高 `state_revision`；没确认就刷新项目清单零变化 |
-| `TC-P2-07` | 防连点、分次确认与断网重发 | 分次确认后再点比对复用 `expected_state_revision` 匹配的现有批次，不生重复建议；确认成功但没收到返回时原样重发直接返回上次结果（不多建任务/事实）；同编号改参数返 `40906` |
-| `TC-P2-08` | 四类纠错、跨项目迁移与历史可查 | 转写改稿、纪要编辑、改归属或其他会议先改了项目后，旧批次提交返 `40903` 整批撤回；错归已建任务在普通归属页被拦，走 `tasks/{id}:migrate` 一次迁到目标项目（重编新号、旧项目留 `migrated_out` 历史、断网重发只迁一次）；重生成纪要、删条目或隐藏删除会议后，已生效的项目历史仍能打开当时原文 |
-| `TC-P2-09` | 音频报错、晚到转写拦截与双库升级 | 格式不对（`41500`）或转写失败（`50202`）保住原录音 `job_id` 可重试或改手动贴字；重启/超时重试后旧转写晚到，以及旧结果晚于人工确认到达都被拦下不覆盖；SQLite 和 MySQL 8.0 新建及带旧 `task_review` 历史的旧库升级均通过 |
+| `TC-P2-01` | 把关一：录音转写与逐段核听全流程 | 上传音频（≤100 MiB / 60 分钟）→ 容器头深度校验 → 后台云端转写 → 逐段核听单句自动暂停与总播放器连播 → 批量替换说话人并标存疑 → 确认入库并生成纪要；未确认前禁生成（`40905`） |
+| `TC-P2-02` | 多项目冷启动、待新建项目联动与防重 | 一场多项目会议点击「AI 识别归属建议」同时识别各明确新项目；同组第 1 条显示「新建项目」，其余自动显示「归入已有项目 → 项目名（待新建）」且改名实时联动、主行改走自动接棒；重名与空名拦截；确认归属原子只建不重复项目，原样重发不重复入账，同号改参返 `40906` |
+| `TC-P2-03` | 连续多轮推进与时间截断只读进度 | 连续 4 场会议按时间推进任务（未开始 → 进行中 → 已完成 / 延期 / 取消）及结论推进任务；在任一会议「项目进度」页签均严格按 `(会议时间, 会议 ID)` 截断展示会前进展与本场变化 |
+| `TC-P2-04` | 4 页签项目台账、乐观锁与草稿保护 | 项目详情 `基本情况 | 结论 | 任务 | 修改历史` 正常展示；任务按「进行中 → 已完成 → 未开始 → 已取消」排序；条目编辑带 `expected_revision`（冲突返 `409/40901` 保留手填草稿并支持合并）；归属、项目及条目编辑均具离开/刷新保护 |
+| `TC-P2-05` | 改稿失源处置、改期提醒与删会回滚 | 修改原文并重生成后，项目详情与归属页列出 `stale_items` 支持「保留 / 撤回」并写入项目历史；修改会议日期在纪要正文展示相对期限建议且不自动覆盖 T1 原值；删项目不改 T1，移除关联或删会议自动撤回贡献并按剩余历史重建且展示字段差异 |
+| `TC-P2-06` | 坏文件拦截、后台任务队列、重启恢复与双库迁移 | 伪装音频/截断 WAV/二进制伪装 TXT 入队前本地返 `422`；ASR 失败沿用原文件重试；顶栏「任务队列」可跨页追踪进度与返回原会议；重启不丢数据且 SQLite / MySQL 8.0 `001`–`005` 迁移全部通过 |
 
 ### 6.3 阶段三验收清单（多源决策分析与语音问答）
 
@@ -435,7 +427,7 @@ erDiagram
 | 编号 | 选择问题 | 确定方案 | 选择原因与影响章节 |
 | --- | --- | --- | --- |
 | `ADR-01` | 阶段二「会议—项目」怎么关联 | **会议与项目多对多 + 每条事项最多归 1 个项目**（`meeting_project` + `meeting_item_allocation`） | 一场会常同时聊两件事，只做单项目绑定会逼着人手工拆会。`meeting_item_allocation.UNIQUE(minutes_item_id)` 保证每条事项只归 1 个项目，配合 `project_task.UNIQUE(origin_minutes_item_id)` 防止同一待办重复建任务；归错了走跨项目一次迁移。影响 §2.3、§3.2、§4.3、§5.2、`TC-P2-02/03/08`。 |
-| `ADR-02` | 阶段二怎么记录项目状态和数字 | **任务清单 + 轻量 `project_fact` / `fact_change`**（共用 `project.state_revision` 和同一确认批次） | 光靠任务表记不下“场地能坐 60 人 vs 报名 56 人”“网络风险还在”这类信息；加一张轻量事实/风险表，用 `UNIQUE(project_id, metric_key)` 防同一统计项重复创建，并和任务走同一确认流程，不臃肿又能防止数字互相覆盖。影响 §3.2、§4.3、§5.2、`TC-P2-04/06`。 |
+| `ADR-02` | 阶段二怎么组织项目台账与变更确认 | **会议内一步归属写入 + 4 页签项目台账（`project_task` + `project_conclusion` + `project_event`）** | 去掉冗余的「先归属、再去项目页二次审批」双流程，改为在会议「事项归属」页一步核对项目归属与写入目标（新建/更新已有任务或结论）并原子写入台账；同时保持 T1↔T2 单向边界，项目变更不反向篡改 T1 会议纪要与导出，删会与移除关联自动重建并展示字段级差异。影响 §2.3、§3.2、§4.3、§5.2、`TC-P2-02/04/05`。 |
 | `ADR-03` | 阶段三流式输出做到哪一层 | **后端用流式收模型内容并记耗时/用量，前端只看阶段进度，核对全通过后一次性发布答案** | 多源决策最怕把没核对过的假出处先吐到页面上误导人。后端流式兼顾了性能排查和严格核对，也为以后做前端流式留好了口子。影响 §2.3、§3.3、§5.2、§5.4、`TC-P3-04/07`。 |
 
 ### 8.2 后续扩展方向（不在本期范围）
