@@ -11,14 +11,14 @@ rem      scripts\start.bat              default ports 8000 / 5173
 rem      scripts\start.bat 8001 5174    custom ports
 rem
 rem  steps:
-rem      stop    kill PIDs from .run\, then clean up by port,
-rem              and make sure the ports are really released
+rem      stop    verify process ownership before stopping .run\ PIDs
+rem              or port listeners; refuse to kill unrelated processes
 rem      start   backend  uvicorn, log appended to logs\backend.log
-rem              frontend npm run dev, log appended to logs\frontend.log
-rem      ready   poll the api and the web page before printing urls
+rem              frontend npm run dev with VITE_API_PROXY_TARGET
+rem      ready   probe backend /api/v1/time, frontend /, and proxied /api/v1/time
 rem
-rem  two rules for editing this file:
-rem      1. keep it ASCII only, multi-byte chars make cmd.exe misparse
+rem  rules for editing this file:
+rem      1. keep it ASCII only + CRLF + no BOM
 rem      2. avoid "if (...) else (...)" around call/npm, use goto labels
 rem ============================================================
 
@@ -34,6 +34,7 @@ set "FRONTEND_PORT=5173"
 if not "%~1"=="" set "BACKEND_PORT=%~1"
 if not "%~2"=="" set "FRONTEND_PORT=%~2"
 set "TIMEOUT_SEC=90"
+set "VITE_API_PROXY_TARGET=http://127.0.0.1:%BACKEND_PORT%"
 
 rem keep python logging in utf-8, so logs stay readable
 set "PYTHONIOENCODING=utf-8"
@@ -46,6 +47,7 @@ echo ============================================
 echo   peixun-demo launcher - stop, then start
 echo   project : %ROOT%
 echo   backend : port %BACKEND_PORT%    frontend : port %FRONTEND_PORT%
+echo   proxy   : %VITE_API_PROXY_TARGET%
 echo ============================================
 echo.
 
@@ -80,15 +82,19 @@ exit /b 1
 
 
 rem ============================================================
-rem  stop
+rem  stop (only kills processes verified to belong to this project)
 rem ============================================================
 
 :stop_all
 echo [..] stopping backend and frontend ...
 call :stop_by_pidfile "%RUN_DIR%\backend.pid" backend
+if errorlevel 1 exit /b 1
 call :stop_by_pidfile "%RUN_DIR%\frontend.pid" frontend
+if errorlevel 1 exit /b 1
 call :stop_by_port %BACKEND_PORT% backend
+if errorlevel 1 exit /b 1
 call :stop_by_port %FRONTEND_PORT% frontend
+if errorlevel 1 exit /b 1
 call :wait_ports_free
 if errorlevel 1 exit /b 1
 echo [OK] old processes stopped, ports released
@@ -100,9 +106,16 @@ if not exist "%~1" exit /b 0
 set "PID="
 for /f "usebackq delims=" %%P in ("%~1") do if not defined PID set "PID=%%P"
 if not defined PID goto :stop_pidfile_clean
+call :is_project_process !PID!
+if errorlevel 2 goto :stop_pidfile_clean
+if errorlevel 1 goto :stop_pidfile_foreign
 echo    [..] stop %~2 pid !PID!
 taskkill /PID !PID! /T /F >nul 2>&1
 :stop_pidfile_clean
+del /q "%~1" >nul 2>&1
+exit /b 0
+:stop_pidfile_foreign
+echo    [WARN] pid !PID! from %~1 does not belong to this project, skipping kill
 del /q "%~1" >nul 2>&1
 exit /b 0
 
@@ -110,9 +123,27 @@ exit /b 0
 rem %1 = port, %2 = label
 call :port_busy %~1
 if errorlevel 1 exit /b 0
-echo    [..] port %~1 still in use, killing %~2 pid !BUSY_PID!
+call :is_project_process !BUSY_PID!
+if errorlevel 1 goto :port_foreign
+echo    [..] port %~1 in use by project %~2 pid !BUSY_PID!, stopping
 taskkill /PID !BUSY_PID! /T /F >nul 2>&1
 exit /b 0
+:port_foreign
+echo    [ERR] port %~1 is occupied by unrelated process pid !BUSY_PID! (!PROC_INFO!)
+echo          refusing to kill foreign process; stop it manually or choose another port
+exit /b 1
+
+:is_project_process
+rem %1 = pid; returns 0=project process, 1=foreign/unknown, 2=not running
+set "PROC_INFO="
+set "CHECK_PID=%~1"
+powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $root = [string]$env:ROOT; Write-Output ($p.Name + ' ' + $cmd); if (($root -and $cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'vite')) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
+set "PROC_RC=!errorlevel!"
+if exist "%TEMP%\peixun_proc.tmp" (
+  set /p PROC_INFO=<"%TEMP%\peixun_proc.tmp"
+  del /q "%TEMP%\peixun_proc.tmp" >nul 2>&1
+)
+exit /b !PROC_RC!
 
 :port_busy
 rem %1 = port; busy: errorlevel 0 with BUSY_PID set, free: errorlevel 1
@@ -145,10 +176,7 @@ rem ============================================================
 :start_backend
 if exist "%BACKEND_DIR%\.venv\Scripts\python.exe" goto :backend_launch
 echo [ERR] venv not found: %BACKEND_DIR%\.venv
-echo       run these first:
-echo         cd backend
-echo         python -m venv .venv
-echo         .venv\Scripts\python.exe -m pip install -r requirements.txt
+echo       run scripts\setup.bat first
 exit /b 1
 :backend_launch
 echo [..] starting backend ...
@@ -168,8 +196,12 @@ echo [OK] backend ready: http://127.0.0.1:%BACKEND_PORT%/docs  pid !LISTEN_PID!
 exit /b 0
 
 :start_frontend
+where node >nul 2>&1
+if errorlevel 1 goto :npm_not_found
 where npm >nul 2>&1
 if errorlevel 1 goto :npm_not_found
+node -e "const [M,m]=process.versions.node.split('.').map(Number); process.exit((M>22||(M===22&&m>=12)||(M===20&&m>=19))?0:1)"
+if errorlevel 1 goto :node_too_old
 if exist "%FRONTEND_DIR%\node_modules" goto :frontend_launch
 echo [..] node_modules missing, running npm install - can take a while
 pushd "%FRONTEND_DIR%"
@@ -178,11 +210,17 @@ set "INSTALL_RC=!errorlevel!"
 popd
 if not "!INSTALL_RC!"=="0" goto :npm_install_failed
 :frontend_launch
-echo [..] starting frontend ...
-start "peixun-frontend" /min /d "%FRONTEND_DIR%" cmd /c "npm run dev -- --host 0.0.0.0 --port %FRONTEND_PORT% >> "%LOG_DIR%\frontend.log" 2>&1"
+echo [..] starting frontend (proxy -^> %VITE_API_PROXY_TARGET%) ...
+start "peixun-frontend" /min /d "%FRONTEND_DIR%" cmd /c "set VITE_API_PROXY_TARGET=%VITE_API_PROXY_TARGET% && npm run dev -- --host 0.0.0.0 --port %FRONTEND_PORT% >> "%LOG_DIR%\frontend.log" 2>&1"
 call :wait_http "http://127.0.0.1:%FRONTEND_PORT%/" %TIMEOUT_SEC%
-if not errorlevel 1 goto :frontend_ready
+if not errorlevel 1 goto :frontend_proxy_check
 echo [ERR] frontend failed to start, last log lines:
+call :tail "%LOG_DIR%\frontend.log" 15
+exit /b 1
+:frontend_proxy_check
+call :wait_http "http://127.0.0.1:%FRONTEND_PORT%/api/v1/time" 15
+if not errorlevel 1 goto :frontend_ready
+echo [ERR] frontend proxy cannot reach backend at %VITE_API_PROXY_TARGET%
 call :tail "%LOG_DIR%\frontend.log" 15
 exit /b 1
 :frontend_ready
@@ -194,7 +232,10 @@ exit /b 1
 echo [OK] frontend ready: http://127.0.0.1:%FRONTEND_PORT%/  pid !LISTEN_PID!
 exit /b 0
 :npm_not_found
-echo [ERR] npm not found, install Node.js 18+ first
+echo [ERR] node/npm not found, install Node.js 20.19+ or 22.12+ (recommended Node 24)
+exit /b 1
+:node_too_old
+echo [ERR] Node.js version is too old for Vite 8. Install Node.js 20.19+ or 22.12+ (recommended Node 24)
 exit /b 1
 :npm_install_failed
 echo [ERR] npm install failed, check network or registry settings

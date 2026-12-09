@@ -1,68 +1,57 @@
 # scripts —— 初始化与启停脚本
 
-两个纯 CMD 批处理，双击或在命令行里执行都行，不含业务逻辑；业务代码改动不需要动这里。
+提供 Windows 批处理（`setup.bat`、`start.bat`）与 macOS / Linux 启动脚本（`start.sh`），不含业务逻辑；支持默认端口与自定义端口启动，停止旧服务前会核验进程归属，不会误杀无关程序。
 
-> 状态：`setup.bat`、`start.bat` 已实现；`stop.bat`、`init-db.bat`、`test.bat`、`verify-live.bat` 待补。
-
-## setup.bat：初始化环境
+## Windows：`setup.bat` 初始化环境
 
 ```bat
 scripts\setup.bat            :: 只装依赖
 scripts\setup.bat build      :: 装依赖并构建前端
 ```
 
-依次做六件事：
-
-1. 找 Python（优先 `py -3`，其次 `python`），找不到直接报错
-2. `backend\.venv` 不存在时创建虚拟环境
-3. `pip install -r requirements.txt`；默认源失败会自动切清华镜像重试一次
+依次执行：
+1. 检查 Python 3.11+（优先 `py -3`，其次 `python`）
+2. 不存在时创建 `backend\.venv`
+3. 安装 `backend\requirements.txt`（默认源失败自动切清华镜像重试）
 4. `backend\.env` 不存在时从 `.env.example` 复制一份
-5. `npm install` 安装前端依赖
-6. 只有传了 `build` 参数时才执行 `npm run build`，产物在 `frontend\dist`
+5. 检查 Node.js 版本满足 Vite 8 要求（`20.19+` 或 `22.12+`，推荐 Node 24）
+6. 执行 `npm install` 安装前端依赖；传 `build` 参数时额外构建 `frontend\dist`
 
-重复执行是安全的：已有的 venv、node_modules 都不会重建或删除。
-
-## start.bat：先停止，再启动
+## Windows：`start.bat` 先停止，再启动
 
 ```bat
 scripts\start.bat
 scripts\start.bat 8001 5174
 ```
 
-三个阶段：
+- **归属校验后停止**：通过 PowerShell 核验 `.run\*.pid` 与目标端口监听进程的命令行是否属于本项目，仅终止本项目进程；若端口被其他程序占用，直接报错提示占用进程并退出，不误杀无关程序。
+- **代理端口联动**：启动前端时传入 `VITE_API_PROXY_TARGET=http://127.0.0.1:<后端端口>`，使 [vite.config.ts](../frontend/vite.config.ts) 准确代理到对应后端实例。
+- **双端就绪探测**：依次验证后端 `/api/v1/time`、前端首页 `/` 与经前端代理的 `/api/v1/time` 均返回 `200`。
 
-1. **停止** 按 `.run\backend.pid`、`.run\frontend.pid` 杀进程树；再按端口兜底清理；确认端口真正释放才继续
-2. **启动** 后端 `uvicorn app.main:app`、前端 `npm run dev`，各自在最小化窗口里运行，输出追加进 `logs\`
-3. **就绪** 轮询后端 `/api/v1/time` 与前端首页，都通过后才打印访问地址；失败会打印日志尾部
+## macOS / Linux：`start.sh` 一键启动
 
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| 第 1 个 | 8000 | 后端端口 |
-| 第 2 个 | 5173 | 前端端口 |
+```bash
+chmod +x scripts/start.sh
+./scripts/start.sh
+./scripts/start.sh 8001 5174
+```
 
-脚本会打开两个最小化窗口 `peixun-backend` / `peixun-frontend`，服务就在里面跑；关掉窗口或再次执行脚本都会先停止服务。
+以独立会话方式在后台启动前后端（绑定 `0.0.0.0`），同样具备 Node 版本校验、进程归属核验、`VITE_API_PROXY_TARGET` 联动与代理就绪检查。
 
 ## 进程与产物
 
 | 内容 | 位置 |
 | --- | --- |
-| 后端 PID | `.run\backend.pid`，记录真正监听端口的 python 进程 |
-| 前端 PID | `.run\frontend.pid`，记录真正监听端口的 node 进程 |
-| 后端日志 | `logs\backend.log` |
-| 前端日志 | `logs\frontend.log` |
-| 前端构建产物 | `frontend\dist`，由 `setup.bat build` 生成 |
+| 后端 PID | `.run/backend.pid` |
+| 前端 PID | `.run/frontend.pid` |
+| 后端日志 | `logs/backend.log` |
+| 前端日志 | `logs/frontend.log` |
+| 前端构建产物 | `frontend/dist` |
 
-`.run\`、`frontend\dist`、`logs\*.log` 都在 `.gitignore` 里。
+`.run/`、`frontend/dist`、`logs/*.log` 均已加入 `.gitignore`。
 
-## 编码约定（都是踩过的坑）
+## Windows 批处理维护约定
 
-- `.bat` 必须**纯 ASCII + CRLF + 无 BOM**
-  - 文件里写中文再配合 `chcp 65001`，cmd.exe 按字节解析会错位，把后面的注释行当成命令执行
-  - 本项目就因此触发过 `Maximum setlocal recursion level reached` 的无限递归
-- 批处理里不要用 `if (...) else (...)` 包住 `call` 或 `npm`，统一改成 `goto` 标签，行为才稳定
-- 不要 `echo %cmdcmdline%`：命令行里的 `<` `>` 会被当成重定向
-- 控制台提示一律用英文；中文只出现在日志和网页里
-
-## 待补
-
-`stop.bat`（只停不起）、`init-db.bat`（建 MySQL 库表）、`test.bat`（跑 pytest）、`verify-live.bat`（HTTP 端到端验证）。
+- `.bat` 必须保持**纯 ASCII + CRLF + 无 BOM**（仓库根目录 [.gitattributes](../.gitattributes) 已固定 `*.bat text eol=crlf`）。
+- 批处理内不要用 `if (...) else (...)` 包住 `call` 或 `npm`，统一使用 `goto` 标签。
+- 控制台提示使用英文，避免 `chcp 65001` 下 `cmd.exe` 解析多字节字符错位。

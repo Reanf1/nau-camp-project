@@ -1,6 +1,8 @@
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
+const backendTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8000'
+
 export default defineConfig({
   plugins: [vue()],
   server: {
@@ -10,10 +12,10 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/health': 'http://127.0.0.1:8000',
+      '/health': backendTarget,
       // 前端只写相对路径 /api，开发期由 Vite 转发到后端
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        target: backendTarget,
         changeOrigin: true,
       },
     },

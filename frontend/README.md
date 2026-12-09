@@ -1,17 +1,17 @@
 # 会议纪要工作台
 
-Vue 3、TypeScript、Vite、Vue Router 和 Element Plus 实现单场会议纪要与跨会议项目跟进。开发时由 Vite 将 `/api` 和 `/health` 转发至 `http://127.0.0.1:8000`。
+Vue 3、TypeScript、Vite、Vue Router 和 Element Plus 实现单场会议纪要与跨会议项目跟进。开发时 Vite 将 `/api` 和 `/health` 转发至环境变量 `VITE_API_PROXY_TARGET` 指定的后端地址，默认使用 `http://127.0.0.1:8000`。
 
 ## 运行与检查
 
-在 `frontend/` 运行以下命令。
+推荐 Node.js 24。Vite 8 要求 Node.js 20.19+（20.x）或 22.12+。本项目的测试直接导入 TypeScript 文件，运行下方测试命令请使用 Node.js 22.18+。在 `frontend/` 运行以下命令。
 
 ```powershell
 npm ci                # 安装锁文件指定的依赖
 npm run dev           # 开发地址 http://127.0.0.1:5173
 npm run type-check    # 检查 TypeScript 和 Vue 模板
 npm run build         # 类型检查并构建到 dist/
-node --test tests/*.test.mjs   # Node 22.18+，覆盖阶段一与阶段二
+node --test tests/*.test.mjs   # 覆盖阶段一与阶段二
 ```
 
 ## 页面

@@ -2,7 +2,7 @@
 
 面向团队日常会议整理与项目推进的本地工作台，解决「逐字稿太长看不清定了什么、谁要做什么、整理错了不好核对和保存」的核心痛点。
 
-当前版本为 **PRD v3.7**。阶段一提供可回查原文的单场会议纪要，阶段二提供录音校对和跨会议项目跟进。阶段三的多源决策分析仍在规划中。
+当前版本为 **PRD v3.8**。阶段一（单场会议纪要）与阶段二（录音校对、跨会议项目跟进与后台任务队列）均已完成开发与验收，阶段三（多源决策分析与语音问答）按 PRD 规划即将启动。
 
 ---
 
@@ -37,7 +37,7 @@
 | **模型接入** | 支持任意 OpenAI 兼容接口（如阿里云百炼、DeepSeek 等），内置 `mock` 离线模式 |
 
 - **Python**：`3.11+`（推荐 `3.12` / `3.13`）
-- **Node.js**：前端单测直接导入 TypeScript，推荐 Node.js 24（本次验证版本）
+- **Node.js**：Vite 8 要求 `20.19+` 或 `22.12+`（前端单测需 `22.18+`，推荐 Node.js 24）
 
 ---
 
@@ -57,20 +57,18 @@
    scripts\start.bat
    ```
 
-### 方式二：macOS / Linux 手动启动
+### 方式二：macOS / Linux 一键或手动启动
 
 ```bash
-# 1. 后端初始化与启动
-cd backend
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-cp -n .env.example .env   # 按需编辑 .env 填写 API Key
-.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+# 一键启动（默认 8000 / 5173，也支持 ./scripts/start.sh 8001 5174）
+./scripts/start.sh
 
-# 2. 另开终端启动前端
-cd frontend
-npm install
-npm run dev
+# 或分步手动初始化与启动
+cd backend && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+cp -n .env.example .env   # 按需编辑 .env 填写 API Key
+.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+# 另开终端
+cd frontend && npm install && npm run dev
 ```
 
 启动成功后访问：
@@ -106,13 +104,13 @@ ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
 
 ## 脱敏测试样例与快速体验
 
-项目根目录的 [samples/](samples/README.md) 提供了 3 份可直接上传的脱敏会议逐字稿：
+项目根目录的 [samples/](samples/README.md) 提供了阶段一与阶段二的全套脱敏样例：
 
-1. [01_筹备讨论_常规与多任务.txt](samples/01_筹备讨论_常规与多任务.txt)：常规多方筹备会，覆盖多人协作、跨轮指派、排除特定人员与相对时间换算；
-2. [02_版本复盘_中英混排与排除.txt](samples/02_版本复盘_中英混排与排除.txt)：中英文混排研发复盘会，覆盖数字指标、引导语过滤、缺截止时间与负责人待定；
-3. [03_评优研讨_纯讨论无待办.txt](samples/03_评优研讨_纯讨论无待办.txt)：纯讨论无待办会议，覆盖 0 行动项展示与带补充提示的分项重新生成。
+- **阶段一单场样例（3 份 `.txt`）**：[01_筹备讨论_常规与多任务.txt](samples/01_筹备讨论_常规与多任务.txt)、[02_版本复盘_中英混排与排除.txt](samples/02_版本复盘_中英混排与排除.txt)、[03_评优研讨_纯讨论无待办.txt](samples/03_评优研讨_纯讨论无待办.txt)；
+- **阶段二多轮推进样例（4 份连续会议 `.txt`）**：[04_多项目立项启动会.txt](samples/04_多项目立项启动会.txt) → [05_多项目进度同步与合规启动会.txt](samples/05_多项目进度同步与合规启动会.txt) → [06_三项目联合周例会.txt](samples/06_三项目联合周例会.txt) → [07_阶段复盘与收官推进会.txt](samples/07_阶段复盘与收官推进会.txt)（覆盖 3 个项目、9 项任务从立项到完成/延期/取消的完整演进）；
+- **阶段二双人短录音样例**：[08_短录音示例_双人核听.wav](samples/08_短录音示例_双人核听.wav)（8.35 秒合成双人普通话，用于体验录音转写、逐段核听与批量替换说话人）。
 
-推荐 3 分钟体验路径：打开前端 → 点击「新建会议」→ 切换「上传 .txt / .docx」选择样例 → 点击「提取信息」→「创建并生成纪要」→ 点击「查看出处 · 第 N 段」验证高亮定位 → 编辑卡片保存观察「摘要待同步」提示 → 点击「重新生成 ▾ → 重新生成摘要」→ 点击「导出 ▾」下载 Word / Excel / Markdown。
+完整体验路径见 [samples/README.md](samples/README.md)。
 
 ---
 
@@ -137,20 +135,22 @@ nau-camp-project/
 ├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 251 项 pytest
 ├── frontend/                 # Vue 3 + TypeScript 前端工作台与 65 项单测
 ├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–005）
-├── samples/                  # 3 份脱敏 UTF-8 .txt 测试样例与说明
+├── samples/                  # T1 单场样例（01–03）、T2 多轮推进样例（04–07）与短录音示例（08）
 ├── docs/
-│   ├── PRD.md                # 产品需求文档（v3.7）
+│   ├── PRD.md                # 产品需求文档（v3.8）
 │   ├── stage1-api.md         # 阶段一 REST API 契约文档
 │   ├── stage2-api.md         # 阶段二接口、录音校对与项目台账契约
-│   ├── stage1-test-report.md # 阶段一完整测试记录（含实机与异常验证）
+│   ├── stage1-test-report.md # 阶段一测试记录与验收报告（11 项）
+│   ├── stage2-test-report.md # 阶段二测试记录与验收报告（14 项）
 │   └── ai-collaboration.md   # 一页纸 AI 协作说明
 ├── logs/                     # 运行日志目录（日志文件不提交）
-└── scripts/                  # Windows 一键初始化与启停脚本（setup.bat / start.bat）
+└── scripts/                  # Windows（setup.bat / start.bat）与 macOS/Linux（start.sh）启停脚本
 ```
 
-- [产品需求文档（PRD v3.7）](docs/PRD.md)
+- [产品需求文档（PRD v3.8）](docs/PRD.md)
 - [阶段一接口文档](docs/stage1-api.md)
-- [阶段二接口与双向联动契约](docs/stage2-api.md)
+- [阶段二接口与台账契约](docs/stage2-api.md)
 - [阶段一测试记录](docs/stage1-test-report.md)
+- [阶段二测试记录](docs/stage2-test-report.md)
 - [一页纸 AI 协作说明](docs/ai-collaboration.md)
 - [脱敏测试样例目录](samples/README.md)

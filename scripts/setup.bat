@@ -9,7 +9,7 @@ rem
 rem  1. create backend python virtualenv            backend\.venv
 rem  2. install backend python deps                requirements.txt
 rem  3. create backend\.env from .env.example      only when missing
-rem  4. install frontend deps                     npm install
+rem  4. check Node.js version (20.19+ or 22.12+) & install frontend deps
 rem  5. optional: build frontend                  npm run build
 rem
 rem  usage:
@@ -17,7 +17,7 @@ rem      scripts\setup.bat          install dependencies only
 rem      scripts\setup.bat build    install dependencies, then build
 rem
 rem  rules for editing this file:
-rem      1. keep it ASCII only, multi-byte chars make cmd.exe misparse
+rem      1. keep it ASCII only + CRLF + no BOM
 rem      2. avoid "if (...) else (...)" around call/npm, use goto labels
 rem ============================================================
 
@@ -48,6 +48,9 @@ if errorlevel 1 goto :fail
 
 call :ensure_env_file
 
+call :check_node
+if errorlevel 1 goto :fail
+
 call :install_frontend
 if errorlevel 1 goto :fail
 
@@ -61,7 +64,7 @@ echo [OK] setup finished
 call :show_versions
 echo.
 echo Next steps:
-echo   scripts\start.bat          start backend and frontend
+echo   scripts\start.bat              start backend and frontend (8000 / 5173)
 echo   scripts\start.bat 8001 5174    start on custom ports
 echo.
 exit /b 0
@@ -127,9 +130,24 @@ echo [OK] created backend\.env from .env.example
 :env_ready
 exit /b 0
 
-:install_frontend
+:check_node
+where node >nul 2>&1
+if errorlevel 1 goto :node_missing
 where npm >nul 2>&1
-if errorlevel 1 goto :npm_missing
+if errorlevel 1 goto :node_missing
+for /f "delims=" %%V in ('node --version 2^>^&1') do set "NODE_VER=%%V"
+node -e "const [M,m]=process.versions.node.split('.').map(Number); process.exit((M>22||(M===22&&m>=12)||(M===20&&m>=19))?0:1)"
+if errorlevel 1 goto :node_too_old
+echo [OK] node: %NODE_VER%
+exit /b 0
+:node_missing
+echo [ERR] node/npm not found. Install Node.js 20.19+ or 22.12+ (recommended Node 24)
+exit /b 1
+:node_too_old
+echo [ERR] Node.js %NODE_VER% is too old for Vite 8. Install Node.js 20.19+ or 22.12+ (recommended Node 24)
+exit /b 1
+
+:install_frontend
 echo [..] installing frontend deps
 pushd "%FRONTEND_DIR%"
 call npm install --no-fund --no-audit
@@ -138,9 +156,6 @@ popd
 if not "!NPM_RC!"=="0" goto :npm_failed
 echo [OK] frontend deps installed
 exit /b 0
-:npm_missing
-echo [ERR] npm not found. Install Node.js 18+ first
-exit /b 1
 :npm_failed
 echo [ERR] npm install failed, check network or npm registry settings
 exit /b 1
