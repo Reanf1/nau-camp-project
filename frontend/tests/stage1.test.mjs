@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { codepoints, highlightSegment, segmentRef, summaryFragments } from '../src/utils/codepoint.ts'
-import { beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, meetingSummary, newItem, serverTarget, syncSummaryHeaders, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
+import { beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMessage, firstEmpty, groupedRows, meetingSummary, newItem, savedSource, serverTarget, syncSummaryHeaders, uniqueSentenceRefs } from '../src/utils/minutesDraft.ts'
 
 import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
 import { exportFilename } from '../src/utils/exportFilename.ts'
@@ -68,6 +68,19 @@ test('用已保存事项生成摘要时，先保存成功才可继续，也可�
   }
   assert.ok(await useSavedMinutes('summary', false, () => assert.fail('干净草稿无需保存')))
   assert.equal(decision.value, null)
+})
+
+test('多个新建事项获得正式编号后，出处仍指向先前选中的事项和原文切片', () => {
+  const before = draftFrom(fixture())
+  const first = { ...newItem('action_item', -1), content: '核对排班', source_refs: [source] }
+  const second = { ...newItem('action_item', -2), content: '确认交接', source_refs: [source] }
+  const after = draftFrom(fixture())
+  before.rows.push(first, second)
+  after.rows.push({ ...second, id: 84, ordinal: 5 }, { ...first, id: 83, ordinal: 4 })
+  const link = { target: -2, index: 0, source }
+  assert.deepEqual(savedSource(link, before, after), { ...link, target: 84 })
+  after.rows.find(r => r.id === 84).source_refs = [{ ...source, char_end: source.char_end + 1 }]
+  assert.equal(savedSource(link, before, after), null)
 })
 
 test('局部生成只替换所选草稿内容，后续保存只提交保留的编辑', () => {

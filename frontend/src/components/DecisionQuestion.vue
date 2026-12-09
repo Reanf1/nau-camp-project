@@ -184,7 +184,7 @@ async function run(resume = false, restoredDraft?: string) {
 }
 </script>
 <template>
-  <section class="paper editor-section">
+  <section class="paper editor-section topic-flow">
     <h2>向材料提问</h2>
     <label
       >决策问题<textarea

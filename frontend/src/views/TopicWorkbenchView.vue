@@ -5,6 +5,7 @@ import { getTopic, listDecisions, listMaterials } from '../api/stage3'
 import type { DecisionAnswerOut, DecisionRef, MaterialOut, Snapshot, TopicOut } from '../types/stage3'
 import { topicError } from '../utils/topic'
 import { localMinute } from '../utils/meetingForm'
+import { minutesSyncKey } from '../utils/minutesSync'
 import TopicMaterials from '../components/TopicMaterials.vue'
 import DecisionQuestion from '../components/DecisionQuestion.vue'
 import RealtimeVoice from '../components/RealtimeVoice.vue'
@@ -54,16 +55,28 @@ async function load() {
     loading.value = false
   }
 }
-function refreshWhenVisible() {
-  if (document.visibilityState === 'visible') void refreshMaterials().catch(() => {})
+let mounted = false
+function refreshQuietly() { void refreshMaterials().catch(() => {}) }
+function refreshWhenVisible() { if (document.visibilityState === 'visible') refreshQuietly() }
+async function storageChanged(event: StorageEvent) {
+  if (event.key !== minutesSyncKey) return
+  // 变更通知可能晚于已发出的读取请求，此时应再取一次最新版本。
+  if (readingMaterials) await readingMaterials.catch(() => {})
+  if (mounted) refreshQuietly()
 }
 onMounted(() => {
-  window.addEventListener('focus', refreshWhenVisible)
+  mounted = true
+  window.addEventListener('focus', refreshQuietly)
+  window.addEventListener('pageshow', refreshQuietly)
+  window.addEventListener('storage', storageChanged)
   document.addEventListener('visibilitychange', refreshWhenVisible)
   void load()
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('focus', refreshWhenVisible)
+  mounted = false
+  window.removeEventListener('focus', refreshQuietly)
+  window.removeEventListener('pageshow', refreshQuietly)
+  window.removeEventListener('storage', storageChanged)
   document.removeEventListener('visibilitychange', refreshWhenVisible)
 })
 function update(m: MaterialOut) {
@@ -109,8 +122,8 @@ function read(m: MaterialOut) {
       <TopicMaterials :topic-id="id" :materials="materials" :refresh="refresh" @update="update" @view="read" />
       <div class="panel-stack">
         <DecisionQuestion :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />
-        <RealtimeVoice :topic-id="id" @answer="showAnswer" />
-        <section class="paper editor-section">
+        <RealtimeVoice :topic-id="id" :count="materials.length" @answer="showAnswer" />
+        <section class="paper editor-section topic-flow">
           <h2>
             分析记录 <span class="count">{{ answers.length }}</span>
           </h2>
@@ -146,6 +159,24 @@ function read(m: MaterialOut) {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.topic-flow > * + * {
+  margin-block-start: .75rem;
+}
+.voice-actions {
+  margin-top: .85rem;
+}
+/* 隐藏静音设置时保留其列宽，窄屏下两种布局均占整行。 */
+.form-grid.voice-settings {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.voice-message {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .32rem .5rem;
+  margin-top: .85rem;
+}
+.voice-message label { grid-column: 1 / -1; }
+.voice-message button { white-space: nowrap; }
 .topic-scroll {
   max-height: min(68vh, 42rem);
   overflow: auto;
@@ -179,6 +210,7 @@ function read(m: MaterialOut) {
   text-align: left;
 }
 .evidence-text {
+  margin-top: .85rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -190,6 +222,9 @@ function read(m: MaterialOut) {
   .topic-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+@media (max-width: 640px) {
+  .form-grid.voice-settings { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 540px) {
   .conflict-sides {

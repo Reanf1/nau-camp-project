@@ -17,7 +17,8 @@ import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
 import MeetingDialog from '../components/MeetingDialog.vue'
-import { localMinute, meetingTime } from '../utils/meetingForm'
+import { localMinute, meetingModelLabel, meetingTime } from '../utils/meetingForm'
+import { notifyMinutesChanged } from '../utils/minutesSync'
 import MinutesEditor from '../components/MinutesEditor.vue'
 import TranscriptInput from '../components/TranscriptInput.vue'
 import TranscriptPane from '../components/TranscriptPane.vue'
@@ -27,7 +28,7 @@ import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { queue, useBackgroundTask } from '../utils/backgroundTasks'
 import { useDraftGuard } from '../utils/draftGuard'
-import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, savedSource, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { limitsKey, newTranscript, validatedSource, type TranscriptForm } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
@@ -99,6 +100,7 @@ let selection = 0, pendingKey: Target | null = null
 const loading = ref(true), operation = ref(''), exporting = ref(false)
 const audit = ref<'history' | 'draft' | null>(null)
 const error = ref(''), message = ref(''), errorCode = ref(0)
+const errorBanner = ref<HTMLElement>()
 const docInput = ref<InstanceType<typeof TranscriptInput>>()
 const docAudio = ref<InstanceType<typeof AudioProofreadPanel>>()
 const docEditor = ref(false), docSource = ref(newTranscript()), docError = ref(''), requireConfirm = ref(false)
@@ -149,11 +151,14 @@ function feedback(cause: unknown) {
   message.value = ''
 }
 function clearFeedback() { invalid.value = undefined; error.value = ''; errorCode.value = 0; message.value = '' }
-function acceptMinutes(value: Minutes | null) {
+function acceptMinutes(value: Minutes | null, keepSource = false) {
+  const previous = draft.value
   minutes.value = value
   draft.value = value && hasSavedCopy(value) ? draftFrom(value) : undefined
   invalid.value = undefined
-  resetLink()
+  const retained = keepSource && active.value && previous && draft.value && savedSource(active.value, previous, draft.value)
+  if (retained) active.value = retained
+  else resetLink()
 }
 async function fetchMinutes() {
   try { return await getMinutes(id) }
@@ -186,7 +191,7 @@ async function openWorkbench() {
   const autogenerate = route.query.generate === '1'
   if (autogenerate) await router.replace({ name: 'workbench', params: { id } })
   if (await load(autogenerate) && alive) {
-    if (autogenerate && meeting.value) await generate('ensure')
+    if (autogenerate && meeting.value && !generation.pending()) await generate('ensure')
     else await resumeTasks()
   }
 }
@@ -248,12 +253,13 @@ async function save() {
   if (!dirty.value) return true
   if (busy.value || !minutes.value || !draft.value || !submission.value) return false
   const missing = firstEmpty(draft.value)
-  if (missing !== undefined) { flagEmpty(missing); return false }
+  if (missing !== undefined) { flagEmpty(missing); await revealSaveError(); return false }
   const { patch, itemKeys } = submission.value
   clearFeedback()
   operation.value = 'save'
   try {
-    acceptMinutes(await patchMinutes(minutes.value.id, patch))
+    acceptMinutes(await patchMinutes(minutes.value.id, patch), true)
+    notifyMinutesChanged()
     if (audit.value === 'draft') audit.value = null
     message.value = '修改已保存'
     return true
@@ -262,7 +268,20 @@ async function save() {
     if (target !== undefined && cause instanceof ApiError) flagEmpty(target, cause)
     else feedback(cause)
     return false
-  } finally { operation.value = '' }
+  } finally {
+    operation.value = ''
+    if (error.value) await revealSaveError()
+  }
+}
+
+async function revealSaveError() {
+  if (audit.value === 'draft') audit.value = null
+  await nextTick()
+  const banner = errorBanner.value
+  if (!banner) return
+  const focusTarget = banner.querySelector<HTMLElement>('button:not(:disabled)') ?? banner
+  focusTarget.focus({ preventScroll: true })
+  banner.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 async function reload() {
@@ -314,6 +333,7 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
     resumedTask = taskId
     const result = await generation.follow(task)
     if (!result || !alive) return
+    notifyMinutesChanged()
     // 从队列打开的可能是较早的一次生成，始终展示现行纪要并保留本地编辑。
     if (existingTask) {
       const latestCopy = await getMinutes(id)
@@ -486,7 +506,7 @@ async function exportFile(format: ExportFormat) {
 <template>
   <RouterLink class="back-link" to="/meetings"><span aria-hidden="true">←</span> 返回</RouterLink>
   <p v-if="loading" class="paper empty" role="status">正在载入会议工作台…</p>
-  <div v-if="error" class="notice error" role="alert">{{ error }}
+  <div v-if="error" ref="errorBanner" tabindex="-1" class="notice error" role="alert">{{ error }}
     <button v-if="invalid !== undefined" @click="editor?.locate(invalid)">定位到该项</button>
     <button v-else-if="!meeting || errorCode === 40901 || errorCode === 40902 || errorCode === 0" :disabled="busy || loading" @click="reload">
       {{ errorCode === 40901 ? '重新载入已保存版本' : '重新载入' }}</button>
@@ -500,7 +520,7 @@ async function exportFile(format: ExportFormat) {
     <div class="work-heading">
       <div><h1>{{ meeting.title || '未命名会议' }}</h1>
         <p class="meta work-meta"><span>会议时间 · {{ meetingTime(meeting) }}</span><span>参会人 · {{ meeting.participants.join('、') || '未提及' }}</span>
-          <span>模型 · {{ minutes?.model_name || meeting.model_name || '尚无记录' }}</span><span>最后修改时间 · {{ lastModified }}</span></p></div>
+          <span>模型 · {{ meetingModelLabel(minutes?.model_name || meeting.model_name) || '尚无记录' }}</span><span>最后修改时间 · {{ lastModified }}</span></p></div>
       <div class="toolbar-actions">
         <button v-if="meeting.latest_speech_job_status != null" :disabled="busy" @click="audioOpened = true">查看/重校原录音</button>
         <template v-if="tab === 'minutes'">
@@ -608,12 +628,9 @@ async function exportFile(format: ExportFormat) {
       <button class="primary" :disabled="!canSaveDocument" @click="saveDocument">保存新版原文</button></template>
   </AppDialog>
   <AppDialog v-if="audit === 'draft'" drawer title="本次修改记录" @cancel="audit = null">
-    <div class="draft-review">
-      <AuditChangeList v-if="currentChanges.length" :groups="currentChanges" />
-      <p v-else class="meta">{{ dirty ? '摘要正文和卡片内容与上次保存时相同' : '当前还没有未保存的修改' }}</p>
-    </div>
-    <p v-if="dirty && error" class="notice error" role="alert">{{ error }}</p>
-    <div v-if="dirty" class="dialog-actions"><button class="primary" :disabled="busy" @click="save">{{ operation === 'save' ? '保存中…' : '保存修改' }}</button></div>
+    <AuditChangeList v-if="currentChanges.length" :groups="currentChanges" />
+    <p v-else class="meta">{{ dirty ? '摘要正文和卡片内容与上次保存时相同' : '当前还没有未保存的修改' }}</p>
+    <template v-if="dirty" #actions><button class="primary" :disabled="busy" @click="save">{{ operation === 'save' ? '保存中…' : '保存修改' }}</button></template>
   </AppDialog>
   <AuditDrawer v-if="audit === 'history'" ref="auditDrawer" :meeting-id="id" @close="audit = null" />
 </template>

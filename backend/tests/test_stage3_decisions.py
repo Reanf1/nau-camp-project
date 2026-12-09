@@ -16,7 +16,7 @@ from app.models import IdempotencyRecord, LLMCallLog
 from app.models.projects import SpeechJob
 from app.services import answer_speech, llm_client
 from app.services import decision_model as model
-from conftest import API, BASE, METADATA, cloud, data, err, uid
+from conftest import API, BASE, METADATA, cloud, data, err, round_of, uid
 from pydantic import SecretStr
 from sqlalchemy import select
 
@@ -442,6 +442,44 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
         )
         err(client.post(url, json=read), code // 100, code)
     assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
+
+
+def test_mock_zero_pending_counts_preserve_sources_and_real_gaps(client):
+    tid = data(client.post(API + "/topics", json={"title": "校验交接"}))["id"]
+    topic = f"{API}/topics/{tid}"
+    for text in ("系统复核已完成。", "报告已经归档。"):
+        data(client.post(topic + "/materials", json={"title": text, "text": text}))
+    _, minutes = round_of(client, "林安：我负责归档校验结果。\n周宁：我负责复核运行记录。")
+    assert "共 2 项，另有 0 项待确认" in minutes["summary"]
+    snapshot = data(
+        client.post(
+            topic + "/materials", json={"source_format": "minutes", "source_minutes_id": minutes["id"]}
+        )
+    )
+    first = f"{API}/materials/{snapshot['id']}"
+
+    def analyze():
+        return data(client.post(topic + "/decisions", json=question(question_text="请综合判断行动待办。")))
+
+    answer = analyze()
+    result = answer["result_json"]
+    assert answer["judgment_status"] == "sufficient" and len(result["core_facts"]) == 3
+    assert result["missing_info_gaps"] == result["conflicts"] == result["unverified_warnings"] == []
+
+    for line, has_gap in (
+        ("复核共0项待确认，目前无待确认事项，台账暂无待确认项。", False),
+        ("另有10项待确认。", True),
+        ("该组有0项待确认，另一组待确认：接收日期。", True),
+        ("暂无待确认事项，但材料未提供验收单，尚缺签字。", True),
+    ):
+        data(client.patch(first, json={"text": line}))
+        answer = analyze()
+        result = answer["result_json"]
+        assert answer["judgment_status"] == ("insufficient_evidence" if has_gap else "sufficient")
+        assert result["missing_info_gaps"] == ([line] if has_gap else [])
+        assert result["conflicts"] == result["unverified_warnings"] == []
+        facts = result["core_facts"]
+        assert len(facts) == 3 and any(f["source_refs"][0]["quote"] == line for f in facts)
 
 
 def test_consistent_sources_support_judgment_at_five_material_limit(client, decision_topic):

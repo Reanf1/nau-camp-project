@@ -2,13 +2,13 @@
 from dataclasses import asdict
 import re
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 
 from app.core.errors import AppError
 from app.core.trace import trace_id
 from app.db.base import utcnow
 from app.models import AuditLog, Meeting, MeetingDocument, MeetingSegment, Minutes
-from app.models.projects import MeetingProject, Project, SpeechJob
+from app.models.projects import BackgroundTask, MeetingProject, Project, SpeechJob
 from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
 from .project_cleanup import remove_meeting
 from . import date_warnings
@@ -135,6 +135,9 @@ def claim_draft(session, jid, doc, speaker_map):
         raise AppError(409, 40903, "录音已关联会议或尚未完成转写")
     job.meeting_id = doc.meeting_id
     confirm_job(job, doc, speaker_map or {})
+    # 重试可能为同一录音留下多条队列记录，随认领一并绑定。
+    session.execute(update(BackgroundTask).filter_by(task_type="speech_transcribe", speech_job_id=jid)
+                    .values(meeting_id=doc.meeting_id))
 
 
 def prepare_document(raw, limit, speaker_map=None, uncertain_segments=None):

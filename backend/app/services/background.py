@@ -9,7 +9,7 @@ from sqlalchemy.orm import defer
 
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import Minutes
+from app.models import Meeting, Minutes
 from app.models.projects import BackgroundTask, MeetingSuggestionLease, SpeechJob
 from app.schemas.projects import BackgroundTaskDetail, BackgroundTaskOut, BackgroundTasksOut
 
@@ -35,21 +35,46 @@ def new_task(session, kind, title, *, mid=None, jid=None, attempt=None, result=N
         row.progress_current = row.progress_total = 1
     session.add(row)
     session.flush()
+    if jid is not None and mid is not None:
+        return detail(session, row.id, BackgroundTaskOut)
     return BackgroundTaskOut.model_validate(row)
 
 
+def _task_query(schema):
+    # 旧队列可能只存了录音 ID。与录音的当前会议联查，同时取得改名后的标题。
+    query = (
+        select(BackgroundTask, Meeting.id, Meeting.title)
+        .outerjoin(SpeechJob, SpeechJob.id == BackgroundTask.speech_job_id)
+        .outerjoin(Meeting, Meeting.id == SpeechJob.meeting_id)
+    )
+    return query.options(defer(BackgroundTask.result)) if schema is BackgroundTaskOut else query
+
+
+def _task_out(row, schema):
+    task, mid, meeting_title = row
+    out = schema.model_validate(task)
+    if task.task_type == "speech_transcribe" and mid is not None:
+        out.meeting_id = mid
+        out.title = "录音转写 · " + meeting_title
+    return out
+
+
 def task_list(session, limit):
-    base = select(BackgroundTask).options(defer(BackgroundTask.result)).order_by(BackgroundTask.id.desc())
-    active = list(session.scalars(base.where(BackgroundTask.status.in_(ACTIVE))))
-    recent = session.scalars(base.where(BackgroundTask.status.not_in(ACTIVE)).limit(max(0, limit - len(active))))
-    return BackgroundTasksOut(active_count=len(active), tasks=[*active, *recent])
+    base = _task_query(BackgroundTaskOut).order_by(BackgroundTask.id.desc())
+    active = session.execute(base.where(BackgroundTask.status.in_(ACTIVE))).all()
+    recent = session.execute(
+        base.where(BackgroundTask.status.not_in(ACTIVE)).limit(max(0, limit - len(active)))
+    )
+    return BackgroundTasksOut(
+        active_count=len(active), tasks=[_task_out(row, BackgroundTaskOut) for row in (*active, *recent)]
+    )
 
 
-def detail(session, tid):
-    row = session.get(BackgroundTask, tid)
-    if not row:
+def detail(session, tid, schema=BackgroundTaskDetail):
+    row = session.execute(_task_query(schema).where(BackgroundTask.id == tid)).one_or_none()
+    if row is None:
         raise AppError(404, 40401, "后台任务不存在")
-    return BackgroundTaskDetail.model_validate(row)
+    return _task_out(row, schema)
 
 
 class TaskQueue:
@@ -103,7 +128,7 @@ class TaskQueue:
                 row = session.get(BackgroundTask, task.id, with_for_update=True)
                 self.interrupt(session, row, "后台服务已停止，请重新发起")
                 session.flush()
-                return BackgroundTaskOut.model_validate(row)
+                return detail(session, row.id, BackgroundTaskOut)
         return task
 
     def _start(self, task):

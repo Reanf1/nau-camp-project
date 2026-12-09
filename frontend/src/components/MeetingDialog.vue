@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, ref } from 'vue'
 import { ApiError, errorText } from '../api/client'
-import { createMeeting, extractMeetingMetadata, updateMeeting } from '../api/stage1'
+import { createMeeting, extractMeetingMetadata, generateMinutes, updateMeeting } from '../api/stage1'
 import type { Meeting, MeetingFields } from '../types/stage1'
 import { askDraft } from '../utils/decisions'
+import { queueChange } from '../utils/backgroundTasks'
+import { notifyMinutesChanged } from '../utils/minutesSync'
 import { meetingParts, meetingTime, serverFieldErrors, validateMeeting, type FieldErrors } from '../utils/meetingForm'
 import { limitsKey, newTranscript, validatedSource } from '../utils/transcript'
 import AudioProofreadPanel from './AudioProofreadPanel.vue'
@@ -12,8 +14,9 @@ import DateTimeHourPicker from './DateTimeHourPicker.vue'
 import TranscriptInput from './TranscriptInput.vue'
 
 const props = defineProps<{ meeting?: Meeting; defaultProjectId?: number }>()
-const emit = defineEmits<{ close: []; saved: [meeting: Meeting, next: 'close' | 'open' | 'generate'] }>()
+const emit = defineEmits<{ close: []; saved: [meeting: Meeting, next: 'close' | 'open' | 'generate', taskId?: number] }>()
 const initial = props.meeting
+const created = ref<Meeting>()
 const title = ref(initial?.title ?? ''), date = ref(meetingParts(initial).meeting_date), hour = ref(meetingParts(initial).meeting_hour)
 const participants = ref(initial?.participants.join('、') ?? ''), source = ref(newTranscript())
 let lastExtractedParticipants: string | undefined
@@ -39,7 +42,7 @@ const fields = computed<MeetingFields>(() => ({
 // 编辑主题仅提交确实改过的字段，避免覆盖另一窗口刚回填的参会人。
 const changes = computed(() => Object.fromEntries(Object.entries(fields.value).filter(([key, value]) =>
   !initial || JSON.stringify(({ ...initial, ...meetingParts(initial) })[key as keyof MeetingFields]) !== JSON.stringify(value))))
-const dirty = computed(() => initial ? Object.keys(changes.value).length > 0 :
+const dirty = computed(() => initial ? Object.keys(changes.value).length > 0 : (!created.value || saving.value) &&
   Boolean(title.value || date.value || hour.value || participants.value || source.value.text || source.value.file || audioPanel.value?.hasFile))
 
 async function focusInvalid() {
@@ -97,20 +100,34 @@ async function submit(next: 'close' | 'open' | 'generate') {
   failure.value = ''; notice.value = ''; extractedTime.value = undefined
   errors.value = validateMeeting(fields.value)
   let transcript
-  if (!initial) {
+  if (!initial && !created.value) {
     try { transcript = editedSource() }
     catch (cause) { errors.value.transcript = errorText(cause) }
   }
-  if (Object.keys(errors.value).length || (!initial && !transcript)) { await focusInvalid(); return false }
+  if (Object.keys(errors.value).length || (!initial && !created.value && !transcript)) { await focusInvalid(); return false }
   saving.value = true
   try {
     const metadata = { ...fields.value, project_id: props.defaultProjectId }
-    const meeting = initial
-      ? (dirty.value ? await updateMeeting(initial.id, changes.value) : initial)
-      : await createMeeting(transcript!, metadata)
-    emit('saved', meeting, next)
+    if (initial) {
+      const meeting = dirty.value ? await updateMeeting(initial.id, changes.value) : initial
+      if (dirty.value) notifyMinutesChanged()
+      emit('saved', meeting, next)
+    } else {
+      // 建会和入队是两个独立请求。入队失败时复用已建会议，只重试生成。
+      const meeting = created.value ?? await createMeeting(transcript!, metadata)
+      created.value = meeting
+      if (next === 'generate') {
+        const task = await generateMinutes(meeting.id, 'ensure')
+        ++queueChange.value
+        emit('saved', meeting, next, task.id)
+      } else emit('saved', meeting, next)
+    }
     return true
   } catch (cause) {
+    if (created.value) {
+      failure.value = '会议已创建，纪要生成未能入队。' + errorText(cause)
+      return false
+    }
     if (cause instanceof ApiError && cause.code === 42200) errors.value = serverFieldErrors(cause.data)
     if (cause instanceof ApiError && cause.code === 42210 && !initial) errors.value.transcript = '会议原文不能为空'
     if (!Object.keys(errors.value).length) failure.value = errorText(cause)
@@ -122,6 +139,7 @@ async function submit(next: 'close' | 'open' | 'generate') {
 }
 async function close() {
   if (busy.value) return
+  if (created.value) { emit('saved', created.value, 'close'); return }
   if (dirty.value) {
     const choice = await askDraft()
     if (choice === 'cancel') return
@@ -134,7 +152,7 @@ defineExpose({ dirty, busy, save: () => submit('close') })
 
 <template>
   <AppDialog :title="initial ? '编辑主题' : '新建会议'" :wide="!initial" :close-disabled="busy" @cancel="close">
-    <fieldset ref="fieldset" :disabled="busy" class="meeting-fields">
+    <fieldset ref="fieldset" :disabled="busy || !!created" class="meeting-fields">
       <fieldset>
         <label><span class="meeting-field-title">会议主题 <b class="required">*</b></span>
           <input v-model="title" required aria-label="会议主题" :aria-invalid="!!errors.title" @input="delete errors.title" />
@@ -165,9 +183,9 @@ defineExpose({ dirty, busy, save: () => submit('close') })
       <button :disabled="busy" @click="close">取消</button>
       <button v-if="initial" class="primary" :disabled="busy" @click="submit('close')">保存会议信息</button>
       <template v-else>
-        <button :disabled="actionsDisabled" @click="extract">{{ extracting ? '提取中…' : '提取信息' }}</button>
-        <button :disabled="actionsDisabled" @click="submit('open')">仅创建会议</button>
-        <button class="primary" :disabled="actionsDisabled" @click="submit('generate')">{{ saving ? '正在创建…' : '创建并生成纪要' }}</button>
+        <button v-if="!created" :disabled="actionsDisabled" @click="extract">{{ extracting ? '提取中…' : '提取信息' }}</button>
+        <button :disabled="actionsDisabled" @click="submit('open')">{{ created ? '打开会议' : '仅创建会议' }}</button>
+        <button class="primary" :disabled="actionsDisabled" @click="submit('generate')">{{ saving ? (created ? '正在提交生成任务…' : '正在创建…') : created ? '重试生成纪要' : '创建并生成纪要' }}</button>
       </template>
     </template>
   </AppDialog>

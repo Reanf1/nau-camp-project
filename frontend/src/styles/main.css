@@ -170,7 +170,8 @@ nav a.router-link-active::after, nav a.selected::after {
 .meeting-card h3 { margin: 1rem 0 .6rem; }
 .meeting-card h3 a:hover { text-decoration: underline; }
 .meeting-card .meta { overflow-wrap: anywhere; }
-.card-actions { margin-top: auto; padding-top: 1.15rem; }
+.card-actions { margin-top: auto; padding-top: 1.15rem; flex-wrap: wrap; gap: .5rem; }
+.card-actions button, .card-actions .button, .toolbar-actions button { white-space: nowrap; flex-shrink: 0; }
 .empty, .placeholder { padding: clamp(2.5rem, 6vw, 5rem) 1.5rem; text-align: center; }
 .empty p, .placeholder p { margin: .6rem 0 1.3rem; color: var(--muted); line-height: 1.7; }
 .document-symbol { width: 2.45rem; height: 3rem; padding: .45rem; margin: 0 auto 1rem; border-color: #81986b; background: #edf1e6; gap: 5px; }
@@ -193,14 +194,14 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 }
 .app-dialog.wide { width: min(760px, calc(100% - 2rem)); }
 .app-dialog.compact { width: min(32rem, calc(100% - 2rem)); }
-.app-dialog[open]:not(.drawer) { display: flex; flex-direction: column; overflow: hidden; }
+.app-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
 .app-dialog > .dialog-head, .app-dialog > .dialog-feedback, .app-dialog > .dialog-actions { flex: none; }
-.dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px; margin: -2px; }
+.dialog-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px; margin: -2px; }
 .app-dialog.drawer { margin: 0 0 0 auto; width: min(30rem, 100%); height: 100dvh; max-height: 100dvh; border-radius: 0; }
-.app-dialog.drawer[open]:has(.draft-review) { display: flex; flex-direction: column; }
-.draft-review { flex: 1; overflow-y: auto; }
 .app-dialog::backdrop { background: rgb(12 33 24 / 42%); }
 .dialog-head { padding-bottom: .9rem; border-bottom: 1px solid var(--line); margin-bottom: 1.1rem; }
+.dialog-head h2 { min-width: 0; max-height: min(4.2em, 22dvh); overflow-y: auto; overflow-wrap: anywhere; }
+.dialog-head .icon-button { flex-shrink: 0; }
 .guidance-field { margin-top: 1rem; }
 .guidance-field textarea { margin-top: .35rem; }
 .dialog-message { line-height: 1.75; }

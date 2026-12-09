@@ -24,7 +24,7 @@ const applied = ref<Record<string, string>>({}), detected = ref<string[]>([]), p
 const error = ref(''), message = ref(''), busy = ref(false), loading = ref(!draftMode), manual = ref(false)
 const file = ref<File | null>(null), duration = ref<number>(), requestId = ref(''), reading = ref(false)
 let timer: number | undefined, alive = true
-onBeforeUnmount(() => { alive = false; window.clearTimeout(timer) })
+onBeforeUnmount(() => { alive = false; window.clearTimeout(timer); clearSegment() })
 const retryId = ref<number>()
 const count = computed(() => Array.from(finalText.value).length)
 const baseline = ref('')
@@ -140,18 +140,26 @@ async function transcribe() {
   } finally { busy.value = false }
 }
 let segmentStopAt: number | null = null
+let segmentTimer: ReturnType<typeof setInterval> | undefined
 let expectedSeek: number | null = null, startingSegment = false
 function clearSegment() {
+  clearInterval(segmentTimer)
+  segmentTimer = undefined
   segmentStopAt = expectedSeek = null
   startingSegment = false
 }
 async function playAt(turn: SpeechTurn) {
   const audio = player.value
   if (!audio || turn.start_ms === null) return
+  clearSegment()
   expectedSeek = turn.start_ms / 1000
   segmentStopAt = turn.end_ms === null ? null : turn.end_ms / 1000
   startingSegment = audio.paused
-  try { audio.currentTime = expectedSeek; await audio.play() }
+  try {
+    audio.currentTime = expectedSeek
+    if (segmentStopAt !== null) segmentTimer = setInterval(timeupdate, 15)
+    await audio.play()
+  }
   catch (cause) {
     // 用户切换片段或主动暂停会中断旧 play()，保留新片段的截止位置。
     if (cause instanceof DOMException && cause.name === 'AbortError') return
@@ -168,9 +176,12 @@ function playing() {
   startingSegment = false
 }
 function timeupdate() {
-  if (segmentStopAt !== null && player.value && player.value.currentTime >= segmentStopAt) {
+  const audio = player.value
+  if (audio && !audio.seeking && segmentStopAt !== null && audio.currentTime >= segmentStopAt) {
+    const end = segmentStopAt
     clearSegment()
-    player.value.pause()
+    audio.pause()
+    audio.currentTime = end
   }
 }
 function speakerTitle(label: string) {

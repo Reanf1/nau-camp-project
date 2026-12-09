@@ -42,19 +42,17 @@ watch(() => props.source, load, { immediate: true })
 </script>
 <template>
   <AppDialog v-if="source" drawer :title="title" @cancel="$emit('close')">
-    <div class="draft-review">
-      <p class="tag">
-        {{
-          archived || revision?.is_archived ? '已归档历史版本' : source.citation ? '分析时锁定版本' : '材料原文'
-        }}（第 {{ source.version }} 版）
-      </p>
-      <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取</button></p>
-      <p v-else-if="!parts" class="meta">正在读取原文…</p>
-      <p v-else class="read-content evidence-text">
-        <span v-text="parts.before" />
-        <mark v-if="parts.mark" ref="mark" v-text="parts.mark" />
-        <span v-text="parts.after" />
-      </p>
-    </div>
+    <p class="tag">
+      {{
+        archived || revision?.is_archived ? '已归档历史版本' : source.citation ? '分析时锁定版本' : '材料原文'
+      }}（第 {{ source.version }} 版）
+    </p>
+    <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取</button></p>
+    <p v-else-if="!parts" class="meta">正在读取原文…</p>
+    <p v-else class="read-content evidence-text">
+      <span v-text="parts.before" />
+      <mark v-if="parts.mark" ref="mark" v-text="parts.mark" />
+      <span v-text="parts.after" />
+    </p>
   </AppDialog>
 </template>

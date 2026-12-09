@@ -46,7 +46,8 @@ async function render(name, prepare, props = {}, path = '/test/2') {
   } finally { if (view) delete globalThis.window }
 }
 
-test('逐段核听播到句末暂停一次，手动拖动或使用总播放器续播可跨过句末', async () => {
+test('逐段核听不依赖 timeupdate 即可贴回句末，手动拖动或总播放器可跨过句末', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
   const turn = { start_ms: 3000, end_ms: 5500 }, audio = {
     currentTime: 0, paused: true, pauses: 0,
     async play() { this.paused = false },
@@ -60,8 +61,10 @@ test('逐段核听播到句末暂停一次，手动拖动或使用总播放器�
     state.seeking(); state.playing()
     audio.currentTime = 5.49
     state.timeupdate(); assert.equal(audio.pauses, 0)
-    audio.currentTime = 5.5
-    state.timeupdate(); state.timeupdate(); assert.equal(audio.pauses, 1)
+    audio.currentTime = 5.512
+    t.mock.timers.tick(15)
+    assert.equal(audio.currentTime, 5.5)
+    state.timeupdate(); assert.equal(audio.pauses, 1)
     await state.playAt(turn)
     state.playing(); state.seeking()
     audio.currentTime = 8
@@ -558,6 +561,82 @@ test('项目历史事件独立成卡，撤回项展开字段差异，区分系�
   assert.match(cards[0], /项目内修改/)
   assert.match(cards[1], /随会议删除自动撤回/); assert.doesNotMatch(cards[1], /项目内修改/)
   assert.doesNotMatch(html, /<ol\b|project-timeline/)
+})
+
+test('建会先入队再打开工作台，入队失败只重试生成，带任务编号进入不重复生成', async () => {
+  const events = [], minutes = { id: 11, status: 'saved', revision_no: 1, document_id: 5,
+    summary: '交班安排', summary_source_refs: [], conclusions: [], action_items: [], pending_items: [] }
+  let fail = true
+  respond = ({ url, params }) => {
+    events.push(url)
+    if (url.endsWith(':generate')) {
+      assert.equal(params.background, true)
+      return fail ? { code: 50201, message: '暂时无法生成' } : { code: 0, data: ticket('minutes_generate') }
+    }
+    return { code: 0, data: url.endsWith('/71') ? success(ticket('minutes_generate'), minutes) :
+      url.endsWith('/document') ? originalDoc : url.endsWith('/minutes') ? minutes : { ...textMeeting, has_minutes: false } }
+  }
+  await render('MeetingDialog', async (name, s) => {
+    if (name !== 'MeetingDialog') return
+    Object.assign(s, { title: '交接会', date: '2026-12-05', hour: '09:15' })
+    s.source.text = '班长：明天九点交接设备。'
+    assert.equal(await s.submit('generate'), false)
+    assert.match(s.failure, /会议已创建/)
+    fail = false
+    assert.equal(await s.submit('generate'), true)
+  }, { onSaved: (m, next, task) => events.push([m.id, next, task]) })
+  assert.deepEqual(events, ['/v1/meetings', '/v1/meetings/2/minutes:generate', '/v1/meetings/2/minutes:generate', [2, 'generate', 71]])
+  events.length = 0
+  await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingWorkbenchView') { await s.openWorkbench(); assert.equal(s.minutes.id, 11) }
+  }, {}, '/meetings/2?task=71')
+  assert.ok(events.includes('/v1/background-tasks/71'))
+  assert.ok(!events.some(url => url.endsWith(':generate')))
+})
+
+test('保存冲突把唯一报错带回视口，成功保存按条目和切片保留或清除高亮', async () => {
+  const src = { document_id: 5, segment_index: 1, char_start: 2, char_end: 4, quote: '交班' }
+  const base = { id: 11, status: 'saved', revision_no: 1, document_id: 5, summary: '交班安排',
+    conclusions: [], action_items: [], pending_items: [], summary_source_refs: [src] }
+  let reply = { code: 40901, message: '版本已更新' }, focused = false, scroll, cleared = 0
+  respond = () => reply
+  await render('MeetingWorkbenchView', async (name, s) => {
+    if (name !== 'MeetingWorkbenchView') return
+    s.acceptMinutes(base)
+    s.pane = { clearHighlight() { cleared++ } }
+    s.errorBanner = { querySelector: () => ({ focus() { focused = true } }), scrollIntoView(options) { scroll = options } }
+    s.draft.summary = '交班安排已更新'
+    s.active = { target: 'summary', index: 0, source: src }
+    s.audit = 'draft'
+    assert.equal(await s.save(), false)
+    assert.equal(s.audit, null)
+    assert.ok(focused)
+    assert.deepEqual(scroll, { behavior: 'smooth', block: 'center' })
+    assert.equal(s.dirty, true)
+    reply = { code: 0, data: { ...base, summary: s.draft.summary, revision_no: 2,
+      summary_source_refs: [{ ...src, segment_index: 0 }, src] } }
+    const signals = []
+    window.localStorage = { setItem: (...args) => signals.push(args) }
+    assert.ok(await s.save())
+    assert.equal(s.active.index, 1); assert.equal(cleared, 0)
+    assert.equal(signals[0][0], 'peixun:minutes-sync')
+    s.draft.summary = '再次确认交班'
+    reply = { code: 0, data: { ...base, revision_no: 3, summary: s.draft.summary, summary_source_refs: [] } }
+    assert.ok(await s.save())
+    assert.equal(s.active, null); assert.equal(cleared, 1)
+  })
+})
+
+test('会议列表和工作台页头统一显示模拟模型', async () => {
+  const meeting = { ...textMeeting, model_name: 'mock', projects: [] }
+  const list = await render('MeetingsView', (name, s) => {
+    if (name === 'MeetingsView') { s.loading = false; s.meetings = [meeting] }
+  })
+  assert.match(list, /<span class="tag">模拟模型<\/span>/)
+  const detail = await render('MeetingWorkbenchView', (name, s) => {
+    if (name === 'MeetingWorkbenchView') { s.loading = false; s.meeting = meeting }
+  })
+  assert.match(detail, /模型 · 模拟模型/)
 })
 
 test('首次生成先读取会议和原文，直接生成；确认归属后刷新页头与干净的纪要', async () => {

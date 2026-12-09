@@ -141,6 +141,24 @@ export function toggleSource(active: ActiveSource | null, link: ActiveSource) {
   return active?.target === link.target && active.index === link.index ? null : link
 }
 
+export function savedSource(link: ActiveSource, before: MinutesDraft, after: MinutesDraft): ActiveSource | null {
+  let target = link.target
+  if (typeof target === 'number' && target < 0) {
+    // 新条目在同类事项中按提交顺序获得序号，保存后换回服务端编号。
+    const kind = before.rows.find(row => row.id === target)?.item_type
+    const local = before.rows.filter(row => row.id < 0 && row.item_type === kind)
+    const known = new Set(before.rows.map(row => row.id))
+    const added = after.rows.filter(row => !known.has(row.id) && row.item_type === kind).sort((a, b) => a.ordinal - b.ordinal)
+    const saved = added[local.findIndex(row => row.id === target)]
+    if (!saved) return null
+    target = saved.id
+  }
+  const refs = target === 'summary' ? after.summary_source_refs : after.rows.find(row => row.id === target)?.source_refs
+  const index = refs?.findIndex(ref => sourceKey(ref) === sourceKey(link.source) &&
+    ref.char_start === link.source.char_start && ref.char_end === link.source.char_end) ?? -1
+  return refs && index >= 0 ? { target, index, source: refs[index] } : null
+}
+
 export function summarySource(active: ActiveSource | null, preview: Ref | null) {
   return preview ?? (active?.target === 'summary' ? active.source : null)
 }

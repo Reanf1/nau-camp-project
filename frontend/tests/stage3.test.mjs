@@ -124,6 +124,46 @@ async function render(name, props = {}, prepare = () => {}) {
   await Promise.all(checks)
   return { html: html + (ctx.teleports?.body ?? ''), state, router }
 }
+test('主题列表按名称或简介实时筛选，计数、卡片操作和空状态与结果一致', async () => {
+  const topics = [
+    { id: 1, title: '冷链运力', description: '评估夜间调度', active_material_count: 2 },
+    { id: 2, title: '仓储升级', description: '规划 WMS 上线', active_material_count: 4 }
+  ]
+  const list = (query, rows = topics) => render('TopicsView', {}, (s) => {
+    s.loading = false
+    s.topics = rows
+    s.query = query
+  })
+  const { html, state } = await list(' wms ')
+  assert.match(html, /主题列表 <span class="count">1</)
+  assert.match(html, /<h3><a[^>]*href="\/topics\/2"[^>]*>仓储升级</)
+  assert.doesNotMatch(html, /冷链运力/)
+  for (const action of ['打开主题', '编辑主题', '删除']) assert.ok(html.includes('>' + action + '<'))
+  state.query = '运力'
+  assert.deepEqual(state.results.map((t) => t.id), [1])
+  state.query = ''
+  assert.equal(state.results.length, 2)
+  assert.match((await list('港口')).html, /没有匹配的决策主题<\/h2><p>试试其他关键词。/)
+  assert.match((await list('', [])).html, /还没有决策主题/)
+})
+test('两个窗口分别编辑主题标题和简介只提交各自改动，并接收服务端合并后的主题', async () => {
+  const initial = { id: 8, title: '夜班交接', description: '一号线', active_material_count: 2 }
+  let latest = { ...initial }
+  calls = []
+  handle = config => (latest = { ...latest, ...JSON.parse(config.data) })
+  const a = (await render('TopicsView')).state, b = (await render('TopicsView')).state
+  a.edit(initial); b.edit(initial)
+  a.title = '线路交接'
+  assert.ok(await a.save())
+  b.description = ''
+  assert.ok(await b.save())
+  assert.deepEqual(calls.map(c => JSON.parse(c.data)), [{ title: '线路交接' }, { description: '' }])
+  assert.deepEqual(b.topics[0], { ...initial, title: '线路交接', description: '' })
+  b.edit(latest); b.title += ' '
+  assert.ok(await b.save())
+  assert.equal(b.open, false)
+  assert.equal(calls.length, 2)
+})
 test('新增与分析材料范围分别校验，五份时仍能编辑、重传与同步', async () => {
   assert.deepEqual([2, 3, 5, 6].map(canAnalyze), [false, true, true, false])
   assert.deepEqual([2, 4, 5].map(canAddMaterial), [true, true, false])
@@ -134,8 +174,9 @@ test('新增与分析材料范围分别校验，五份时仍能编辑、重传�
     id: i + 1,
     title: '换班材料',
     current_version: 1,
-    kind: 'minutes_snapshot',
-    source_format: 'minutes',
+    kind: i < 2 ? 'minutes_snapshot' : 'document',
+    source_format: i < 2 ? 'minutes' : i === 2 ? 'paste' : 'pdf',
+    source_minutes_id: i < 2 ? i + 10 : null,
     source_minutes_outdated: i === 0
   }))
   calls = []
@@ -146,14 +187,28 @@ test('新增与分析材料范围分别校验，五份时仍能编辑、重传�
     refresh: async () => { refreshes++ }, onUpdate: (m) => (updated = m) })
   assert.match(html, /disabled[^>]*>\s*＋ 新增材料/)
   assert.match(html, /原会议纪要有更新/)
-  assert.match(html, /<button>重新上传/)
-  await state.change(materials[0])
+  const cards = [...html.matchAll(/<article\b[^>]*>(.*?)<\/article>/gs)].map((match) => match[1])
+  assert.deepEqual(cards.map((card) => card.includes('重新上传')), [false, false, true, true, true])
+  for (const card of cards) {
+    for (const action of ['查看原文', '编辑', '归档']) assert.ok(card.includes('>' + action + '<'))
+  }
+  const dialog = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const sync = async (choice) => {
+    const pending = state.change(materials[0])
+    assert.equal(dialog.decision.value.accept, '确认同步')
+    assert.match(dialog.decision.value.message, /替换当前材料正文/)
+    dialog.answer(choice)
+    await pending
+  }
+  await sync('cancel')
+  assert.equal(calls.length, 0)
+  await sync('accept')
   assert.equal(updated.current_version, 2)
   assert.equal(calls[0].url, '/v1/materials/1')
   assert.deepEqual(JSON.parse(calls[0].data), { sync_from_minutes: true, expected_version: 1 })
   const { ApiError } = await vite.ssrLoadModule('/src/api/client.ts')
   handle = () => { throw new ApiError(409, 40901, '材料已更新') }
-  await state.change(materials[0])
+  await sync('accept')
   assert.equal(state.conflictId, 1)
   await state.change(materials[0])
   await state.reload()
@@ -177,7 +232,7 @@ test('主题录入及纪要导入使用实际纪要编号，空标题保留表�
   assert.equal(await topics.save(), false)
   topics.title = '换班'
   assert.equal(await topics.save(), true)
-  const { state: m } = await render('MaterialDialog', { topicId: 1 })
+  const { state: m } = await render('MaterialDialog', { topicId: 1, materials: [] })
   await m.switchMode('minutes')
   assert.deepEqual(
     m.meetings.map((x) => x.id),
@@ -190,17 +245,28 @@ test('主题录入及纪要导入使用实际纪要编号，空标题保留表�
     source_minutes_id: 83,
     kind: 'minutes_snapshot'
   })
+  const savedCount = calls.length
+  const duplicate = await render('MaterialDialog', { topicId: 1, materials: [{ source_minutes_id: 83 }] }, async s => {
+    s.mode = 'minutes'
+    s.mid = 17
+    s.title = '换班补充说明'
+    assert.equal(await s.save(), false)
+  })
+  assert.deepEqual(calls.slice(savedCount).map(c => c.url), ['/v1/meetings/17/minutes'])
+  assert.match(duplicate.html, /该会议纪要已在本主题材料中，请直接在列表中编辑或同步/)
+  assert.equal(duplicate.state.title, '换班补充说明')
 })
 test('锁定版本与 Unicode 码点同时匹配，归档后复用缓存，错引不高亮', async () => {
   assert.equal(lockedSource([source], { ...cite, material_revision_id: 12 }), undefined)
   assert.deepEqual(evidenceSlice('🔧检修组今早', cite), { before: '🔧', mark: '检修组', after: '今早' })
   assert.throws(() => evidenceSlice('🔧别的文本', cite), /不符/)
   calls = []
+  const longTitle = '值班交接表'.repeat(51)
   handle = () => ({
     id: 11,
     material_id: 7,
     version: 2,
-    title: '旧排期',
+    title: longTitle,
     is_archived: true,
     normalized_text: '🔧检修组今早'
   })
@@ -215,6 +281,11 @@ test('锁定版本与 Unicode 码点同时匹配，归档后复用缓存，错�
   )
   assert.match(html, /已归档历史版本（第 2 版）/)
   assert.match(html, /<mark>检修组<\/mark>/)
+  assert.ok(html.includes(longTitle + '</h2>'))
+  assert.match(html, /<div class="dialog-body">[\s\S]*<mark>检修组<\/mark>/)
+  const css = readFileSync(new URL('../src/styles/main.css', import.meta.url), 'utf8')
+  assert.match(css, /\.dialog-head h2\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/)
+  assert.match(css, /\.dialog-body\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto/)
   await state.load()
   assert.deepEqual(
     calls.map((c) => c.url),
@@ -226,7 +297,7 @@ test('编辑和重传始终更新原材料；关闭有改动的表单须先处�
   const dialog = await vite.ssrLoadModule('/src/utils/decisions.ts')
   calls = []
   handle = ({ method }) => method === 'get' ? { normalized_text: '周日轮检' } : { ...material, current_version: 3 }
-  const { state } = await render('MaterialDialog', { topicId: 1, material })
+  const { state } = await render('MaterialDialog', { topicId: 1, materials: [material], material })
   await state.read()
   assert.equal(state.dirty, false)
   state.text = '周六轮检'
@@ -238,13 +309,29 @@ test('编辑和重传始终更新原材料；关闭有改动的表单须先处�
   assert.equal(state.text, '周六轮检')
   await state.save()
   assert.deepEqual([calls[1].method, calls[1].url, JSON.parse(calls[1].data).text], ['patch', '/v1/materials/5', '周六轮检'])
-  const { state: replace } = await render('MaterialDialog', { topicId: 1, material, reupload: true })
+  const { state: replace } = await render('MaterialDialog', { topicId: 1, materials: [material], material, reupload: true })
   replace.pick({ target: { files: [new File(['周一轮检'], '新排期.md')] } })
   assert.ok(await replace.save())
   assert.equal(calls[2].url, '/v1/materials/5/upload')
   assert.equal(calls[2].data.get('file').name, '新排期.md')
   assert.equal(calls[2].data.get('kind'), 'schedule')
   assert.equal(calls[2].data.get('expected_version'), '2')
+})
+test('首次上传和重传使用中文选档按钮，文件名只显示一次，读取和保存时禁止选择', async () => {
+  const upload = (props, prepare) => render('MaterialDialog', { topicId: 1, materials: [], ...props }, prepare)
+  const { html } = await upload({}, (s) => s.switchMode('upload'))
+  assert.match(html, /<button[^>]*>选择文档<\/button>/)
+  assert.match(html, /<input\b(?=[^>]*\bhidden)(?=[^>]*type="file")(?=[^>]*accept="\.txt,\.md,\.docx,\.xlsx,\.pdf")[^>]*>/)
+  assert.match(html, /每份最多 10 MiB/)
+  const file = new File(['周三检查设备'], '巡检计划.md')
+  for (const phase of ['busy', 'loading']) {
+    const result = await upload({ material: { id: 5, title: '检修计划', current_version: 1 }, reupload: true }, (s) => {
+      s.pick({ target: { files: [file] } })
+      s[phase] = true
+    })
+    assert.match(result.html, /<button[^>]* disabled[^>]*>重新选择文档<\/button>/)
+    assert.equal(result.html.split(file.name).length - 1, 1)
+  }
 })
 test('双页并发编辑及重传遇到版本冲突，保留草稿和文件，主动重读后才允许按新版保存', async () => {
   const { ApiError } = await vite.ssrLoadModule('/src/api/client.ts')
@@ -262,7 +349,7 @@ test('双页并发编辑及重传遇到版本冲突，保留草稿和文件，�
       if (Number(body.expected_version) !== 2) throw new ApiError(409, 40901, '版本冲突')
       return { ...latest, current_version: 3 }
     }
-    const { state } = await render('MaterialDialog', { topicId: 1, material, reupload })
+    const { state } = await render('MaterialDialog', { topicId: 1, materials: [material], material, reupload })
     await state.read()
     state.title = '我的巡检记录'
     state.kind = 'other'
@@ -307,9 +394,11 @@ test('切回主题页只刷新材料，合并焦点与可见事件，读取失�
     handle = () => pending.promise
     page.visibilityState = 'hidden'
     page.dispatchEvent(new Event('visibilitychange'))
-    tab.dispatchEvent(new Event('focus'))
     await settle()
     assert.equal(calls.length, 0)
+    tab.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(calls.length, 1)
     page.visibilityState = 'visible'
     page.dispatchEvent(new Event('visibilitychange'))
     tab.dispatchEvent(new Event('focus'))
@@ -321,19 +410,28 @@ test('切回主题页只刷新材料，合并焦点与可见事件，读取失�
     assert.equal(state.materials[0].source_minutes_outdated, true)
     assert.equal(state.answers, history)
     assert.equal(state.active.id, answer.id)
-    handle = () => { throw new Error('连接中断') }
-    tab.dispatchEvent(new Event('focus'))
+    handle = () => [material]
+    tab.dispatchEvent(Object.assign(new Event('storage'), { key: '其他数据' }))
     await settle()
-    assert.equal(calls.length, 2)
+    assert.equal(calls.length, 1)
+    tab.dispatchEvent(Object.assign(new Event('storage'), { key: 'peixun:minutes-sync' }))
+    await settle()
+    assert.equal(state.materials[0].source_minutes_outdated, false)
+    handle = () => { throw new Error('连接中断') }
+    tab.dispatchEvent(new Event('pageshow'))
+    await settle()
+    assert.equal(calls.length, 3)
     assert.equal(state.error, '')
-    assert.equal(state.materials[0].source_minutes_outdated, true)
+    assert.equal(state.materials[0].source_minutes_outdated, false)
   } finally {
     app.unmount()
   }
   tab.dispatchEvent(new Event('focus'))
+  tab.dispatchEvent(new Event('pageshow'))
+  tab.dispatchEvent(Object.assign(new Event('storage'), { key: 'peixun:minutes-sync' }))
   page.dispatchEvent(new Event('visibilitychange'))
   await settle()
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 3)
 })
 test('实时正式答案自动选中并去重，切换历史仍按各自的原始版本打开出处', async () => {
   const { state } = await render('TopicWorkbenchView')
@@ -505,6 +603,8 @@ test('五段卡片分开事实、推断、建议与两侧出处，朗读能暂�
     ])
       assert.ok(html.includes(label), label)
     assert.equal(html.match(/查看出处 · 换班计划（第 2 版）/g).length, 4)
+    const sufficient = await render('DecisionAnswer', { answer: { ...answer, judgment_status: 'sufficient' } })
+    assert.match(sufficient.html, /<div class="badges"><span class="tag">依据充分<\/span><\/div>/)
     await state.speak()
     assert.ok(media.playing)
     await state.speak()
@@ -570,6 +670,29 @@ test('采集线程跨回调将 48kHz 两声道变为 16kHz 小端单声道，手
   assert.equal(quietFrame(sent[0]), false)
   assert.equal(quietFrame(new ArrayBuffer(1280)), true)
 })
+test('实时语音按材料数开放连接，切换判停方式沿用固定栏宽，窄屏使用单栏', async t => {
+  voiceSocket(t)
+  for (const [count, mode] of [[undefined, 'server_vad'], [0, 'manual'], [2, 'smart_turn'], [3, 'manual'], [5, 'server_vad']]) {
+    const { html, state } = await render('RealtimeVoice', { topicId: 1, count }, s => {
+      s.expanded = true
+      s.mode = mode
+    })
+    const allowed = count >= 3
+    assert.equal(/<button[^>]*disabled[^>]*>\s*连接实时语音/.test(html), !allowed)
+    assert.equal(html.includes('添加至少 3 份材料即可开启实时语音分析。'), !allowed)
+    assert.match(html, /class="form-grid voice-settings"/)
+    assert.equal(html.includes('aria-label="静音时长"'), mode === 'server_vad')
+    try {
+      state.connect()
+      assert.equal(state.connected, allowed)
+    } finally {
+      state.disconnect()
+    }
+  }
+  const layout = readFileSync(new URL('../src/views/TopicWorkbenchView.vue', import.meta.url), 'utf8')
+  assert.match(layout, /\.voice-settings\s*\{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
+  assert.match(layout, /@media \(max-width: 640px\)\s*\{\s*\.form-grid\.voice-settings\s*\{ grid-template-columns: minmax\(0, 1fr\)/)
+})
 test('配置经服务端确认才启用采集，首帧锁定两项设置，重连后可重新配置', async t => {
   const { frames, packet } = voiceSocket(t)
   const tracks = [], nodes = [], commands = []
@@ -593,7 +716,7 @@ test('配置经服务端确认才启用采集，首帧锁定两项设置，重�
   const settle = () => new Promise(resolve => setImmediate(resolve))
   let view
   try {
-    const { html } = await render('RealtimeVoice', { topicId: 1 }, async s => {
+    const { html } = await render('RealtimeVoice', { topicId: 1, count: 3 }, async s => {
       view = s
       s.expanded = true
       s.connect()
@@ -625,6 +748,7 @@ test('配置经服务端确认才启用采集，首帧锁定两项设置，重�
     for (const label of ['轮次判断', '静音时长'])
       assert.match(html, new RegExp('aria-label="' + label + '"[^>]* disabled'))
     assert.match(html, /结束会话后重新连接/)
+    assert.match(html, /<form class="voice-message"><label for="voice-text">在实时会话中打字<\/label><input id="voice-text"[^>]*><button type="submit" disabled>发送文字<\/button><\/form>/)
     view.disconnect()
     assert.ok(tracks.every(track => track.stopped && !track.onended))
     assert.ok(nodes.every(node => node.port.closed && !node.port.onmessage && node.disconnected))
@@ -697,15 +821,22 @@ test('实时会话逐片播放，插话清空队列，旧研判只追加历史�
   }
   const chunk = btoa('\0'.repeat(4800))
   try {
-    const { state } = await render('RealtimeVoice', { topicId: 1, onAnswer: (a) => answers.push(a) })
+    const { state } = await render('RealtimeVoice', { topicId: 1, count: 3, onAnswer: (a) => answers.push(a) })
     state.connect()
     try {
       packet({ type: 'session.ready' })
       packet({ type: 'session.updated', mode: 'manual', silence_duration_ms: 800 })
       assert.match(state.micHint, /http:\/\/localhost:5174\b/)
+      state.toggle()
       state.typed = '核对换班时间'
       state.sendText()
       assert.equal(frames.at(-1).type, 'text')
+      state.toggle()
+      assert.equal(state.expanded, false)
+      assert.ok(state.connected && state.ready)
+      assert.equal(state.captions.at(-1).text, '核对换班时间')
+      assert.equal(frames.some(f => f.type === 'close'), false)
+      state.toggle()
       for (const [i, cut] of ['input_audio_buffer.speech_started', 'button', 'interrupted'].entries()) {
         packet({ type: 'response.created', response_id: 'r' + i })
         const base = { response_id: 'r' + i, item_id: 'a' + i }
@@ -799,6 +930,14 @@ test('实时研判重试和新的播报会清除旧错误，迟到答案保留�
   assert.ok(state.error)
   state.receive({ type: 'response.created', response_id: '新回答' })
   assert.equal(state.error, '')
+  const collapsed = await render('RealtimeVoice', { topicId: 1, count: 3 }, s => {
+    s.connected = true
+    s.expanded = true
+    s.receive({ type: 'tool_call_started', ...retry })
+    s.toggle()
+  })
+  assert.match(collapsed.html, /<span class="tag" role="status">正在分析材料<\/span>/)
+  assert.equal(collapsed.state.connected, true)
 })
 test('跨模块和详情导航更新标签页标题，取消导航保留原标题，站点图标随页面内嵌', async () => {
   globalThis.document = { title: '', addEventListener() {}, removeEventListener() {} }

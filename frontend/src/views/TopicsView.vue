@@ -10,17 +10,24 @@ import AppDialog from '../components/AppDialog.vue'
 const topics = ref<TopicOut[]>([]),
   loading = ref(true),
   error = ref('')
+const query = ref('')
+const results = computed(() => {
+  const term = query.value.trim().toLowerCase()
+  return topics.value.filter(({ title, description }) =>
+    title.toLowerCase().includes(term) || description.toLowerCase().includes(term)
+  )
+})
 const open = ref(false),
   editing = ref<TopicOut>(),
   title = ref(''),
   description = ref(''),
   busy = ref(false),
   issue = ref('')
-const dirty = computed(
-  () =>
-    open.value &&
-    (title.value !== (editing.value?.title ?? '') || description.value !== (editing.value?.description ?? ''))
-)
+const changes = computed(() => ({
+  ...(title.value.trim() !== (editing.value?.title ?? '').trim() && { title: title.value.trim() }),
+  ...(description.value.trim() !== (editing.value?.description ?? '').trim() && { description: description.value.trim() })
+}))
+const dirty = computed(() => open.value && Object.keys(changes.value).length > 0)
 const mayClose = useDraftGuard(dirty, busy, save)
 async function load() {
   loading.value = true
@@ -46,6 +53,7 @@ async function close() {
 }
 async function save() {
   if (busy.value) return false
+  if (editing.value && !dirty.value) { open.value = false; return true }
   if (!title.value.trim()) {
     issue.value = '请填写主题名称。'
     return false
@@ -54,7 +62,7 @@ async function save() {
   issue.value = ''
   try {
     const body = { title: title.value.trim(), description: description.value.trim() }
-    const t = editing.value ? await editTopic(editing.value.id, body) : await createTopic(body)
+    const t = editing.value ? await editTopic(editing.value.id, changes.value) : await createTopic(body)
     topics.value = [t, ...topics.value.filter((row) => row.id !== t.id)].sort((a, b) => b.id - a.id)
     open.value = false
     return true
@@ -88,36 +96,45 @@ async function remove(t: TopicOut) {
 }
 </script>
 <template>
-  <header class="page-heading">
-    <div>
-      <h1>决策分析</h1>
-      <p>围绕一个决策主题汇集材料，核对事实与分歧。</p>
-    </div>
-    <button class="primary" :disabled="busy" @click="edit()">＋ 新建决策主题</button>
-  </header>
-  <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取</button></p>
-  <p v-if="loading" class="paper empty">正在读取主题…</p>
-  <div v-else-if="topics.length" class="meeting-grid">
-    <article v-for="t in topics" :key="t.id" class="paper meeting-card">
-      <span class="tag">{{ t.active_material_count }} / 5 份有效材料</span>
-      <h2>
-        <RouterLink :to="'/topics/' + t.id">{{ t.title }}</RouterLink>
-      </h2>
-      <p v-if="t.description" class="read-content">{{ t.description }}</p>
-      <p class="meta">
-        最近分析 · {{ t.latest_analysis_at ? localMinute(t.latest_analysis_at) : '尚无分析记录' }}
-      </p>
-      <div class="card-actions">
-        <RouterLink class="button" :to="'/topics/' + t.id">打开工作台</RouterLink
-        ><button :disabled="busy" @click="edit(t)">编辑主题</button
-        ><button class="quiet delete" :disabled="busy" @click="remove(t)">删除主题</button>
+  <section>
+    <header class="page-heading">
+      <div>
+        <h1>决策分析</h1>
+        <p>围绕一个决策主题汇集材料，核对事实与分歧。</p>
       </div>
-    </article>
-  </div>
-  <div v-else-if="!error" class="paper empty">
-    <h2>还没有决策主题</h2>
-    <p>创建主题后，可添加会议纪要和其他材料。</p>
-  </div>
+      <button class="primary" :disabled="busy" @click="edit()">＋ 新建决策主题</button>
+    </header>
+    <div class="list-toolbar">
+      <h2>主题列表 <span class="count">{{ results.length }}</span></h2>
+      <label class="search">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>
+        </svg>
+        <input v-model="query" type="search" aria-label="搜索决策主题" placeholder="搜索主题名称或简介" />
+      </label>
+    </div>
+    <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取</button></p>
+    <p v-if="loading" class="paper empty" role="status">正在读取主题…</p>
+    <div v-else-if="results.length" class="meeting-grid">
+      <article v-for="t in results" :key="t.id" class="paper meeting-card">
+        <div class="section-head">
+          <span class="tag">{{ t.active_material_count }} / 5 份有效材料</span>
+        </div>
+        <h3><RouterLink :to="'/topics/' + t.id">{{ t.title }}</RouterLink></h3>
+        <p v-if="t.description" class="read-content">{{ t.description }}</p>
+        <p class="meta">最近分析 · {{ t.latest_analysis_at ? localMinute(t.latest_analysis_at) : '尚无分析记录' }}</p>
+        <div class="card-actions">
+          <RouterLink class="button" :to="'/topics/' + t.id">打开主题</RouterLink>
+          <button :disabled="busy" @click="edit(t)">编辑主题</button>
+          <button class="quiet delete" :disabled="busy" @click="remove(t)">删除</button>
+        </div>
+      </article>
+    </div>
+    <div v-else-if="!error" class="paper empty">
+      <h2>{{ query.trim() ? '没有匹配的决策主题' : '还没有决策主题' }}</h2>
+      <p>{{ query.trim() ? '试试其他关键词。' : '创建主题后，可添加会议纪要和其他材料。' }}</p>
+    </div>
+  </section>
   <AppDialog
     v-if="open"
     compact

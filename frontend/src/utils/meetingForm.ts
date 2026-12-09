@@ -77,3 +77,4 @@ export function serverFieldErrors(data: unknown): FieldErrors {
   }
   return errors
 }
+export const meetingModelLabel = (name: string | null | undefined) => name === 'mock' ? '模拟模型' : name

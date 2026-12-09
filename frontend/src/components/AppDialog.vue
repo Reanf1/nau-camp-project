@@ -23,12 +23,9 @@ function backdropClick(event: MouseEvent) {
       <header class="dialog-head"><h2 :id="headingId">{{ title }}</h2>
         <button type="button" class="icon-button" aria-label="关闭" :disabled="closeDisabled" @click="emit('cancel')">×</button>
       </header>
-      <slot v-if="drawer" />
-      <template v-else>
-        <div class="dialog-body"><slot /></div>
-        <slot name="feedback" />
-        <footer v-if="$slots.actions" class="dialog-actions"><slot name="actions" /></footer>
-      </template>
+      <div class="dialog-body"><slot /></div>
+      <slot name="feedback" />
+      <footer v-if="$slots.actions" class="dialog-actions"><slot name="actions" /></footer>
     </dialog>
   </Teleport>
 </template>

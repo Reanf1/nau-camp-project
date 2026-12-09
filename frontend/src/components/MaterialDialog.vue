@@ -13,11 +13,12 @@ import AppDialog from './AppDialog.vue'
 import AppSelect from './AppSelect.vue'
 
 type Mode = 'paste' | 'upload' | 'minutes'
-const props = defineProps<{ topicId: number; material?: MaterialOut; reupload?: boolean }>()
+const props = defineProps<{ topicId: number; materials: MaterialOut[]; material?: MaterialOut; reupload?: boolean }>()
 const emit = defineEmits<{ close: []; saved: [material: MaterialOut]; reloaded: [material: MaterialOut] }>()
 const caps = inject(capabilitiesKey),
   original = props.material
 const baseline = ref(original)
+const fileInput = ref<HTMLInputElement>()
 const conflict = ref(false)
 const comparison = ref<RevisionOut>()
 const mode = ref<Mode>(props.reupload ? 'upload' : 'paste'),
@@ -140,6 +141,8 @@ async function save() {
       if (!mid.value) throw new Error('请先选择一场已有纪要的会议。')
       const minutes = await getMinutes(mid.value)
       if (minutes.status !== 'saved') throw new Error('该会议的纪要尚未保存，请稍后重试。')
+      if (props.materials.some(m => m.source_minutes_id === minutes.id))
+        throw new Error('该会议纪要已在本主题材料中，请直接在列表中编辑或同步。')
       result = await createMaterial(props.topicId, {
         source_format: 'minutes',
         source_minutes_id: minutes.id,
@@ -217,12 +220,14 @@ async function save() {
         />
         <small v-if="loadedMeetings && !meetings.length">暂无已保存纪要的会议。</small></label
       >
-      <label v-else-if="mode === 'upload'"
-        >选择文档<input type="file" accept=".txt,.md,.docx,.xlsx,.pdf" @change="pick" /><small
-          >支持 TXT、Markdown、Word、Excel 和文字型 PDF，每份最多 {{ limit }} MiB。</small
-        >
-        <small v-if="file">已选文档 · {{ file.name }}</small></label
-      >
+      <div v-else-if="mode === 'upload'" class="material-upload">
+        <input ref="fileInput" hidden type="file" accept=".txt,.md,.docx,.xlsx,.pdf" @change="pick" />
+        <button type="button" :disabled="busy || loading" @click="fileInput?.click()">
+          {{ file ? '重新选择文档' : '选择文档' }}
+        </button>
+        <small v-if="file">已选文档 · {{ file.name }}</small>
+        <small>支持 TXT、Markdown、Word、Excel 和文字型 PDF，每份最多 {{ limit }} MiB。</small>
+      </div>
       <label v-else
         >材料正文<textarea v-model="text" rows="8" :disabled="loadError" placeholder="粘贴或编辑材料原文" />
       </label>
@@ -247,3 +252,7 @@ async function save() {
     >
   </AppDialog>
 </template>
+<style scoped>
+.material-upload { margin-top: .75rem; }
+.material-upload small { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
+</style>

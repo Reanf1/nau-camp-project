@@ -51,7 +51,9 @@ def mock(question, docs):
                 quote=line,
             )
             candidates.append((sum(w in line for w in words), line, ref))
-            if any(w in line for w in ("待确认", "未提供", "尚缺", "缺少", "未确定", "待补充")):
+            # 只在缺口判断时排除零待确认的短语，同句其他缺口和原文引用均保留。
+            gap_text = re.sub(r"(?:(?<!\d)[0０零]\s*项|无|没有)\s*待确认", " ", line)
+            if any(w in gap_text for w in ("待确认", "未提供", "尚缺", "缺少", "未确定", "待补充")):
                 if line not in gaps:
                     gaps.append(line)
             field = re.fullmatch(r"(.{1,40}?)(?:[：:]|为|是|=|(?=\d))\s*(.+?)[。；;！!]*", line)

@@ -68,7 +68,7 @@ async function speak() {
 onBeforeUnmount(stop)
 </script>
 <template>
-  <article class="paper editor-section decision-result">
+  <article class="paper editor-section decision-result topic-flow">
     <p class="meta">分析时间 · {{ localMinute(answer.created_at) }}</p>
     <h2>{{ answer.question_text }}</h2>
     <div class="badges">
@@ -77,7 +77,7 @@ onBeforeUnmount(stop)
     <p v-if="answer.judgment_status === 'insufficient_evidence'" class="notice amber">
       依据不足 · 建议补充材料或人工复核
     </p>
-    <p v-else class="tag">依据充分</p>
+    <div v-else class="badges"><span class="tag">依据充分</span></div>
     <div class="toolbar-actions">
       <button :disabled="!caps?.tts.available || reading === 'loading'" @click="speak">
         {{ { idle: '语音朗读', loading: '正在准备朗读…', playing: '暂停朗读', paused: '继续朗读' }[reading] }}
@@ -92,7 +92,7 @@ onBeforeUnmount(stop)
         <li v-for="(w, i) in result.unverified_warnings" :key="i">{{ w }}</li>
       </ul>
     </details>
-    <section>
+    <section class="topic-flow">
       <h3>综合判断与建议下一步</h3>
       <span class="tag">推断</span>
       <p>{{ result.judgment.summary }}</p>

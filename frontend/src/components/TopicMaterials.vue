@@ -33,16 +33,16 @@ async function reload() {
 }
 async function change(m: MaterialOut, archive = false) {
   if (busy.value || (!archive && conflictId.value === m.id)) return
-  if (
-    archive &&
-    (await ask({
+  if ((await ask(archive ? {
       title: '归档「' + m.title + '」？',
       message: '归档后，新分析将排除这份材料。历史分析仍可回查当时的版本。',
       accept: '确认归档',
       danger: true
-    })) !== 'accept'
-  )
-    return
+    } : {
+      title: '同步最新会议纪要？',
+      message: '同步后将生成新版本并替换当前材料正文。如曾手动编辑过正文，旧版本仍保留在历史分析出处中。',
+      accept: '确认同步'
+    })) !== 'accept') return
   busy.value = true
   error.value = ''
   try {
@@ -87,11 +87,11 @@ async function change(m: MaterialOut, archive = false) {
         <div class="toolbar-actions">
           <button @click="emit('view', m)">查看原文</button
           ><button :disabled="busy" @click="form = { material: m }">编辑</button
-          ><button :disabled="busy" @click="form = { material: m, reupload: true }">重新上传</button
+          ><button v-if="m.source_minutes_id == null" :disabled="busy" @click="form = { material: m, reupload: true }">重新上传</button
           ><button class="quiet delete" :disabled="busy" @click="change(m, true)">归档</button>
         </div>
       </article>
     </div>
-    <MaterialDialog v-if="form" :topic-id="topicId" v-bind="form" @saved="saved" @reloaded="emit('update', $event)" @close="form = undefined" />
+    <MaterialDialog v-if="form" :topic-id="topicId" :materials="materials" v-bind="form" @saved="saved" @reloaded="emit('update', $event)" @close="form = undefined" />
   </section>
 </template>

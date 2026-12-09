@@ -10,7 +10,7 @@ import { speechLabels } from '../utils/audio'
 import { errorText } from '../api/client'
 import type { Meeting } from '../types/stage1'
 import MeetingDialog from '../components/MeetingDialog.vue'
-import { localMinute, meetingTime } from '../utils/meetingForm'
+import { localMinute, meetingModelLabel, meetingTime } from '../utils/meetingForm'
 import { ask } from '../utils/decisions'
 import { useDraftGuard } from '../utils/draftGuard'
 
@@ -52,10 +52,10 @@ onMounted(() => {
 onBeforeUnmount(() => { ++sequence; window.clearTimeout(debounce) })
 function openCreate() { editing.value = undefined; creating.value = true }
 function closeDialog() { creating.value = false; editing.value = undefined }
-async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate') {
+async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate', taskId?: number) {
   closeDialog()
   if (next === 'close') await refresh()
-  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: next === 'generate' ? { generate: '1' } : {} })
+  else await router.push({ name: 'workbench', params: { id: meeting.id }, query: taskId ? { task: String(taskId) } : {} })
 }
 useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog.value?.dirty)),
   computed(() => Boolean(dialog.value?.busy)), () => dialog.value?.save() ?? Promise.resolve(true))
@@ -92,7 +92,7 @@ async function remove(meeting: Meeting) {
     <div v-else class="meeting-grid">
       <article v-for="meeting in meetings" :key="meeting.id" class="paper meeting-card">
         <div class="section-head"><span class="meta">{{ meetingTime(meeting) }}</span>
-          <span class="tag">{{ meeting.model_name || '尚无模型记录' }}</span></div>
+          <span class="tag">{{ meetingModelLabel(meeting.model_name) || '尚无模型记录' }}</span></div>
         <h3><RouterLink :to="'/meetings/' + meeting.id">{{ meeting.title || '未命名会议' }}</RouterLink></h3>
         <p class="meta">参会人 · {{ meeting.participants.join('、') || '未提及' }}</p>
         <p class="meta">最后修改时间 · {{ localMinute(meeting.updated_at) }}</p>

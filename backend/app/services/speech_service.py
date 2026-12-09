@@ -17,7 +17,7 @@ from app.models.projects import BackgroundTask, SpeechJob
 from app.schemas.projects import BackgroundTaskOut, SpeechOut
 from .materials import topic
 from .audio_file import check_audio
-from .background import new_task
+from .background import detail as task_detail, new_task
 from . import asr_client
 from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document, confirm_job
 
@@ -116,10 +116,10 @@ def upload(db, config, mid, rid, name, blob, duration, queue=None, *, topic_id=N
 def replay_upload(session, job, queue):
     if queue is None:
         return job
-    record = session.scalar(select(BackgroundTask).filter_by(speech_job_id=job.id)
-                            .order_by(BackgroundTask.id.desc()).limit(1))
-    if record:
-        return BackgroundTaskOut.model_validate(record)
+    task_id = session.scalar(select(BackgroundTask.id).filter_by(speech_job_id=job.id)
+                             .order_by(BackgroundTask.id.desc()).limit(1))
+    if task_id:
+        return task_detail(session, task_id, BackgroundTaskOut)
     if job.status == "transcribing":
         raise AppError(409, 40902, "正在转写")
     cached = new_task(session, "speech_transcribe", "录音转写 · " + job.original_name,
@@ -129,7 +129,7 @@ def replay_upload(session, job, queue):
         record.status, record.error_message, record.progress_text = "failed", job.error_message, "处理失败"
         record.result, record.progress_current = None, 0
         session.flush()
-        return BackgroundTaskOut.model_validate(record)
+        return task_detail(session, record.id, BackgroundTaskOut)
     return cached
 
 

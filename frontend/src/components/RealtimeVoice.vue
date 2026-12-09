@@ -2,13 +2,13 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import { realtimeUrl } from '../api/stage3'
 import type { ClientVoiceEvent, DecisionAnswerOut, ServerVoiceEvent, TurnMode } from '../types/stage3'
-import { capabilitiesKey, topicError } from '../utils/topic'
+import { canAnalyze, capabilitiesKey, topicError } from '../utils/topic'
 import { useDraftGuard } from '../utils/draftGuard'
 import { pcmBase64, quietFrame, VoicePlayback } from '../utils/voiceAudio'
 import { useVoiceInput } from '../utils/voiceInput'
 import AppSelect from './AppSelect.vue'
 
-const props = defineProps<{ topicId: number }>()
+const props = withDefaults(defineProps<{ topicId: number; count?: number }>(), { count: 0 })
 const emit = defineEmits<{ answer: [value: DecisionAnswerOut] }>()
 const caps = inject(capabilitiesKey),
   expanded = ref(false),
@@ -68,6 +68,7 @@ const microphone = useVoiceInput({
 })
 const { micReady, acquiring, recording, committing } = microphone
 const settingsLocked = computed(() => configuring.value || audioStarted.value || recording.value || committing.value)
+const canConnect = computed(() => canAnalyze(props.count) && !!caps?.value?.realtime_voice.available)
 function log(text: string) {
   if (events.value.at(-1) !== text) events.value = [...events.value.slice(-7), text]
 }
@@ -252,7 +253,7 @@ function disconnect() {
   status.value = '未连接'
 }
 function connect() {
-  if (connected.value) return
+  if (connected.value || !canConnect.value) return
   error.value = ''
   micHint.value = ''
   captions.value = []
@@ -306,19 +307,18 @@ function sendText() {
 }
 function toggle() {
   expanded.value = !expanded.value
-  if (!expanded.value) disconnect()
 }
 onBeforeUnmount(disconnect)
 </script>
 <template>
   <section class="paper editor-section">
     <div class="section-head">
-      <h2>实时语音对话</h2>
+      <div class="badges"><h2>实时语音对话</h2><span v-if="connected && !expanded" class="tag" role="status">{{ status }}</span></div>
       <button :aria-expanded="expanded" @click="toggle">{{ expanded ? '收起对话' : '展开对话' }}</button>
     </div>
-    <div v-if="expanded">
+    <div v-show="expanded">
       <p class="meta" role="status">{{ status }}</p>
-      <div class="form-grid">
+      <div class="form-grid voice-settings">
         <label
           >轮次判断<AppSelect
             v-model="mode"
@@ -332,8 +332,8 @@ onBeforeUnmount(disconnect)
         /></label>
       </div>
       <p v-if="audioStarted" class="meta">已开始传送录音。如需更改判停方式或静音时长，请结束会话后重新连接。</p>
-      <div class="toolbar-actions">
-        <button v-if="!connected" class="primary" :disabled="!caps?.realtime_voice.available" @click="connect">
+      <div class="toolbar-actions voice-actions">
+        <button v-if="!connected" class="primary" :disabled="!canConnect" @click="connect">
           连接实时语音
         </button>
         <button v-else @click="disconnect">结束会话</button
@@ -346,12 +346,14 @@ onBeforeUnmount(disconnect)
         </button>
       </div>
       <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-      <p v-if="!caps?.realtime_voice.available" class="meta">实时语音服务暂不可用，可使用其他提问方式。</p>
+      <p v-if="!connected && !canAnalyze(count)" class="meta">添加至少 3 份材料即可开启实时语音分析。</p>
+      <p v-else-if="!caps?.realtime_voice.available" class="meta">实时语音服务暂不可用，可使用其他提问方式。</p>
       <p v-if="!error && (micHint || !micAvailable)" class="notice amber">{{ micHint || fallback }}</p>
-      <template v-if="ready"
-        ><label>在实时会话中打字<input v-model="typed" @keydown.enter.prevent="sendText" /></label
-        ><button :disabled="!typed.trim()" @click="sendText">发送文字</button></template
-      >
+      <form v-if="ready" class="voice-message" @submit.prevent="sendText">
+        <label for="voice-text">在实时会话中打字</label>
+        <input id="voice-text" v-model="typed" />
+        <button type="submit" :disabled="!typed.trim()">发送文字</button>
+      </form>
       <div v-if="captions.length" class="topic-scroll voice-captions" aria-label="实时字幕">
         <p v-for="(c, i) in captions" :key="i">
           <strong>{{ c.role }}：</strong>{{ c.text }}

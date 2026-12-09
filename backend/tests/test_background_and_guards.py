@@ -13,7 +13,7 @@ from app.core.errors import AppError
 from app.main import create_app
 from app.models.projects import BackgroundTask
 from app.services import asr_client, llm_client
-from conftest import API, BASE, PROJECTS, apply, choice, create, data, err, gen, project, round_of, uid
+from conftest import API, BASE, METADATA, PROJECTS, apply, choice, create, data, err, gen, project, round_of, uid
 
 TASKS = API + "/background-tasks"
 
@@ -168,6 +168,47 @@ def test_audio_validation_and_async_retry(client, config, monkeypatch):
     retry = data(client.post(f"{API}/speech/jobs/{task['speech_job_id']}:transcribe?background=true"))
     assert wait_result(client, retry)["result"]["status"] == "pending_review"
     err(client.post(base + "/minutes:generate?background=true"), 409, 40905)
+
+
+@pytest.mark.parametrize("bind_to", ["new_meeting", "existing_document"])
+def test_draft_audio_queue_links_all_attempts_to_meeting(client, bind_to):
+    def upload(endpoint):
+        return data(client.post(endpoint, params={"background": True}, data={"request_id": uid()},
+                                files={"file": ("录音.wav", wav_file())}))
+
+    draft = upload(API + "/speech/transcribe")
+    job_id = draft["speech_job_id"]
+    finished = wait_result(client, draft)
+    assert finished["meeting_id"] is None and finished["title"] == "录音转写 · 录音.wav"
+    # 同一份录音可以有多次任务记录，其他草稿即使用同一文件名也不能被认领。
+    second = data(client.post(f"{API}/speech/jobs/{job_id}:transcribe?background=true"))
+    other = upload(API + "/speech/transcribe")
+    wait_result(client, other)
+    title = "仪器复核交接"
+    body = {"raw_text": finished["result"]["raw_text"], "speech_job_id": job_id}
+    if bind_to == "new_meeting":
+        mid = data(client.post(BASE, json={**METADATA, "title": title, **body}))["id"]
+    else:
+        mid = create(client, "仪器已校准。", title=title)["id"]
+        data(client.post(f"{BASE}/{mid}/documents", json=body))
+    job = data(client.get(f"{API}/speech/jobs/{job_id}"))
+    assert (job["meeting_id"], job["status"]) == (mid, "confirmed")
+    with client.app.state.db.read() as session:
+        assert all(session.get(BackgroundTask, t["id"]).meeting_id == mid for t in (draft, second))
+
+    direct = upload(f"{BASE}/{mid}/audio")
+    assert (direct["meeting_id"], direct["title"]) == (mid, "录音转写 · " + title)
+    wait_result(client, direct)
+    # 模拟升级前已认领但任务外键为空的数据，读取列表与详情也应立即获得有效目标。
+    with client.app.state.db.write() as session:
+        session.get(BackgroundTask, second["id"]).meeting_id = None
+    data(client.patch(f"{BASE}/{mid}", json={"title": title + "复盘"}))
+    rows = {t["id"]: t for t in data(client.get(TASKS))["tasks"]}
+    for task in (draft, second, direct):
+        detail = data(client.get(f"{TASKS}/{task['id']}"))
+        for view in (rows[task["id"]], detail):
+            assert (view["meeting_id"], view["title"]) == (mid, "录音转写 · 仪器复核交接复盘")
+    assert rows[other["id"]]["meeting_id"] is None and rows[other["id"]]["title"] == other["title"]
 
 
 def test_container_headers_and_long_recording(client):
