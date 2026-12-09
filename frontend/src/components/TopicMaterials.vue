@@ -74,7 +74,7 @@ async function change(m: MaterialOut, archive = false) {
       <button v-if="conflictId" :disabled="busy" @click="reload">读取最新版本</button>
     </p>
     <div class="topic-scroll">
-      <article v-for="m in materials" :key="m.id" class="entry">
+      <article v-for="m in materials" :key="m.id" class="entry material-card" :class="'material-' + m.kind">
         <div class="badges">
           <span class="tag">{{ kindLabels[m.kind] }}</span
           ><span class="meta">{{ formatLabels[m.source_format] }} · 第 {{ m.current_version }} 版</span>

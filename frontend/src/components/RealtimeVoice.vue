@@ -316,7 +316,7 @@ onBeforeUnmount(disconnect)
       <div class="badges"><h2>实时语音对话</h2><span v-if="connected && !expanded" class="tag" role="status">{{ status }}</span></div>
       <button :aria-expanded="expanded" @click="toggle">{{ expanded ? '收起对话' : '展开对话' }}</button>
     </div>
-    <div v-show="expanded">
+    <div v-show="expanded" class="voice-body">
       <p class="meta" role="status">{{ status }}</p>
       <div class="form-grid voice-settings">
         <label

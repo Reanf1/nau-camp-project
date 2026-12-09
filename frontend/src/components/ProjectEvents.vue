@@ -5,6 +5,10 @@ import ProjectFieldDiff from './ProjectFieldDiff.vue'
 import ProjectSources from './ProjectSources.vue'
 
 defineProps<{ events: EventOut[] }>()
+function eventStyle(event: EventOut) {
+  if (!event.active || /^(delete|remove|withdraw)_/.test(event.action)) return 'event-withdrawn'
+  return /^(create|add)_/.test(event.action) ? 'event-created' : 'event-updated'
+}
 const actions: Record<EventOut['action'], string> = { create_task: '新增任务', update_task: '修改任务', delete_task: '删除任务',
   create_conclusion: '新增结论', update_conclusion: '修改结论', delete_conclusion: '删除结论',
   keep_stale_item: '确认保留旧条目', withdraw_stale_item: '撤回过时条目',
@@ -12,7 +16,7 @@ const actions: Record<EventOut['action'], string> = { create_task: '新增任务
 </script>
 <template>
   <div v-if="events.length" class="project-event-list">
-    <article v-for="event in events" :key="event.id" class="project-event">
+    <article v-for="event in events" :key="event.id" class="project-event" :class="eventStyle(event)">
       <div class="section-head"><strong>{{ actions[event.action] }} · {{ [event.target_code, event.target_title].filter(Boolean).join(' · ') }}</strong>
         <span v-if="!event.active" class="tag amber">已撤回</span>
         <span v-if="event.target_type === 'task' && event.source_item_type === 'conclusion'" class="tag">由结论推进</span></div>

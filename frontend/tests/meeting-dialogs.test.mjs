@@ -549,17 +549,26 @@ test('项目历史事件独立成卡，撤回项展开字段差异，区分系�
   const html = await render('ProjectEvents', () => {}, { events: [
     { ...change, id: 1, action: 'remove_meeting', source_kind: 'manual' },
     { ...change, id: 2, action: 'delete_meeting', source_kind: 'system' },
+    { ...event, id: 3, action: 'create_task' },
+    { ...event, id: 4, action: 'keep_stale_item' },
+    { ...event, id: 5, action: 'create_task', active: false },
   ] })
-  const cards = html.split('<article class="project-event">').slice(1)
-  assert.equal(cards.length, 2)
-  for (const card of cards) {
+  const cards = [...html.matchAll(/<article class="([^"]*)">([\s\S]*?)<\/article>/g)].map(([, classes, content]) => {
+    const names = classes.split(' ')
+    assert.ok(names.includes('project-event'))
+    return { tone: names.find(name => name.startsWith('event-')), content }
+  })
+  assert.deepEqual(cards.map(card => card.tone), [
+    'event-withdrawn', 'event-withdrawn', 'event-created', 'event-updated', 'event-withdrawn'
+  ])
+  for (const { content: card } of cards.slice(0, 2)) {
     assert.match(card, /已恢复[\s\S]*任务状态[\s\S]*已完成<\/span> → 未开始/)
     assert.match(card, /结论 C-015[\s\S]*结论内容[\s\S]*凌晨两点切换<\/span> → 已删除/)
     assert.match(card, /来源会议已删除（站点交接）/)
     assert.doesNotMatch(card, /条目状态|已回滚|href="\/meetings\/2"/)
   }
-  assert.match(cards[0], /项目内修改/)
-  assert.match(cards[1], /随会议删除自动撤回/); assert.doesNotMatch(cards[1], /项目内修改/)
+  assert.match(cards[0].content, /项目内修改/)
+  assert.match(cards[1].content, /随会议删除自动撤回/); assert.doesNotMatch(cards[1].content, /项目内修改/)
   assert.doesNotMatch(html, /<ol\b|project-timeline/)
 })
 

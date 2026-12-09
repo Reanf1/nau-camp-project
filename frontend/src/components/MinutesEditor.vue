@@ -126,7 +126,8 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
         </div>
       </div>
       <p v-if="!group.rows.length" class="meta">暂无{{ group.title === '行动项清单' ? '行动项' : group.title }}</p>
-      <article v-for="(row, index) in group.rows" :key="row.id" class="entry" :class="{ 'active-entry': active?.target === row.id }">
+      <article v-for="(row, index) in group.rows" :key="row.id" class="entry"
+        :class="[group.key === 'pending_items' ? 'entry-pending' : row.item_type === 'action_item' ? 'entry-task' : 'entry-conclusion', { 'active-entry': active?.target === row.id }]">
         <div class="section-head">
           <div class="badges">
             <span :class="group.key === 'pending_items' ? ['tag', 'pending-' + row.item_type] : 'entry-label'">{{ itemLabel(row) }} {{ index + 1 }}</span>

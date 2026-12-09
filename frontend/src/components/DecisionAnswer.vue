@@ -117,7 +117,7 @@ onBeforeUnmount(stop)
     <section>
       <h3>冲突点</h3>
       <div class="topic-scroll">
-        <div v-for="(c, i) in result.conflicts" :key="i" class="entry">
+        <div v-for="(c, i) in result.conflicts" :key="i" class="entry entry-conflict">
           <h4>{{ c.topic }}</h4>
           <p>{{ c.summary }}</p>
           <div class="conflict-sides">

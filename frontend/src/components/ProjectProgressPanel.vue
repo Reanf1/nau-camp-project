@@ -40,12 +40,12 @@ onMounted(() => load())
           <RouterLink class="text-link" :to="'/meetings/' + m.id">{{ meetingTime(m) }} · {{ m.title }}</RouterLink></li></ol>
         <p v-else class="meta">截止本次会议前，该项目暂无更早的会议进展。</p>
         <h3>结论变化</h3><p v-if="!before.conclusions.length" class="meta">会前暂无结论。</p>
-        <article v-for="c in before.conclusions" :key="c.id" class="entry"><strong>{{ c.conclusion_code }} · {{ c.content || '结论内容未记录' }}</strong>
-          <p v-if="c.note">{{ c.note }}</p><details><summary>查看发展过程</summary><ProjectEvents :events="c.steps" /></details></article>
+        <article v-for="c in before.conclusions" :key="c.id" class="entry entry-conclusion"><strong>{{ c.conclusion_code }} · {{ c.content || '结论内容未记录' }}</strong>
+          <p v-if="c.note" class="read-content">{{ c.note }}</p><details class="item-history-panel"><summary>查看发展过程</summary><ProjectEvents :events="c.steps" /></details></article>
         <h3>任务变化</h3><p v-if="!groups.length" class="meta">会前暂无任务。</p>
-        <div v-for="group in groups" :key="group.label"><h4>{{ group.label }} <span class="count">{{ group.tasks.length }}</span></h4>
-          <article v-for="t in group.tasks" :key="t.id" class="entry"><strong>{{ t.task_code }} · {{ t.title || '任务名称未记录' }}</strong><TaskDetails :task="t" />
-            <details><summary>查看发展过程</summary><ProjectEvents :events="t.steps" /></details></article></div>
+        <div v-for="group in groups" :key="group.label" class="task-group"><h4>{{ group.label }} <span class="count">{{ group.tasks.length }}</span></h4>
+          <article v-for="t in group.tasks" :key="t.id" class="entry entry-task"><strong>{{ t.task_code }} · {{ t.title || '任务名称未记录' }}</strong><TaskDetails :task="t" />
+            <details class="item-history-panel"><summary>查看发展过程</summary><ProjectEvents :events="t.steps" /></details></article></div>
       </section>
       <section class="paper editor-section"><h2>本场会议带来的变化</h2>
         <p v-if="current.project_created_in_meeting" class="tag">本场会议新建了该项目</p><p v-else-if="current.meeting_linked" class="tag">本场会议关联了该项目</p>

@@ -43,7 +43,7 @@ body {
   margin: 0;
   font-family: var(--el-font-family);
   color: #173d33;
-  background: #e7ebe6;
+  background: #e3e8e2;
 }
 
 /* 深绿顶栏与象牙白纸面沿用训练营首页的配色。 */
@@ -57,10 +57,11 @@ body {
   --serif: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
 }
 h1, h2, h3, h4, p { margin: 0; }
-h1, h2, h3 { color: var(--ink); overflow-wrap: anywhere; }
+h1, h2, h3, h4 { color: var(--ink); overflow-wrap: anywhere; }
 h1 { font: 600 clamp(2.2rem, 4vw, 3.35rem)/1.22 var(--serif); }
-h2 { font: 600 1.45rem/1.4 var(--serif); }
-h3 { font: 600 1.25rem/1.5 var(--serif); }
+h2 { font: 650 1.22rem/1.4 var(--el-font-family); }
+h3 { font: 650 1.02rem/1.45 var(--el-font-family); }
+h4, .fields-heading { font: 600 .9rem/1.45 var(--el-font-family); color: #355447; }
 a { color: inherit; text-decoration: none; }
 button, .button, input, textarea { font: inherit; }
 button, .button {
@@ -76,6 +77,7 @@ button, .button {
   background: var(--paper);
   font-size: .875rem;
   line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
 }
 button:enabled:hover, .button:hover { background: #eaf0e5; border-color: var(--ink); }
@@ -119,7 +121,7 @@ button.app-select { display: flex; justify-content: space-between; height: 2.55r
 .select-list [aria-disabled="true"] { color: var(--muted); opacity: .65; cursor: default; }
 fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 label { display: block; font-size: .875rem; font-weight: 550; }
-label input, label .app-select { margin-top: .32rem; }
+label input, label textarea, label .app-select { margin-top: .38rem; }
 small { font: 400 .77rem var(--el-font-family); color: var(--muted); }
 .masthead { background: var(--ink); color: #f6f6de; border-bottom: 3px solid #a7bf6d; }
 .mast-inner, .workspace { width: min(1440px, 100%); padding-inline: clamp(1rem, 4.2vw, 4.5rem); margin: auto; }
@@ -164,9 +166,21 @@ nav a.router-link-active::after, nav a.selected::after {
 .search svg { display: block; flex: none; }
 .search input { min-height: 0; height: 100%; margin: 0; border: 0; background: transparent; font-weight: 400; width: 13rem; }
 .search input:focus { outline: none; box-shadow: none; }
-.paper { background: var(--paper); border: 1px solid var(--line); border-radius: 5px; }
+.paper { background: var(--paper); border: 1px solid #c2cec2; border-radius: 5px; box-shadow: 0 1px 4px rgb(7 62 50 / 6%); }
+/* 一级面板承载区块，独立事项使用白色卡片；展开的历史在浅色底上阅读。 */
+.entry, .project-event, .meeting-card, .audit-entry {
+  min-width: 0; padding: 1.15rem 1.3rem; border: 1px solid #bfcbbc; border-radius: 6px;
+  background: #fff; box-shadow: 0 2px 8px rgb(7 62 50 / 7%); overflow-wrap: anywhere;
+}
+.entry-conclusion, .material-minutes_snapshot { border-left: 4px solid #2e6b4f; }
+.entry-task, .material-requirement, .event-updated { border-left: 4px solid #356d7c; }
+.entry-pending, .entry-conflict, .material-schedule { border-left: 4px solid #c98a2c; }
+.material-document { border-left: 4px solid #778957; }
+.material-other { border-left: 4px solid #859489; }
+.event-created { border-left: 4px solid #2f7250; }
+.event-withdrawn { border-left: 4px solid #b55040; }
 .meeting-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: 1rem; }
-.meeting-card { padding: 1.3rem; display: flex; flex-direction: column; align-items: stretch; border-top: 3px solid #91a574; }
+.meeting-card { display: flex; flex-direction: column; align-items: stretch; }
 .meeting-card h3 { margin: 1rem 0 .6rem; }
 .meeting-card h3 a:hover { text-decoration: underline; }
 .meeting-card .meta { overflow-wrap: anywhere; }
@@ -202,8 +216,11 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .dialog-head { padding-bottom: .9rem; border-bottom: 1px solid var(--line); margin-bottom: 1.1rem; }
 .dialog-head h2 { min-width: 0; max-height: min(4.2em, 22dvh); overflow-y: auto; overflow-wrap: anywhere; }
 .dialog-head .icon-button { flex-shrink: 0; }
+.app-dialog fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.app-dialog fieldset > button { justify-self: start; }
+.app-dialog fieldset > .field-error { margin-top: -.65rem; }
+.app-dialog fieldset > :is(.meeting-time, .transcript-input, details, audio) { margin-block: 0; }
 .guidance-field { margin-top: 1rem; }
-.guidance-field textarea { margin-top: .35rem; }
 .dialog-message { line-height: 1.75; }
 .dialog-actions { justify-content: flex-end; margin-top: 1.3rem; }
 .meeting-time, .transcript-input { margin-top: 1rem; }
@@ -232,12 +249,10 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .draft-status.changed { color: #73520b; }
 .draft-status.changed i { background: #be8e23; }
 .work-grid { display: grid; grid-template-columns: minmax(0, 58fr) minmax(0, 42fr); gap: 1.1rem; align-items: start; }
-.editor-section, .transcript-pane { min-width: 0; padding: clamp(1rem, 2vw, 1.55rem); }
-.editor-section + .editor-section, .entry + .entry { border-top: 1px solid var(--line); }
+.editor-section, .transcript-pane { min-width: 0; padding: 1.4rem 1.5rem; }
+.editor > .editor-section + .editor-section { border-top: 1px solid var(--line); }
 .editor-section > textarea, .editor-section > .meta { margin-top: .7rem; }
-.entry {
-  margin-top: .7rem; padding: .85rem; background: #fffefa; border: 1px solid var(--line); border-radius: 4px;
-}
+.entry { margin-top: .85rem; }
 .active-entry, .summary-fallback { outline: 2px solid #c69632; outline-offset: -2px; }
 .summary-fallback:not(:has(> textarea)) { background: var(--source-wash); }
 .entry-actions { display: flex; align-items: center; gap: .2rem; flex-wrap: wrap; margin-left: auto; }
@@ -260,14 +275,13 @@ button.icon-button { min-width: 2.2rem; padding: .15rem; font-size: 1.45rem; bor
 .speaker-row label { flex: 1; min-width: 0; }
 .speaker-apply { margin-top: .85rem; padding-top: .65rem; border-top: 1px solid var(--line); }
 .meeting-field-title textarea { font-weight: 400; }
-.meeting-fields > label { margin-top: .8rem; }
 .meeting-fields .field-error { display: block; margin-top: .25rem; }
 [aria-invalid="true"] { border: 2px solid #a53b32; background: #fff6f2; }
 .editor textarea[aria-invalid="true"] { background: #fffefa; }
 :is(input, textarea, button)[aria-invalid="true"]:focus {
   outline: none; border-color: #a53b32; box-shadow: 0 0 0 2px rgb(165 59 50 / 18%);
 }
-.entry + .entry { margin-top: .8rem; }
+.entry + .entry { margin-top: 1.15rem; }
 .entry .section-head { margin-bottom: .4rem; }
 .entry-label, .speaker { font-weight: 650; }
 .action-fields { display: grid; grid-template-columns: 1fr; gap: .75rem; margin-top: .65rem; }
@@ -294,10 +308,8 @@ button.source-chip[aria-pressed="true"], button.source-chip[aria-pressed="true"]
 .picking .segment { cursor: pointer; }
 .picking .segment:hover, .picking .segment:focus { background: #e6eddf; }
 mark { background: var(--source-highlight); color: #382b0e; }
-.audit-history { display: grid; gap: .85rem; }
-.audit-entry { padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .4rem; background: #fffefa; }
+.audit-history { display: grid; gap: 1.05rem; }
 .audit-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .7rem; }
-.audit-heading .tag { font-weight: 650; }
 .audit-heading time { font-variant-numeric: tabular-nums; }
 .audit-heading > span { margin-left: auto; }
 .audit-entry > .meta { margin-top: .5rem; }
@@ -307,6 +319,8 @@ mark { background: var(--source-highlight); color: #382b0e; }
 .audit-groups ul { margin: 0; padding-left: 1.35rem; line-height: 1.5; white-space: pre-wrap; }
 .audit-groups li + li { margin-top: .16rem; }
 @media (max-width: 880px) {
+  /* 窗口变窄时，正在退出的桌面菜单不能用旧坐标撑宽页面。 */
+  .el-dropdown__popper.el-zoom-in-top-leave-active { display: none; }
   .mast-inner { gap: 1rem; flex-wrap: wrap; padding-top: .75rem; }
   .mast-inner nav { order: 1; width: 100%; height: 2.75rem; }
   .work-toolbar, .work-heading { align-items: flex-start; flex-direction: column; }
@@ -333,9 +347,10 @@ mark { background: var(--source-highlight); color: #382b0e; }
 .work-tabs button[aria-pressed="true"] { color: var(--ink); font-weight: 650; border-color: var(--ink); background: var(--paper); }
 .sync-strip { margin: .7rem 0; border-left: 3px solid #91a574; padding: .5rem .8rem; background: #edf1e6; line-height: 1.65; }
 .sync-strip a, .text-link { color: var(--ink); text-decoration: underline; text-underline-offset: .18em; }
-.panel-stack { display: grid; gap: 1rem; }
+.panel-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.2rem; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-block: .65rem; }
-.allocation-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.allocation-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem 1rem; }
+.allocation-start { margin-top: .95rem; padding-top: .95rem; border-top: 1px dashed #cdd7cb; }
 label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .check input { width: 1rem; height: 1rem; min-height: 0; margin: 0; flex-shrink: 0; accent-color: var(--ink); }
 .meeting-tabs { margin-bottom: 0; }
@@ -347,34 +362,60 @@ label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight
   .project-work-grid .segment-list { max-height: min(65dvh, max(7rem, calc(100dvh - 9rem))); }
 }
 .audio-draft audio, .editor-section audio { width: 100%; margin: .8rem 0; }
-.audio-draft fieldset > :is(.toolbar-actions, details, label), .transcript-input .parsed-text,
-.editor-section fieldset > :is(button, label, .toolbar-actions, details), .meeting-fields fieldset > label { margin-top: .8rem; }
+.transcript-input .parsed-text, .entry + button { margin-top: .85rem; }
 .project-picker .app-select { width: min(100%, 20rem); }
 details { margin-block: .75rem; }
 summary { cursor: pointer; color: var(--ink); font-weight: 550; }
 details > .check { display: flex; margin: .45rem 0; }
 .diff-list { margin: .6rem 0; }
-.diff-list > div { display: grid; grid-template-columns: minmax(5rem, 8rem) minmax(0, 1fr); gap: .6rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
+.diff-list > div { display: grid; grid-template-columns: min(30%, 8rem) minmax(0, 1fr); gap: .6rem; padding: .5rem 0; border-bottom: 1px solid var(--line); }
 .diff-list dt { color: var(--muted); }
 .diff-list dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .meeting-card .badges, .entry > .toolbar-actions { margin-top: .65rem; }
 
 /* 项目条目的标题与字段按同一层级排列，较长会议名允许在卡片内换行。 */
-.item-fields { display: grid; gap: .65rem; }
+.item-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+.app-dialog .item-fields, .app-dialog .item-fields .form-grid { gap: 1rem; }
 .item-fields .form-grid { margin-block: 0; }
-.fields-heading, .editor-section > h3, .editor-section > div > h3 { margin-top: 1rem; }
+.editor-section > h3, .editor-section > div > h3 { margin-top: 1rem; }
+.fields-heading { margin: 1.05rem 0 .65rem; padding-top: .85rem; border-top: 1px solid #d6dfd3; }
 .item-link { display: block; width: fit-content; max-width: 100%; height: auto; text-align: left; border: 0;
   padding: .35rem 0; color: var(--ink); background: transparent; font-weight: 650; overflow-wrap: anywhere; }
 .item-link:hover { text-decoration: underline; }
-.history-hint { display: inline-block; margin-inline-start: .35rem; color: var(--muted); font-size: .8rem; font-weight: 400; }
+.overview-panels > section > :is(h2, .section-head) { margin-bottom: .9rem; }
+.overview-group, .task-group { margin-top: 1rem; }
+.editor-section > h2 + .tag { margin-top: .75rem; }
+.overview-list .item-link { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .7rem;
+  width: 100%; padding: .68rem .8rem; border-bottom: 1px solid #e2e8e0; border-radius: 4px; line-height: 1.6; }
+.overview-list .item-link:last-child { border-bottom-color: transparent; }
+.overview-list .item-link:hover { background: #eef3e8; text-decoration: none; }
+.code-badge { padding: .12rem .38rem; color: #355447; background: #eaf0e5; border-radius: 3px; font: 600 .78rem/1.5 ui-monospace, monospace; }
+.overview-text, .item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.project-item > * + * { display: block; margin-block: .85rem 0; }
+.project-item > .action-meta { display: flex; }
+.project-item .item-link { display: flex; align-items: baseline; gap: .55rem; min-width: 0; font-size: 1rem; }
+.history-hint { flex: none; color: var(--muted); font-size: .8rem; font-weight: 400; }
+.item-history-panel { margin-top: .95rem; padding: 1rem 1.15rem; background: #f1f5ec; border: 1px solid #d2ddd0; border-radius: 6px; }
+.item-history-panel > h4 { margin-bottom: .75rem; }
 .project-timeline { list-style: none; padding: 0; }
 .project-timeline > li { padding-block: .45rem; overflow-wrap: anywhere; }
-.project-event-list { display: grid; gap: .8rem; margin-block: .65rem; }
-.project-event { min-width: 0; padding: .85rem 1rem; border: 1px solid var(--line); border-radius: 4px; background: #fffefa; overflow-wrap: anywhere; }
+.project-timeline > li + li { border-top: 1px solid #e2e8e0; }
+.project-event-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.05rem; margin-top: .75rem; }
+.project-event > .section-head + :is(.meta, .field-error) { margin-top: .45rem; }
+.project-event .diff-list { margin: .75rem 0 0; border-top: 1px solid #d7dfd4; }
+.project-event > .source-chips { margin-top: .8rem; }
+.material-card h3 { margin: .55rem 0 .35rem; }
+.material-card > .toolbar-actions { margin-top: .85rem; }
+.material-card + .material-card { margin-top: 1rem; }
 .affected-items { margin: .55rem 0 0 .6rem; padding-left: 1.1rem; }
 .affected-items li + li { margin-top: .35rem; }
 
 .queue-count { padding: .08rem .4rem; border-radius: 1rem; background: #ffdc83; color: var(--ink); }
-.queue-event + .queue-event { margin-top: .7rem; }
+.queue-event + .queue-event { margin-top: 1.05rem; }
+.queue-event .item-link { overflow: hidden; text-overflow: ellipsis; }
 .stale-items > article + article, .date-warnings > article + article { border-top: 1px solid var(--line); }
 .stale-items > article, .date-warnings > article { padding-block: .65rem; }
+@media (max-width: 550px) {
+  .editor-section, .transcript-pane { padding: 1.15rem 1rem; }
+  .entry, .project-event, .meeting-card, .audit-entry, .item-history-panel { padding: 1rem; }
+}

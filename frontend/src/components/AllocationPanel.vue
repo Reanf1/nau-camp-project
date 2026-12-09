@@ -279,14 +279,14 @@ defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed((
     <p v-else-if="message && !projectIssue" class="notice success" role="status">{{ message }}</p>
     <fieldset v-if="data" ref="form" :disabled="busy">
       <p v-if="!data.allocations.length" class="meta">当前纪要还没有可归属的正式结论或行动项。</p>
-      <article v-for="row in data.allocations" :key="row.minutes_item_id" class="entry">
+      <article v-for="row in data.allocations" :key="row.minutes_item_id" class="entry" :class="row.item_type === 'action_item' ? 'entry-task' : 'entry-conclusion'">
         <div class="section-head"><span class="tag">{{ row.item_type === 'action_item' ? '行动项' : '已确定结论' }}</span>
           <span v-if="suggested.has(row.minutes_item_id)" class="tag amber">已填入 AI 建议</span></div>
         <p class="read-content">{{ row.content }}</p>
         <ActionItemMeta v-if="row.item_type === 'action_item'" :item="{ ...row, status: row.item_status, due_time_display: row.due_time_display || row.due_date || row.due_date_raw }" />
         <ProjectSources :refs="row.source_refs" :meeting-id="meetingId" inline />
         <template v-for="draft in [choices[row.minutes_item_id]]" :key="row.minutes_item_id">
-          <div class="form-grid allocation-fields">
+          <div class="form-grid allocation-fields allocation-start">
             <label>归属决定<AppSelect label="归属决定" :model-value="draft.decision" :options="decisions" @update:model-value="changeDecision(row, $event)" /></label>
             <label v-if="draft.decision !== 'unassign'" :data-project-for="row.minutes_item_id">
               <template v-if="draft.decision === 'assign_new' && draft.newProject">新项目名称<input v-model="draft.newProject.name" required maxlength="255"
@@ -306,7 +306,7 @@ defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed((
             </div>
             <p v-if="linkedCode(row, draft)" class="meta">当前关联：{{ linkedCode(row, draft) }}</p>
             <template v-if="!isUpdate(draft.action) || draft.targetId">
-              <h3 class="fields-heading">{{ itemKind(draft.action) === 'task' ? '任务详情' : '结论详情' }}</h3><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.action)" />
+              <h4 class="fields-heading">{{ itemKind(draft.action) === 'task' ? '任务详情' : '结论详情' }}</h4><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.action)" />
             </template>
           </template>
         </template>

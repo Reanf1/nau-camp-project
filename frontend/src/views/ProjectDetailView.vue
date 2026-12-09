@@ -110,28 +110,31 @@ async function removeMeeting(meeting: ProjectMeeting) {
       <div class="toolbar-actions"><button @click="editingProject = true">编辑项目</button><button class="quiet delete" :disabled="busy" @click="removeProject">删除项目</button></div></header>
     <StaleItems :items="project.stale_items" @refresh="refreshStale" />
     <nav class="work-tabs" aria-label="项目页签"><button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key" @click="tab = key">{{ label }}</button></nav>
-    <div v-if="tab === 'overview'" class="panel-stack">
+    <div v-if="tab === 'overview'" class="panel-stack overview-panels">
       <section class="paper editor-section"><div class="section-head"><h2>相关会议</h2><button class="primary" @click="openLink">＋ 关联会议</button></div>
         <p v-if="!related.length" class="meta">尚未关联会议。</p><ol v-else class="project-timeline"><li v-for="m in related" :key="m.id" class="section-head">
           <RouterLink class="text-link" :to="'/meetings/' + m.id">{{ meetingTime(m) }} · {{ m.title }}</RouterLink><span v-if="m.relation_source === 'candidate'" class="tag">待确认关联</span>
           <button class="quiet delete" :disabled="busy" @click="removeMeeting(m)">移除关联</button></li></ol></section>
       <section class="paper editor-section"><h2>相关结论概览 <span class="count">{{ conclusions.length }}</span></h2>
         <p v-if="!conclusions.length" class="meta">暂无结论。</p>
-        <button v-for="c in conclusions" :key="c.id" class="item-link" @click="show('conclusion', c.id)">{{ c.conclusion_code }} · {{ c.content }}</button></section>
+        <div v-else class="overview-list"><button v-for="c in conclusions" :key="c.id" class="item-link" :title="c.content" @click="show('conclusion', c.id)">
+          <span class="code-badge">{{ c.conclusion_code }}</span><span class="overview-text">{{ c.content }}</span></button></div></section>
       <section class="paper editor-section"><h2>下属任务概览 <span class="count">{{ tasks.length }}</span></h2>
         <div class="badges"><span v-for="g in groups" :key="g.value" class="tag">{{ g.label }} {{ g.tasks.length }}</span></div>
         <p v-if="!tasks.length" class="meta">暂无任务。</p>
-        <template v-for="group in groups" :key="group.value"><div v-if="group.tasks.length"><h3>{{ group.label }}</h3>
-          <button v-for="t in group.tasks" :key="t.id" class="item-link" @click="show('task', t.id)">{{ t.task_code }} · {{ t.title }}</button></div></template></section>
+        <template v-for="group in groups" :key="group.value"><div v-if="group.tasks.length" class="overview-group"><h3>{{ group.label }}</h3>
+          <div class="overview-list"><button v-for="t in group.tasks" :key="t.id" class="item-link" :title="t.title" @click="show('task', t.id)">
+            <span class="code-badge">{{ t.task_code }}</span><span class="overview-text">{{ t.title }}</span></button></div></div></template></section>
     </div>
     <section v-else-if="tab === 'tasks' || tab === 'conclusions'" class="paper editor-section">
       <div class="section-head"><h2>{{ tabs[tab] }}</h2><button class="primary" @click="editingItem = { kind: tab === 'tasks' ? 'task' : 'conclusion' }">＋ 新增{{ tabs[tab] }}</button></div>
       <p v-if="!(tab === 'tasks' ? tasks : conclusions).length" class="meta">暂无{{ tabs[tab] }}。</p>
       <template v-for="group in tab === 'tasks' ? groups.map(g => ({ label: g.label, rows: g.tasks })) : [{ label: '', rows: conclusions }]" :key="group.label">
         <h3 v-if="group.rows.length && group.label">{{ group.label }} <span class="count">{{ group.rows.length }}</span></h3>
-        <article v-for="row in group.rows" :key="row.id" class="entry">
+        <article v-for="row in group.rows" :key="row.id" class="entry project-item" :class="'task_code' in row ? 'entry-task' : 'entry-conclusion'">
           <div class="section-head"><button class="item-link" :aria-expanded="isOpened(row)"
-            @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">{{ 'task_code' in row ? row.task_code + ' · ' + row.title : row.conclusion_code + ' · ' + row.content }}
+            :title="'task_code' in row ? row.title : row.content" @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">
+              <span class="item-title">{{ 'task_code' in row ? row.task_code + ' · ' + row.title : row.conclusion_code + ' · ' + row.content }}</span>
               <span class="history-hint">{{ isOpened(row) ? '▾ 收起发展过程' : '▸ 查看发展过程' }}</span></button>
             <div class="toolbar-actions"><button @click="editingItem = { kind: 'task_code' in row ? 'task' : 'conclusion', item: row }">编辑</button>
               <button class="quiet delete" :disabled="busy" @click="removeItem('task_code' in row ? 'task' : 'conclusion', row)">删除</button></div></div>
@@ -139,7 +142,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
           <span v-if="row.last_source_meeting_deleted" class="meta">来源会议已删除（{{ row.last_source_meeting_title || '原名未记录' }}）</span>
           <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="'/meetings/' + row.last_source_meeting_id">来源会议 · {{ row.last_source_meeting_title }}</RouterLink>
           <span v-else class="meta">项目内修改</span>
-          <div v-if="isOpened(row)"><h3>发展过程</h3>
+          <div v-if="isOpened(row)" class="item-history-panel"><h4>发展过程</h4>
             <ProjectHistory :project-id="id" :task-id="'task_code' in row ? row.id : undefined" :conclusion-id="'task_code' in row ? undefined : row.id" :revision="project.state_revision" /></div>
         </article>
       </template>

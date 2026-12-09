@@ -253,6 +253,5 @@ async function save() {
   </AppDialog>
 </template>
 <style scoped>
-.material-upload { margin-top: .75rem; }
 .material-upload small { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
 </style>

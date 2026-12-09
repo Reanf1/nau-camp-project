@@ -38,7 +38,7 @@ defineExpose({ load })
     <div v-else class="audit-history">
       <article v-for="{ log, changes, count } in entries" :key="log.id" class="audit-entry">
         <header class="audit-heading">
-          <h3 class="tag">{{ names[log.action] }}</h3>
+          <h3>{{ names[log.action] }}</h3>
           <time class="meta" :datetime="log.created_at">{{ localMinute(log.created_at) }}</time>
           <span class="meta">{{ count }} 项变更</span>
         </header>

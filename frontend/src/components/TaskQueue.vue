@@ -35,7 +35,7 @@ function visit(task: BackgroundTaskOut) {
     <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="refresh">重新读取</button></p>
     <p v-else-if="!queue.tasks.length" class="meta">{{ loaded ? '暂无后台任务。' : '正在读取任务…' }}</p>
     <article v-for="task in queue.tasks" :key="task.id" class="project-event queue-event">
-      <div class="section-head"><button v-if="task.meeting_id" class="item-link" @click="visit(task)">{{ task.title }}</button>
+      <div class="section-head"><button v-if="task.meeting_id" class="item-link" :title="task.title" @click="visit(task)">{{ task.title }}</button>
         <strong v-else>草稿{{ task.title }}</strong><span class="tag">{{ taskStatus[task.status] }}</span></div>
       <p v-if="task.status === 'failed'" class="field-error">{{ taskFailure(task) }}</p>
       <p v-else-if="taskActive(task)" class="meta">{{ taskProgress(task) }}</p>
