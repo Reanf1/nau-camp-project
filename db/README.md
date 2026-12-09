@@ -1,6 +1,6 @@
 # 数据库与迁移
 
-应用启动时由 `Database.migrate()` 按 001 至 005 的顺序创建或升级数据库。SQLite 和 MySQL 8.0 共用这些 SQL 文件。迁移器同时处理方言差异、旧表补列及历史回填。已应用的版本和 SHA-256 校验和保存在 `schema_migration` 中。入口见 [session.py](../backend/app/db/session.py) 和 [ledger_migration.py](../backend/app/db/ledger_migration.py)。
+应用启动时由 `Database.migrate()` 按 001 至 006 的顺序创建或升级数据库。SQLite 和 MySQL 8.0 共用这些 SQL 文件。迁移器同时处理方言差异、旧表补列及历史回填。已应用的版本和 SHA-256 校验和保存在 `schema_migration` 中。入口见 [session.py](../backend/app/db/session.py) 和 [ledger_migration.py](../backend/app/db/ledger_migration.py)。
 
 ## 迁移顺序
 
@@ -11,10 +11,11 @@
 | 003_project_ledger | [003_project_ledger.sql](migrations/003_project_ledger.sql) | 建立项目事件表。迁移器同步放宽会议时间到分钟，补齐软删除与归属目标字段，并将旧审批历史回填为事件。 |
 | 004_system_meeting_deletion | [004_system_meeting_deletion.sql](migrations/004_system_meeting_deletion.sql) | 将既有删除会议级联事件的来源从 `manual` 更正为 `system`。 |
 | 005_background_tasks_and_guards | [005_background_tasks_and_guards.sql](migrations/005_background_tasks_and_guards.sql) | 增加后台任务、归属识别占位、改期提醒和已保留的失源贡献。 |
+| 006_phase3_decisions | [006_phase3_decisions.sql](migrations/006_phase3_decisions.sql) | 增加决策主题、材料与只读版本、已发布研判；迁移器为语音提问补充主题外键。 |
 
 ## 表结构
 
-空库完成 005 后共有 **24 张业务与基础设施表**。原文与台账通过来源条目和指定文档版本相连。
+空库完成 006 后共有 **28 张业务与基础设施表**。原文与台账通过来源条目和指定文档版本相连。
 
 | 用途 | 表及关系 |
 | --- | --- |
@@ -26,6 +27,7 @@
 | 旧审批历史 | `project_review`、`task_change`、`fact_change` 保留早期批次与任务、结论变更，供旧库迁移回填。当前的一步归属直接写台账和项目事件。 |
 | 录音和后台执行 | `speech_job` 保存音频路径、转写轮次、校对稿和关联文档。`background_task` 记录转写、纪要生成或归属识别的进度与结果。`meeting_suggestion_lease` 按会议互斥执行同步与后台归属识别。 |
 | 人工复核 | `minutes_date_warning` 按行动项保存会议改期后的建议期限。`kept_stale_contribution` 按项目事件记录用户已确认保留的失源贡献。 |
+| 主题材料与研判 | `decision_topic` 保存主题及材料集版本。`topic_material` 的有效状态由归档时间决定，`material_revision` 按材料和版本唯一保存正文、分句与码点坐标。`decision_answer` 固定材料快照和核验结果，按主题和请求编号唯一。 |
 
 ## 连接方式
 

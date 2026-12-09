@@ -17,7 +17,7 @@ from app.db.ledger_migration import LEDGER
 from app.db.session import Database, PHASE2, SCHEMA, VERSION
 from app.main import create_app
 from app.models import Base, Meeting, SchemaMigration
-from conftest import BASE, PROJECTS, apply, choice, data, project, round_of
+from conftest import API, BASE, PROJECTS, apply, choice, data, project, round_of, uid
 
 
 def seed(client):
@@ -37,7 +37,7 @@ def verify_schema(db):
         assert set(table.columns.keys()) == {c["name"] for c in schema.get_columns(table.name)}
     with db.read() as session:
         assert {r.version:r.checksum for r in session.scalars(select(SchemaMigration))} == {
-            **{p.stem: sha256(p.read_bytes()).hexdigest() for p in LEDGER.parent.glob("00[345]_*.sql")}, VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
+            **{p.stem: sha256(p.read_bytes()).hexdigest() for p in LEDGER.parent.glob("00[3456]_*.sql")}, VERSION:sha256(SCHEMA.read_bytes()).hexdigest(), PHASE2.stem:sha256(PHASE2.read_bytes()).hexdigest()}
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -122,6 +122,14 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
                     verify_early_projects(client)
                 else:
                     verify_schema(client.app.state.db)
+                # 在 MySQL 上验证 006 的自增、中文 JSON、外键和研判幂等记录。
+                topic=data(client.post(API+"/topics",json={"title":"能源评估"}))
+                url=f"{API}/topics/{topic['id']}"
+                for i in range(3):
+                    data(client.post(url+"/materials",json={"title":str(i),"text":f"有效功率为{i+1}千瓦。"}))
+                body={"request_id":uid(),"question_text":"有效功率是否一致？"}
+                answer=data(client.post(url+"/decisions",json=body))
+                assert answer["result_json"]["conflicts"] and data(client.post(url+"/decisions",json=body))==answer
                 pid, mid, _ = seed(client)
                 # 在真实 MySQL 上执行后台分段生成，覆盖排队租约、JSON 结果与 UTC 时间。
                 task = data(client.post(f"{BASE}/{mid}/minutes:generate", params={"background":True},

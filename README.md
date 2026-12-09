@@ -2,7 +2,7 @@
 
 面向团队日常会议整理与项目推进的本地工作台，解决「逐字稿太长看不清定了什么、谁要做什么、整理错了不好核对和保存」的核心痛点。
 
-当前版本为 **PRD v3.8**。阶段一（单场会议纪要）与阶段二（录音校对、跨会议项目跟进与后台任务队列）均已完成开发与验收，阶段三（多源决策分析与语音问答）按 PRD 规划即将启动。
+当前版本为 **PRD v3.9**。**阶段一（单场会议纪要）、阶段二（录音校对、跨会议项目跟进与后台任务队列）与阶段三（多源决策分析与全双工实时语音问答）已全部开发并完成双线独立验收**。
 
 ---
 
@@ -24,6 +24,15 @@
 - **以项目为中心的 4 页签台账与并发保护**：项目详情提供 `基本情况 | 结论 | 任务 | 修改历史` 四个平级页签。任务支持 `进行中 / 已完成 / 未开始 / 已取消` 四种状态并按该顺序展示；点击任意结论或任务可展开查看其跨会议完整发展过程；支持项目内手动新增/修改/删除任务与结论（编辑带 `expected_revision` 乐观锁与冲突合并提示，配合未保存离开保护），以及手动关联/移除会议。
 - **T1 与 T2 清晰边界**：T2 项目变化不再反向改写 T1 会议纪要与导出（T1 卡片仅只读展示关联项目的最新进展）。删除项目保留原会议与纪要；移除关联或删除会议会撤回该场会议产生的任务与结论，在项目修改历史条目下逐项展示被删除或恢复的字段变化，且移除最后一场关联会议后项目继续保留。
 
+## 阶段三 · 多源决策分析与全双工实时语音问答
+
+- **独立的多源材料管理（3–5 份，锁定版本）**：无需依赖 T2 项目台账，支持一键导入已保存的 T1 会议纪要（源纪要更新后提醒一键同步）、在线粘贴文本以及上传 `.txt` / `.md` / `.docx` / `.xlsx`（自动读取公式计算缓存值与百分比格式）/ `.pdf`（按页提取带 `[第 N 页]`，加密/损坏/纯扫描件返回 `42214` 提示）。满 5 份仍支持编辑、重传与同步，材料编辑带 `expected_version` 乐观锁防并发覆盖；归档或改版后历史分析依然永久回查分析时锁定的历史版本。
+- **五步多源研判与五项确定性保护**：由 `deepseek-v4.1-flash-1017` 后台流式研判并按阶段展示进度（`整理材料 → 模型分析 → 核对出处`，绝不提前泄露未核对草稿），固定输出五段结构化卡片：**综合判断与下一步建议（区分「推断」与「建议」）、核心事实（标「客观事实」）、支持依据、双边冲突点（左右对照不同材料原话）、前置缺失条件**。后端逐条核验码点出处与双边跨材料证据，剔除假出处进提醒并在撑不起原结论时自动标为「依据不足」；`request_id` 严格防重，分析期间材料变动触发 `40904` 拦截旧结果。
+- **短音频提问、答案朗读（TTS）与全双工实时语音（`qwen-audio-3.1-realtime-flash`）**：
+  - 支持打字提问与「上传短音频提问」（云端 ASR 转写自动去除说话人前缀并回填输入框，人工改字后再提交）；
+  - 已发布答案支持点击「语音朗读」（阿里云百炼 `qwen3-tts-flash` + 本地哈希缓存 + 播放/暂停/停止，朗读失败不影响看文字与出处）；
+  - 内置基于 `qwen-audio-3.1-realtime-flash` 的 **WebSocket 全双工实时语音对话**：支持声学静音判停（可调 `silence_duration_ms`）、智能语义判停与手动按键发送，支持播报中途插话三步打断（上游 `response.cancel` + 立即清空本地 24kHz PCM 队列 + 同步已播进度），并在语音提问时通过 `analyze_topic_materials` 工具调用触发后台严谨多源研判，正式五段卡片即时落库渲染、语音同步自然播报。
+
 
 ---
 
@@ -32,7 +41,7 @@
 | 层级 | 技术选型 |
 | --- | --- |
 | **前端** | Vue 3 + TypeScript + Vite 8 + Element Plus |
-| **后端** | FastAPI + Pydantic v2 + SQLAlchemy 2.0 + `openai` SDK + `python-docx` + `openpyxl` |
+| **后端** | FastAPI + Pydantic v2 + SQLAlchemy 2.0 + `openai` SDK + `websockets` + `python-docx` + `openpyxl` + `pypdf` |
 | **数据库** | 默认本地 SQLite（WAL 模式，免配置自动建表迁移），兼容 MySQL 8.0 |
 | **模型接入** | 支持任意 OpenAI 兼容接口（如阿里云百炼、DeepSeek 等），内置 `mock` 离线模式 |
 
@@ -93,6 +102,14 @@ LLM_TEMPERATURE=0.2
 ASR_MODE=cloud
 ASR_PROVIDER=dashscope
 ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
+TTS_MODE=cloud
+TTS_PROVIDER=dashscope
+TTS_MODEL=qwen3-tts-flash
+TTS_VOICE=Cherry
+REALTIME_VOICE_MODE=cloud
+REALTIME_VOICE_PROVIDER=dashscope
+REALTIME_VOICE_MODEL=qwen-audio-3.1-realtime-flash
+REALTIME_VOICE_VOICE=longanqian_v3.1
 ```
 
 - 录音默认也可使用离线模拟。上例开启百炼文件转写和声学说话人分离。浏览器按服务下发的限制校验录音，默认最大 **100 MiB、最长 3600 秒（60 分钟）**。
@@ -104,11 +121,12 @@ ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
 
 ## 脱敏测试样例与快速体验
 
-项目根目录的 [samples/](samples/README.md) 提供了阶段一与阶段二的全套脱敏样例：
+项目根目录的 [samples/](samples/README.md) 提供了阶段一、阶段二与阶段三的全套脱敏样例：
 
 - **阶段一单场样例（3 份 `.txt`）**：[01_筹备讨论_常规与多任务.txt](samples/01_筹备讨论_常规与多任务.txt)、[02_版本复盘_中英混排与排除.txt](samples/02_版本复盘_中英混排与排除.txt)、[03_评优研讨_纯讨论无待办.txt](samples/03_评优研讨_纯讨论无待办.txt)；
 - **阶段二多轮推进样例（4 份连续会议 `.txt`）**：[04_多项目立项启动会.txt](samples/04_多项目立项启动会.txt) → [05_多项目进度同步与合规启动会.txt](samples/05_多项目进度同步与合规启动会.txt) → [06_三项目联合周例会.txt](samples/06_三项目联合周例会.txt) → [07_阶段复盘与收官推进会.txt](samples/07_阶段复盘与收官推进会.txt)（覆盖 3 个项目、9 项任务从立项到完成/延期/取消的完整演进）；
-- **阶段二双人短录音样例**：[08_短录音示例_双人核听.wav](samples/08_短录音示例_双人核听.wav)（8.35 秒合成双人普通话，用于体验录音转写、逐段核听与批量替换说话人）。
+- **阶段二双人短录音样例**：[08_短录音示例_双人核听.wav](samples/08_短录音示例_双人核听.wav)（8.35 秒合成双人普通话，用于体验录音转写、逐段核听与批量替换说话人）；
+- **阶段三多源决策与语音问答样例**：[09_T3客户上线需求说明.md](samples/09_T3客户上线需求说明.md)、[10_T3研发排期与资源评估.md](samples/10_T3研发排期与资源评估.md)、[11_T3交付清单与验收条件.txt](samples/11_T3交付清单与验收条件.txt) 与 [12_T3语音提问示例_两周上线.wav](samples/12_T3语音提问示例_两周上线.wav)（覆盖两周 vs 三周工期冲突、缺失验收条件、短音频改字提问、TTS 朗读与全双工实时语音打断）。
 
 完整体验路径见 [samples/README.md](samples/README.md)。
 
@@ -116,13 +134,13 @@ ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
 
 ## 自动化测试验证
 
-前后端测试均使用 `/tmp` 隔离数据库，并已配合真实浏览器逐屏回归验证（覆盖分钟级时间选择器、一步归属与侧边原文高亮、跨会议结论推进任务、时间截断进度、4 页签项目台账、撤回明细与 SQLite / MySQL 8.0 自动迁移）。
+前后端测试均使用 `/tmp` 隔离数据库，并已完成主控 + 独立 Codex 双线真实云端与真实无头 Edge 浏览器三分辨率回归验收（覆盖 T1 单场纪要、T2 多轮项目台账与后台队列、T3 多源冲突研判、TTS 缓存朗读与 `qwen-audio-3.1-realtime-flash` 全双工插话打断）。
 
 ```bash
-# 后端全量测试（251 项）
+# 后端全量测试（290 项）
 cd backend && .venv/bin/python -m pytest -q
 
-# 前端类型检查、构建与单测（65 项）
+# 前端类型检查、构建与单测（77 项）
 cd frontend && npm run type-check && npm run build && node --test tests/*.test.mjs
 ```
 
@@ -132,25 +150,29 @@ cd frontend && npm run type-check && npm run build && node --test tests/*.test.m
 
 ```text
 nau-camp-project/
-├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 251 项 pytest
-├── frontend/                 # Vue 3 + TypeScript 前端工作台与 65 项单测
-├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–005）
-├── samples/                  # T1 单场样例（01–03）、T2 多轮推进样例（04–07）与短录音示例（08）
+├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 290 项 pytest
+├── frontend/                 # Vue 3 + TypeScript 前端工作台与 77 项单测（0 原生 <select>）
+├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–006）
+├── samples/                  # T1（01–03）、T2（04–08）与 T3（09–12）全套脱敏文本与短录音样例
 ├── docs/
-│   ├── PRD.md                # 产品需求文档（v3.8）
+│   ├── PRD.md                # 产品需求文档（v3.9）
 │   ├── stage1-api.md         # 阶段一 REST API 契约文档
 │   ├── stage2-api.md         # 阶段二接口、录音校对与项目台账契约
+│   ├── stage3-api.md         # 阶段三多源决策与实时语音 WebSocket 契约
 │   ├── stage1-test-report.md # 阶段一测试记录与验收报告（11 项）
 │   ├── stage2-test-report.md # 阶段二测试记录与验收报告（14 项）
+│   ├── stage3-test-report.md # 阶段三测试记录与验收报告（12 项）
 │   └── ai-collaboration.md   # 一页纸 AI 协作说明
 ├── logs/                     # 运行日志目录（日志文件不提交）
 └── scripts/                  # Windows（setup.bat / start.bat）与 macOS/Linux（start.sh）启停脚本
 ```
 
-- [产品需求文档（PRD v3.8）](docs/PRD.md)
+- [产品需求文档（PRD v3.9）](docs/PRD.md)
 - [阶段一接口文档](docs/stage1-api.md)
 - [阶段二接口与台账契约](docs/stage2-api.md)
+- [阶段三多源决策与实时语音契约](docs/stage3-api.md)
 - [阶段一测试记录](docs/stage1-test-report.md)
 - [阶段二测试记录](docs/stage2-test-report.md)
+- [阶段三测试记录](docs/stage3-test-report.md)
 - [一页纸 AI 协作说明](docs/ai-collaboration.md)
 - [脱敏测试样例目录](samples/README.md)

@@ -66,6 +66,7 @@ class MeetingItemAllocation(Timestamps, Base):
 class SpeechJob(Timestamps, Base):
     __tablename__ = "speech_job"
     id: Mapped[int] = mapped_column(primary_key=True)
+    topic_id: Mapped[int | None] = reference("decision_topic")
     purpose: Mapped[str] = mapped_column(String(24), default="meeting_audio")
     meeting_id: Mapped[int | None] = reference("meeting")
     base_document_id: Mapped[int | None] = reference("meeting_document")

@@ -10,7 +10,15 @@ export const router = createRouter({
     { path: '/meetings/:id(\\d+)', name: 'workbench', component: () => import('../views/MeetingWorkbenchView.vue') },
     { path: '/projects', name: 'projects', component: () => import('../views/ProjectsView.vue') },
     { path: '/projects/:id(\\d+)', name: 'project-detail', component: () => import('../views/ProjectDetailView.vue') },
-    { path: '/topics', component: () => import('../views/ModulePlaceholder.vue'), props: { title: '决策分析', phase: '阶段三' } },
+    { path: '/topics', name: 'topics', component: () => import('../views/TopicsView.vue') },
+    { path: '/topics/:id(\\d+)', name: 'topic-detail', component: () => import('../views/TopicWorkbenchView.vue') },
   ],
   scrollBehavior: () => ({ top: 0 }),
+})
+
+const moduleTitles: Record<string, string> = { meetings: '会议纪要', projects: '项目跟进', topics: '决策分析' }
+router.afterEach((to, _from, failure) => {
+  if (failure) return
+  const title = moduleTitles[to.path.split('/')[1] ?? '']
+  document.title = title ? title + ' · 会议工作台' : '会议工作台'
 })

@@ -16,6 +16,7 @@ export default defineConfig({
       // 前端只写相对路径 /api，开发期由 Vite 转发到后端
       '/api': {
         target: backendTarget,
+        ws: true,
         changeOrigin: true,
       },
     },

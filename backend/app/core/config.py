@@ -44,16 +44,16 @@ class Settings(BaseSettings):
     tts_provider: str = "dashscope"
     tts_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
     tts_api_key: SecretStr = SecretStr("")
-    tts_model: str = "qwen-audio-3.1-tts-plus"
-    tts_voice: str = "longanhuan_v3.1"
+    tts_model: str = "qwen3-tts-flash"
+    tts_voice: str = "Cherry"
     tts_format: str = "mp3"
     tts_timeout_seconds: float = 60
-    realtime_voice_mode: str = "disabled"
+    realtime_voice_mode: Literal["disabled", "mock", "cloud"] = "mock"
     realtime_voice_provider: str = "dashscope"
     realtime_voice_ws_url: str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
     realtime_voice_api_key: SecretStr = SecretStr("")
-    realtime_voice_model: str = "qwen3.8-omni-flash-realtime"
-    realtime_voice_voice: str = "Tina"
+    realtime_voice_model: str = "qwen-audio-3.1-realtime-flash"
+    realtime_voice_voice: str = "longanqian_v3.1"
     embedding_mode: str = "disabled"
     embedding_provider: str = "dashscope"
     embedding_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
         shared = self.dashscope_api_key.get_secret_value().strip()
         if shared == "your-dashscope-api-key-here":
             shared = ""
-        for service in ("llm", "asr", "tts"):
+        for service in ("llm", "asr", "tts", "realtime_voice"):
             key = getattr(self, f"{service}_api_key").get_secret_value().strip()
             if not key and getattr(self, f"{service}_provider") == "dashscope":
                 key = shared

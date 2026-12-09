@@ -236,7 +236,8 @@ def backfill(session):
 
 def upgrade(conn):
     for migration in (LEDGER, LEDGER.with_name("004_system_meeting_deletion.sql"),
-                      LEDGER.with_name("005_background_tasks_and_guards.sql")):
+                      LEDGER.with_name("005_background_tasks_and_guards.sql"),
+                      LEDGER.with_name("006_phase3_decisions.sql")):
         sql = migration.read_text(encoding="utf-8")
         checksum = sha256(sql.encode()).hexdigest()
         old = conn.scalar(text("SELECT checksum FROM schema_migration WHERE version=:v"), {"v": migration.stem})
@@ -250,6 +251,14 @@ def upgrade(conn):
         for statement in sql.split(";"):
             if statement.strip():
                 conn.exec_driver_sql(statement)
+        if migration.stem == "006_phase3_decisions":
+            # MySQL 忽略列级 REFERENCES，单独添加外键。检查已完成步骤以便中断后重跑。
+            if "topic_id" not in {c["name"] for c in inspect(conn).get_columns("speech_job")}:
+                conn.exec_driver_sql("ALTER TABLE speech_job ADD COLUMN topic_id INTEGER REFERENCES decision_topic(id)")
+            if conn.dialect.name == "mysql" and not any(
+                fk["constrained_columns"] == ["topic_id"] for fk in inspect(conn).get_foreign_keys("speech_job")
+            ):
+                conn.exec_driver_sql("ALTER TABLE speech_job ADD FOREIGN KEY (topic_id) REFERENCES decision_topic(id)")
         if migration == LEDGER:
             with Session(bind=conn) as session:
                 backfill(session)

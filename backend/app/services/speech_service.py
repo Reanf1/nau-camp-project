@@ -1,4 +1,5 @@
 """音频持久化与校对。云端调用在事务外，发布时重新核对租约。"""
+import re
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -14,6 +15,7 @@ from app.db.base import utcnow
 from app.models import MeetingDocument
 from app.models.projects import BackgroundTask, SpeechJob
 from app.schemas.projects import BackgroundTaskOut, SpeechOut
+from .materials import topic
 from .audio_file import check_audio
 from .background import new_task
 from . import asr_client
@@ -33,8 +35,15 @@ def row(session, jid, lock=False):
     return job
 
 
+def question_text(text):
+    # 仅去掉行首的编号声学标签，句内提到的说话人、真实署名及时间均保留。
+    return re.sub(r"^[ \t]*(?:说话人|speaker)[ \t]*[0-9]+[ \t]*[：:][ \t]*", "", text, flags=re.I | re.M).strip()
+
+
 def view(job):
     result = SpeechOut.model_validate(job)
+    if job.purpose == "topic_question" and result.raw_text:
+        result.raw_text = question_text(result.raw_text)
     if job.status == "transcribing" and job.lease_expires_at <= utcnow():
         result.status, result.error_code, result.error_message = "failed", 50401, "转写超时，可重试"
     return result
@@ -44,14 +53,14 @@ def audio_path(config, job):
     return BACKEND_DIR / config.storage_dir / job.audio_path
 
 
-def reuse(session, rid, mid, digest, name):
+def reuse(session, rid, mid, digest, name, topic_id):
     job = session.scalar(select(SpeechJob).where(SpeechJob.request_id == rid))
-    if job and (job.meeting_id, job.audio_sha256, job.original_name) != (mid, digest, name):
+    if job and (job.meeting_id, job.audio_sha256, job.original_name, job.topic_id) != (mid, digest, name, topic_id):
         raise AppError(409, 40906, "同一请求编号已用于其他录音")
     return view(job) if job else None
 
 
-def upload(db, config, mid, rid, name, blob, duration, queue=None):
+def upload(db, config, mid, rid, name, blob, duration, queue=None, *, topic_id=None):
     ext = Path(name).suffix.lower().lstrip(".")
     if ext not in AUDIO_FORMATS:
         raise AppError(415, 41500, "不支持的音频格式")
@@ -66,21 +75,24 @@ def upload(db, config, mid, rid, name, blob, duration, queue=None):
     path = None
     try:
         with db.write() as session:
+            if topic_id is not None:
+                topic(session, topic_id, lock=True)
             if mid is not None:
                 meeting_row(session, mid, lock=True)
-            existing = reuse(session, rid, mid, digest, name)
+            existing = reuse(session, rid, mid, digest, name, topic_id)
             if existing:
                 return replay_upload(session, existing, queue)
             did = None
             if mid is not None:
                 require_unlocked(minutes_row(session, mid))
                 did = session.scalar(select(MeetingDocument.id).where(MeetingDocument.active_meeting_id == mid))
-            job = SpeechJob(meeting_id=mid, base_document_id=did, request_id=rid, original_name=name,
+            job = SpeechJob(topic_id=topic_id, purpose="topic_question" if topic_id is not None else "meeting_audio", meeting_id=mid, base_document_id=did, request_id=rid, original_name=name,
                             audio_sha256=digest, mime_type=MIMES[ext], file_size=len(blob),
                             provider="mock" if config.asr_mode == "mock" else config.asr_provider)
             session.add(job)
             session.flush()
-            job.audio_path = f"audio/{mid if mid is not None else 'drafts'}/{job.id}.{ext}"
+            folder = f"topics/{topic_id}" if topic_id is not None else (mid if mid is not None else "drafts")
+            job.audio_path = f"audio/{folder}/{job.id}.{ext}"
             path = audio_path(config, job)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
@@ -90,7 +102,7 @@ def upload(db, config, mid, rid, name, blob, duration, queue=None):
         if path:
             path.unlink(missing_ok=True)
         with db.write() as session:
-            existing = reuse(session, rid, mid, digest, name)
+            existing = reuse(session, rid, mid, digest, name, topic_id)
             if existing:
                 return replay_upload(session, existing, queue)
         raise
@@ -177,10 +189,15 @@ def finish_transcription(db, config, jid, attempt, path, mime):
         if job.lease_expires_at <= utcnow():
             error = AppError(504, 50401, "转写超时")
         job.attempt_id = job.lease_expires_at = None
+        if not error and job.purpose == "topic_question":
+            text = question_text(text)
+            if not text:
+                error = AppError(502, 50202, "转写未识别出问题正文")
         if error:
             job.status, job.error_code, job.error_message = "failed", error.code, error.message
         else:
-            job.raw_text, job.raw_segments_json, job.status = text, turns, "pending_review"
+            job.raw_text = text
+            job.raw_segments_json, job.status = turns, "pending_review"
         session.flush()
         result = view(job)
     if error:

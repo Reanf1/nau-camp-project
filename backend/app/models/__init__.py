@@ -157,3 +157,5 @@ class SchemaMigration(Base):
 # 统一模型导入入口；阶段二复用上面定义的长文本方言类型。
 from .projects import (FactChange, MeetingDraftProject, MeetingItemAllocation, MeetingProject, Project,
                        ProjectFact, ProjectReview, ProjectTask, SpeechJob, TaskChange)
+
+from .decisions import DecisionAnswer, DecisionTopic, MaterialRevision, TopicMaterial

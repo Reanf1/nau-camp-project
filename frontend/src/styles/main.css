@@ -102,6 +102,8 @@ input, textarea, .app-select {
   color: #173d33;
 }
 textarea { resize: vertical; line-height: 1.7; }
+/* 保留按钮代理的文件选择器原生隐藏行为。 */
+input[type="file"][hidden] { display: none; }
 input::placeholder, textarea::placeholder { color: #6d7a71; }
 /* 所有选择器共用表单高度；弹层以触发控件的视口坐标定位，只向下展开。 */
 button.app-select { display: flex; justify-content: space-between; height: 2.55rem; text-align: left; font: inherit; }

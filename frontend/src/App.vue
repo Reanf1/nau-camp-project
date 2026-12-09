@@ -4,6 +4,7 @@ import { getCapabilities } from './api/stage1'
 import { errorText } from './api/client'
 import type { Capabilities } from './types/stage1'
 import { limitsKey } from './utils/transcript'
+import { capabilitiesKey } from './utils/topic'
 import TaskQueue from './components/TaskQueue.vue'
 import CurrentTimePanel from './components/CurrentTimePanel.vue'
 import AppDialog from './components/AppDialog.vue'
@@ -12,6 +13,7 @@ import { answer, decision } from './utils/decisions'
 const capabilities = ref<Capabilities>()
 const serviceError = ref('')
 provide(limitsKey, computed(() => capabilities.value?.limits))
+provide(capabilitiesKey, capabilities)
 async function refresh() {
   try { capabilities.value = await getCapabilities(); serviceError.value = '' }
   catch (cause) { serviceError.value = errorText(cause) }
@@ -29,7 +31,7 @@ onMounted(refresh)
       <nav aria-label="模块导航">
         <RouterLink to="/meetings" :class="{ selected: $route.name === 'workbench' }">会议纪要</RouterLink>
         <RouterLink to="/projects" :class="{ selected: $route.name === 'project-detail' }">项目跟进</RouterLink>
-        <RouterLink to="/topics">决策分析</RouterLink>
+        <RouterLink to="/topics" :class="{ selected: $route.name === 'topic-detail' }">决策分析</RouterLink>
       </nav>
       <div class="system-status">
         <button class="system-badge" :class="{ online: capabilities?.llm.available && !serviceError }"

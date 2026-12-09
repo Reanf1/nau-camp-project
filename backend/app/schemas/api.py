@@ -72,10 +72,16 @@ class Limits(BaseModel):
     max_doc_upload_mb: int
 
 
+class VoiceCapability(Capability):
+    mode: Literal["mock", "cloud", "disabled"]
+    voice: str
+
+
 class Capabilities(BaseModel):
     llm: Capability
     asr: Capability
-    tts: Capability
+    tts: VoiceCapability
+    realtime_voice: VoiceCapability
     limits: Limits
 
 

@@ -45,6 +45,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
             contract = json.load(res)
         paths = contract["paths"]
         guide = (BACKEND_DIR.parent / "docs" / "stage2-api.md").read_text(encoding="utf-8")
+        guide += "\n" + (BACKEND_DIR.parent / "docs" / "stage3-api.md").read_text(encoding="utf-8")
         documented = re.findall(r"^\| (GET|POST|PATCH|DELETE) (/[^ （|]+)", guide, re.M)
         assert {(op.upper(), p.removeprefix("/api/v1")) for p, ops in paths.items() for op in ops} == set(documented)
         metadata_url = "/api/v1/meetings/extract-metadata"

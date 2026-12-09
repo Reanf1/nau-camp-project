@@ -131,7 +131,7 @@ def claim_draft(session, jid, doc, speaker_map):
     job = session.get(SpeechJob, jid, with_for_update=True)
     if not job:
         raise AppError(404, 40401, "录音任务不存在")
-    if job.meeting_id is not None or job.status != "pending_review":
+    if job.purpose != "meeting_audio" or job.meeting_id is not None or job.status != "pending_review":
         raise AppError(409, 40903, "录音已关联会议或尚未完成转写")
     job.meeting_id = doc.meeting_id
     confirm_job(job, doc, speaker_map or {})

@@ -45,6 +45,18 @@ export function get<T>(url: string): Promise<T> {
   return request<T>({ url })
 }
 
+// 朗读成功返回二进制；部分网关会以成功状态转发 JSON 错误包。
+export async function postAudio(url: string, data: unknown) {
+  const response = await http.post<Blob>(url, data, { responseType: 'blob', timeout: 120_000 })
+  const mime = String(response.headers['content-type'] || response.data.type || '').split(';')[0].trim().toLowerCase()
+  if (mime === 'audio/wav' || mime === 'audio/mpeg') return response.data.slice(0, response.data.size, mime)
+  if (mime.includes('json')) {
+    const body = JSON.parse(await response.data.text())
+    throw envelopeError(response.status, body, '朗读失败，请重试')
+  }
+  throw new Error('没有收到可播放的音频，请重试。')
+}
+
 export async function download(url: string, format: string) {
   const response = await http.get<Blob>(url, { params: { format }, responseType: 'blob' })
   return { blob: response.data, disposition: String(response.headers['content-disposition'] ?? '') }

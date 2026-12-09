@@ -1,6 +1,6 @@
 # 后端测试
 
-当前 10 个测试模块共收集 **251 项 pytest 用例**（含参数化场景）。[conftest.py](conftest.py) 提供隔离配置、FastAPI 客户端和公共操作。模型相关用例使用离线实现或替换网络传输，保留业务校验与数据库写入。
+当前 13 个测试模块共收集 **290 项 pytest 用例**（含参数化场景）。[conftest.py](conftest.py) 提供隔离配置、FastAPI 客户端和公共操作。模型相关用例使用离线实现或替换网络传输，保留业务校验与数据库写入。
 
 从仓库根目录运行，pytest 将临时 SQLite 数据库和录音存储放在 `/tmp` 下。
 
@@ -22,4 +22,7 @@ TMPDIR=/tmp .venv/bin/python -m pytest -q
 | [test_cross_domain_allocations.py](test_cross_domain_allocations.py) | 8 | 跨行业归属、语义不明时暂不归属、项目全称出处、多项目分组、同键复用和同名项目。 |
 | [test_background_and_guards.py](test_background_and_guards.py) | 9 | 后台进度与重启恢复、分段超时、音频容器与时长、失源处置、改期提醒与条目版本冲突。 |
 | [test_stage2_migration.py](test_stage2_migration.py) | 7 | SQLite 与 MySQL 8.0 的空库和旧库升级、重复迁移、校验和、外键及历史回填。MySQL 用例启动临时服务，缺少 MySQL 8.0 服务端时跳过。 |
+| [test_stage3_materials.py](test_stage3_materials.py) | 16 | 各格式真实文件、损坏与扫描页、五份上限、纪要导入同步、公式缓存百分比、编辑与重传并发版本校验、归档后查询历史。 |
+| [test_stage3_decisions.py](test_stage3_decisions.py) | 15 | 单次调用、流式用量、出处与冲突双边核验、依据不足与充分、租约、改版阻止发布、唯一引文定位、提问声学标签、精简朗读与 WAV 缓存时长。 |
+| [test_stage3_realtime.py](test_stage3_realtime.py) | 8 | 本机 WebSocket 握手，语音与文本轮次、首帧插话、播放完成回执与下一轮提问、异步工具执行与答案落库。 |
 | [test_startup.py](test_startup.py) | 1 | 在临时目录启动真实 Uvicorn，检查健康响应、请求日志，以及 OpenAPI 与接口文档的路径和类型字段。 |

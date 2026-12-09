@@ -112,3 +112,15 @@ def choice(iid, pid, action, *, target=None, **patch):
 
 def apply(c, mid, *choices):
     return data(c.post(f"{BASE}/{mid}/allocations:confirm", json=confirm_body(c, mid, *choices)))
+
+
+@pytest.fixture
+def decision_topic(client):
+    """三份独立版本，故意留有跨材料冲突和待核实条件。"""
+    topic = data(client.post(API+"/topics", json={"title":"深空载荷评估"}))
+    url = API+f"/topics/{topic['id']}"
+    for title, text in (("试验记录","🌒样机完成试验。工作温度为30度。"),
+                        ("设计要求","工作温度为40度。"),
+                        ("复核清单","长期可靠性待确认。")):
+        data(client.post(url+"/materials",json={"title":title,"text":text}))
+    return url

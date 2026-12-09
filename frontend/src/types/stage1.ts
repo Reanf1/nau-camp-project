@@ -4,27 +4,7 @@ export type Presence = 'explicit' | 'tbd' | 'unmentioned'
 export type Confirmation = 'ai_confirmed' | 'manual_confirmed' | 'unconfirmed'
 export type Stamp = { created_at: string; updated_at: string }
 
-export interface Service {
-  mode: 'mock' | 'openai' | 'cloud'
-  provider: string
-  model: string
-  available: boolean
-  streaming: boolean
-}
-
-export interface Capabilities {
-  llm: Service
-  asr: Service
-  tts: Service
-  limits: {
-    t1_max_chars: number
-    t3_max_context_chars: number
-    audio_formats: string[]
-    max_audio_duration_seconds: number
-    max_audio_upload_mb: number
-    max_doc_upload_mb: number
-  }
-}
+export type { Capabilities, Capability as Service } from './stage3'
 
 export interface MetadataExtractOut {
   title: string | null
