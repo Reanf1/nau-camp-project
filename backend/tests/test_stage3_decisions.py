@@ -17,6 +17,7 @@ from app.models.decisions import DecisionAnswer
 from app.models.projects import SpeechJob
 from app.services import answer_speech, llm_client
 from app.services import decision_model as model
+from app.services.material_files import normalize
 from conftest import API, BASE, METADATA, cloud, data, err, round_of, uid
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -25,6 +26,65 @@ from test_stage3_materials import office, pdf
 
 def question(**parts):
     return {"request_id": uid(), "question_text": "工作温度的证据是否一致？", **parts}
+
+
+def test_decision_prompt_distinguishes_superseded_plans_from_cross_party_conflicts():
+    assert model.VERSION == "decision-v5"
+    assert "核对全部当前生效材料" in model.PROMPT
+    assert "conflicts 必须返回空数组 []" in model.PROMPT
+    assert "按时间顺序写入 core_facts" in model.PROMPT and "不得列入 conflicts" in model.PROMPT
+    assert "并行生效" in model.PROMPT and "尚未解决" in model.PROMPT
+    assert "同一主体" not in model.PROMPT
+    assert "同一项目或事项" in model.PROMPT and "并列双方原话与各自出处" in model.PROMPT
+    assert "不同参与方" in model.PROMPT and "必须列入 conflicts" in model.PROMPT
+
+
+def test_ref_merges_are_scoped_to_one_item_or_conflict_side():
+    sixth, seventh, eighth = "勘察完成。", "供电已核实。", "设备就绪，核对清单后，可以交付。"
+    text, segments = normalize("背景。\n" * 5 + "\n".join([sixth, seventh, eighth]))
+    # 两份材料在相同坐标出现相同文字，仍须能分别跳回各自原文。
+    locked = {11: (1, text, segments), 22: (2, text, segments)}
+
+    def cite(quote, material=1):
+        return dict(material_id=material, material_revision_id=11 * material, quote=quote)
+
+    clauses = [cite("可以交付。"), cite("设备就绪")]
+    raw = model.mock("综合判断", [])
+    body = raw["result_json"]
+    fact_refs = [clauses[0], cite(sixth), cite("设备就绪", 2), clauses[1]]
+    evidence_refs = [cite(sixth + "\n" + seventh), cite("核实。\n设备就绪"), cite(eighth), cite("核对清单")]
+    body["core_facts"] = [dict(label="fact", text="设备可交付", source_refs=fact_refs)]
+    body["supporting_evidence"] = [dict(text="现场核查", source_refs=evidence_refs)]
+    body["conflicts"] = [
+        dict(topic="交付条件", summary="需核对适用条件", side_a="设备状态", side_a_refs=clauses,
+             side_b="现场记录", side_b_refs=[cite("可以交付。"), cite(sixth, 2)])
+    ]
+
+    _, result = model.verify(raw, locked)
+
+    def check(refs, expected):
+        assert [(r.material_id, r.quote, r.location) for r in refs] == expected
+        assert all(text[r.char_start:r.char_end] == r.quote for r in refs)
+
+    merged = (1, eighth, "第 8 段")
+    check(result.core_facts[0].source_refs, [merged, (1, sixth, "第 6 段"), (2, "设备就绪", "第 8 段")])
+    check(result.supporting_evidence[0].source_refs, [(1, "\n".join([sixth, seventh, eighth]), "第 6 段–第 8 段")])
+    check(result.conflicts[0].side_a_refs, [merged])
+    check(result.conflicts[0].side_b_refs, [(1, "可以交付。", "第 8 段"), (2, sixth, "第 6 段")])
+    assert not result.unverified_warnings
+
+
+def test_expanded_ref_rechecks_previously_disjoint_ranges():
+    text, segments = normalize("开始。待查。结束。")
+    # 中间的分句没有位置标签。首尾合并后覆盖它，须重新检查先入列的中间引文。
+    segments[1]["location"] = ""
+    order = [segments[1], segments[0], segments[2]]
+    refs = [dict(material_id=1, material_revision_id=11, quote=s["text"]) for s in order]
+    raw = model.mock("综合判断", [])
+    raw["result_json"]["core_facts"] = [dict(label="fact", text="进展记录", source_refs=refs)]
+    _, result = model.verify(raw, {11: (1, text, segments)})
+    [merged] = result.core_facts[0].source_refs
+    assert (merged.char_start, merged.char_end, merged.quote, merged.location) == (0, len(text), text, "第 1 段")
 
 
 def test_published_ref_locations_follow_verified_segments(client, config, monkeypatch):
