@@ -245,7 +245,8 @@ def test_scopes_keep_snapshots_flags_history_and_citations(client):
     assert data(client.get(base + "/audit-logs"))[0]["action"] == "regenerate_overwrite"
 
 
-def test_summary_provider_receives_current_cards_and_discards_stale_assignments(client, config, monkeypatch):
+@pytest.mark.parametrize("two_windows", [False, True])
+def test_summary_provider_receives_current_cards_and_discards_stale_assignments(client, config, monkeypatch, two_windows):
     raw = "李航负责整理预算。\n预算上限需要讨论。"
     mid = create(client, raw)["id"]
     first = data(gen(client, mid))
@@ -253,13 +254,19 @@ def test_summary_provider_receives_current_cards_and_discards_stale_assignments(
         "items": [{"id": first["action_items"][0]["id"], "owner": "沈佳"}, {"item_type":"question", "content":"是否增加场次"}]}))
     obsolete = {"content": "李航负责整理预算", "evidence": [{"segment_index": 0, "quote":"李航负责整理预算。"}]}
     discussion = {"content": "讨论预算上限", "evidence": [{"segment_index": 1, "quote":"预算上限需要讨论。"}]}
-    calls = use_fake(monkeypatch, config, [reply(json.dumps({"discussion":[discussion],"actions":[obsolete]}))])
+    responses = [{"discussion": [discussion], "actions": [obsolete]}]
+    if two_windows:
+        monkeypatch.setattr(llm_client, "CHUNK_CHARS", 11)
+        responses = [{"actions": [obsolete]}, {"discussion": [discussion]}]
+    calls = use_fake(monkeypatch, config, [reply(json.dumps(r)) for r in responses])
     before = stored_rows(client, saved)
     result = data(regenerate(client, mid, "summary", guidance="突出预算限制"))
-    assert len(calls) == 1
-    payload = json.loads(calls[0]["messages"][1]["content"])
-    assert payload["user_guidance"] == "突出预算限制" and [s["text"] for s in payload["segments"]] == raw.splitlines()
-    assert {c["id"] for c in payload["saved_items"]} == {c["id"] for key in ("action_items","conclusions","pending_items") for c in saved[key]}
+    assert len(calls) == len(responses)
+    payloads = [json.loads(call["messages"][1]["content"]) for call in calls]
+    assert [s["text"] for p in payloads for s in p["segments"]] == raw.splitlines()
+    for payload in payloads:
+        assert payload["user_guidance"] == "突出预算限制"
+        assert {c["id"] for c in payload["saved_items"]} == {c["id"] for key in ("action_items","conclusions","pending_items") for c in saved[key]}
     assert stored_rows(client, saved) == before
     assert "沈佳负责整理预算" in result["summary"] and "讨论预算上限" in result["summary"]
     assert "李航" not in result["summary"] and "是否增加场次" in result["summary"]

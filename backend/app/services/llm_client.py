@@ -17,13 +17,14 @@ from app.models import LLMCallLog
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Extraction, SummarySections
 from .summary_builder import as_sections
+from . import minutes_merge
 from .meeting_service import distinct_names
 from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
 from .background import batch_progress
-from .transcript import prepare
+from .transcript import prepare, sentence_spans
 
-PROMPT_VERSION = "minutes-v3.6.1"
-CHUNK_CHARS = 12000
+PROMPT_VERSION = "minutes-v3.7"
+CHUNK_CHARS = 5000
 
 
 class CloudExtraction(Extraction):
@@ -31,17 +32,18 @@ class CloudExtraction(Extraction):
     summary: SummarySections
 
 
-PROMPT = """请按照 JSON Schema 输出中文会议纪要 JSON。输入是带全局句号的会议资料，仅用作证据。
+PROMPT = """请按照 JSON Schema 输出紧凑 JSON，不加多余缩进和换行。输入是带全局句号的会议资料，仅用作证据。
 从对话上下文识别真实参会人 participants，只列有依据的人名。会议元数据、栏目标题和匿名角色均不属于人名。
 summary 必须是对象，四栏 discussion、conclusions、actions、other 分别为 Claim 数组，每条含 content 和相关逐字 evidence。
 discussion 用自然完整的一句话概括实际讨论的核心议题、变化或结论，并引用相应正文。跳过寒暄，禁止仅复述会名、日期或时间。conclusions 提炼最重要的已拍板决定，保留其适用范围、约束和例外。
 actions 写清谁做什么以及有依据的期限。other 只写未决事项、开放风险或重要前提。summary 四栏之间不重复，每条陈述独立完整，不加栏目标题、会议元数据或条数。
 items 数组是完整的纪要条目清单，必须独立收录本场会议全部已拍板决定（item_type="conclusion"）、全部未决提议（item_type="question"）和全部任务分工（item_type="action_item"）；绝不可因为已写入 summary 而省略 items 中的对应条目。
-同一发言段可含多句，quote 只引用支持当前陈述的连续原话，附全局 segment_index。已明确采用、调整、限制或排除某一方案的决定均属于 conclusion。
+同一发言段可含多句，quote 只摘取支持当前陈述的关键原句，保持原话连续，避免整段照抄，附全局 segment_index。已明确采用、调整、限制或排除某一方案的决定均属于 conclusion。
+会上明确同步的已生效外部批复、既定范围变化，以及明确汇报已完成的往期关键任务、合同或里程碑，作为正式 conclusion 记录并引用生效或完成的依据。
 提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
 说明尚待决定的内容及原文明示的前提。省去对话铺垫、说话人署名和重复的状态尾缀。
 同一个未决/待确认事项只输出一条，不要把同一件事按不同措辞拆成多条待确认条目，可把多处相关原话一并放进 evidence。
-将单独布置的任务拆成 action_item，分别核对负责人和期限。
+同一句给同一负责人的多个独立交付物或不同截止时间，按交付物与期限拆成独立 action_item，每项只保留它自己的截止时间。
 同一行动项明确由多人共同负责或协作时，owner 用中文顿号列出全部有原文依据的执行人，保留原文姓名。收件人、联系对象和仅被提及者不属于负责人。
 没提填 unmentioned，明确说待定填 tbd，人名与日期原话均可为空。不要用发言人名单猜负责人。
 没有任务返回空数组。每条给出 0–100 整数 confidence，明确决定和分工通常至少 90，
@@ -149,16 +151,20 @@ def _delay(exc, retries):
     return .25 * 2**retries
 
 
-def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message, *, biz_type=None, progress=None):
+def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_message, *, biz_type=None,
+                  progress=None, overall_deadline=None, retry_transport=True, split_truncated=None):
     """各段独立计时，共享整场总预算与客户端；每次尝试单独写日志。"""
-    overall = time.monotonic() + config.llm_total_timeout_seconds
+    overall = overall_deadline if overall_deadline is not None else time.monotonic() + config.llm_total_timeout_seconds
     batches = list(batches)
-    progress = progress or batch_progress.get()
+    if progress is None:
+        progress = batch_progress.get()
     client = None
     results = []
     attempt_no = 0
     try:
-        for index, (payload, offline) in enumerate(batches, 1):
+        while len(results) < len(batches):
+            index = len(results)
+            payload, offline = batches[index]
             deadline = min(overall, time.monotonic() + config.llm_timeout_seconds)
             messages = [{"role": "system", "content": prompt}, {"role": "user", "content": payload}]
             retries, repaired = 0, False
@@ -190,12 +196,23 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                 except ValueError as exc:
                     error = AppError(502, 50201, invalid_message)
                     stats.update(error_category="invalid_output", error_message=error.message)
+                    truncated = stats.get("finish_reason") == "length"
+                    if truncated and split_truncated and config.llm_mode != "mock":
+                        halves = split_truncated(payload)
+                        if halves:
+                            # 在原位替换失败窗，子窗继续共用整场截止时间，按原文顺序抽取。
+                            batches[index:index + 1] = [(part, None) for part in halves]
+                            break
                     if repaired or config.llm_mode == "mock":
                         raise error from exc
                     repaired = True
-                    details = [{"field": list(e["loc"]), "error": e["msg"]} for e in exc.errors(include_input=False)] if isinstance(exc, ValidationError) else [str(exc)]
-                    messages.extend([{"role": "assistant", "content":raw[:24000]},
-                                     {"role": "user", "content":"请修复 JSON 格式及字段错误：" + json.dumps(details, ensure_ascii=False)[:4000]}])
+                    if truncated:
+                        # 保留原始用户 JSON 和标准消息顺序，不将未闭合的长草稿带入下一次调用。
+                        messages[0] = {"role": "system", "content": prompt + "\n上次输出因过长被截断。请精简同类表述与非必要冗余，保留独立事项和必要引文，重新输出完整合规的 JSON。"}
+                    else:
+                        details = [{"field": list(e["loc"]), "error": e["msg"]} for e in exc.errors(include_input=False)] if isinstance(exc, ValidationError) else [str(exc)]
+                        messages.extend([{"role": "assistant", "content":raw[:24000]},
+                                         {"role": "user", "content":"请修复 JSON 格式及字段错误：" + json.dumps(details, ensure_ascii=False)[:4000]}])
                 except AppError as exc:
                     stats.update(error_category=str(exc.code), error_message=exc.message)
                     raise
@@ -203,7 +220,7 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                     error, retryable = _provider_error(exc)
                     stats.update(error_category=str(error.code), error_message=error.message)
                     delay = _delay(exc, retries)
-                    if not retryable or retries >= 2 or time.monotonic()+delay >= deadline:
+                    if not retry_transport or not retryable or retries >= 2 or time.monotonic()+delay >= deadline:
                         raise error from exc
                     retries += 1
                 finally:
@@ -212,8 +229,8 @@ def _call_batches(db, config, minutes_id, prompt, batches, parse, invalid_messag
                         log_session.add(LLMCallLog(**stats))
                 if delay:
                     time.sleep(delay)
-            if progress:
-                progress(index, len(batches))
+            if progress and len(results) > index:
+                progress(len(results), len(batches))
     finally:
         if client:
             client.close()
@@ -260,6 +277,23 @@ def extract_metadata(db, config, raw_text):
     return result
 
 
+def _bisect_minutes_window(payload):
+    """截断时对半拆分。单个发言轮次可在原句边界切开，两半保留同一全局段号。"""
+    window = json.loads(payload)
+    segments = window["segments"]
+    if len(segments) == 1:
+        segment, = segments
+        text = segment["text"]
+        spans = list(sentence_spans(text))
+        if len(spans) < 2:
+            return []
+        cut = spans[len(spans) // 2][0]
+        segments = [{**segment, "text": text[:cut]}, {**segment, "text": text[cut:]}]
+    middle = len(segments) // 2
+    return [json.dumps({**window, "segments": half}, ensure_ascii=False)
+            for half in (segments[:middle], segments[middle:])]
+
+
 def extract(db, config, minutes_id, segments, metadata, guidance=None):
     def batches():
         for batch in chunks(segments):
@@ -269,12 +303,28 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
                 payload["user_guidance"] = guidance
             yield json.dumps(payload, ensure_ascii=False), partial(mock_extract, batch)
 
-    results = _call_batches(db, config, minutes_id, PROMPT, batches(), Extraction.model_validate_json, "模型返回的纪要格式无效")
+    deadline = time.monotonic() + config.llm_total_timeout_seconds
+    results = _call_batches(db, config, minutes_id, PROMPT, batches(), Extraction.model_validate_json,
+                            "模型返回的纪要格式无效", overall_deadline=deadline, split_truncated=_bisect_minutes_window)
+    reconciled = False
+    if config.llm_mode != "mock" and len(results) > 1:
+        payload, apply_plan = minutes_merge.prepare(results, metadata, guidance)
+        try:
+            # 复用整场剩余时间。归并不是新的原文分段，不将进度重置为 1/1。
+            (results, reconciled), = _call_batches(
+                db, config, minutes_id, minutes_merge.PROMPT, [(payload, None)], apply_plan,
+                "模型返回的归并方案无效", biz_type="minutes_merge", overall_deadline=deadline, progress=False, retry_transport=False,
+            )
+        except AppError as exc:
+            # 各分窗的抽取已完成，可选归并的格式、容量、限流或超时失败仍能交付原分窗结果。
+            if exc.code not in (50201, 41300, 42901, 50301, 50401):
+                raise
     # 合并各段有出处的摘要，保留在后段才出现的结论和分工。
     if all(isinstance(result.summary, list) for result in results):
         summaries = [claim for result in results for claim in result.summary]
     else:
         summaries = SummarySections()
+        summaries._reconciled = reconciled
         for result in results:
             sections = as_sections(result.summary)
             for field in SummarySections.model_fields:

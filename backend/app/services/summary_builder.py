@@ -88,11 +88,11 @@ def topic_overview(groups, metadata):
         ]
 
 
-def discussion_fallback(grounder, groups, used, metadata, prefer_items):
+def discussion_fallback(grounder, groups, used, metadata, structured):
     topics = topic_overview([[(item["content"].rstrip("。"), item["source_refs"]) for item in group
                               if item["source_refs"] and item["evidence_status"] == "verified"]
                              for group in groups], metadata)
-    if prefer_items and topics:
+    if structured._reconciled or (structured.discussion and topics):
         return topics
     for segment in grounder.segments.values():
         if is_header(segment.text):
@@ -106,7 +106,7 @@ def discussion_fallback(grounder, groups, used, metadata, prefer_items):
     return topics
 
 
-def render_summary(sections, conclusions, actions, pending, intro, grounder, people=(), *, metadata, discussion_proposed, fill_partial=False):
+def render_summary(sections, conclusions, actions, pending, intro, grounder, people=(), *, metadata, structured, fill_partial=False):
     used = []
     for key, group in (("action", actions), ("conclusion", conclusions), ("other", []), ("discussion", [])):
         entries = {}
@@ -132,7 +132,7 @@ def render_summary(sections, conclusions, actions, pending, intro, grounder, peo
                     continue
                 add(action_subject(item["content"], item, people) if key == "action" else item["content"], item["source_refs"])
         if key == "discussion" and not entries:
-            fallback = discussion_fallback(grounder, (conclusions, actions, pending), used, metadata, discussion_proposed)
+            fallback = discussion_fallback(grounder, (conclusions, actions, pending), used, metadata, structured)
             if fallback:
                 add(*fallback)
         sections[key] = entries
@@ -266,7 +266,7 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None):
                     sections["other"].setdefault(fact, []).extend(item["source_refs"])
     intro = [] if not metadata else [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
     return render_summary(sections, conclusions, actions, pending, intro, grounder, people, metadata=metadata,
-                          discussion_proposed=bool(structured.discussion), fill_partial=legacy)
+                          structured=structured, fill_partial=legacy)
 
 
 def saved_card_text(card, previous=()):

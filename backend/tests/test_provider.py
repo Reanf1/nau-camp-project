@@ -9,14 +9,14 @@ from sqlalchemy import select
 
 from app.models import LLMCallLog
 from app.services import llm_client
-from conftest import BASE, METADATA, create, data, err, gen
+from conftest import BASE, METADATA, cloud, create, data, err, gen
 
 GOOD = {"summary":[{"content":"同步进展。","evidence":[{"quote":"同步进展。","segment_index":0}]}],"items":[]}
 
 
-def reply(raw):
+def reply(raw, finish_reason="stop"):
     return httpx.Response(200,json={"id":"chat-1","object":"chat.completion","created":1,"model":"test",
-        "choices":[{"index":0,"message":{"role":"assistant","content":raw},"finish_reason":"stop"}],
+        "choices":[{"index":0,"message":{"role":"assistant","content":raw},"finish_reason":finish_reason}],
         "usage":{"prompt_tokens":9,"completion_tokens":5,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":4}}})
 
 
@@ -62,6 +62,191 @@ def test_p1_11_retry_repair_and_usage(client,config,monkeypatch):
     final = attempts[-1]
     assert final.retried and final.latency_ms >= 0 and final.finish_reason == "stop"
     assert (final.prompt_tokens,final.completion_tokens,final.cached_tokens) == (9,5,4)
+
+
+def test_single_window_truncation_repair_omits_partial_output(client, config, monkeypatch):
+    assert llm_client.CHUNK_CHARS == 5000
+    mid = create(client, "同步进展。")["id"]
+    partial = '{"summary":"残缺正文' + "甲" * 24500
+    calls = use_fake(monkeypatch, config, [reply(partial, "length"), reply(json.dumps(GOOD))])
+    data(gen(client, mid))
+    messages = calls[1]["messages"]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert messages[1] == calls[0]["messages"][1] and "残缺正文" not in str(messages)
+    assert "过长被截断" in messages[0]["content"] and "完整合规的 JSON" in messages[0]["content"]
+    assert "已生效外部批复" in messages[0]["content"] and "不同截止时间" in messages[0]["content"]
+    assert "紧凑 JSON" in messages[0]["content"] and "避免整段照抄" in messages[0]["content"]
+    assert [(log.biz_type, log.finish_reason, log.status) for log in logs(client)] == [
+        ("minutes_extract", "length", "failed"), ("minutes_extract", "stop", "success")
+    ]
+
+
+@pytest.mark.parametrize("one_speaker", [False, True], ids=["multiple-segments", "one-turn"])
+def test_truncated_minutes_bisect_then_merge(client, config, monkeypatch, one_speaker):
+    from types import SimpleNamespace
+
+    quotes = ["决定逐件核对。", "决定批量核对。", "最终决定抽样复核。"]
+    raw = "任枫：" + "".join(quotes) if one_speaker else "\n".join(quotes)
+    indices = [0, 0, 0] if one_speaker else [0, 1, 2]
+    mid = create(client, raw)["id"]
+    responses = []
+    for i, (quote, segment_index) in enumerate(zip(quotes, indices)):
+        if i < 2:
+            responses.append(reply('{"items":[', "length"))
+        item = dict(item_type="conclusion", content=quote, evidence=[dict(quote=quote, segment_index=segment_index)],
+                    owner=None, owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+        responses.append(reply(json.dumps({"summary": {}, "items": [item]})))
+    responses.append(reply('{"groups":[{"keep_id":3,"superseded_ids":[1,2]}]}'))
+    calls = use_fake(monkeypatch, config, responses)
+
+    # 可控时钟核对拆出的每个子窗和归并仍受同一整场截止时间约束。
+    clock = [0]
+    deadlines = []
+    read = llm_client._read_completion
+    def timed(client, cfg, messages, deadline, stats):
+        deadlines.append(deadline)
+        clock[0] += 1
+        return read(client, cfg, messages, deadline, stats)
+    monkeypatch.setattr(llm_client, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(llm_client, "_read_completion", timed)
+    config.llm_timeout_seconds, config.llm_total_timeout_seconds = 6, 8
+    progress = []
+    token = llm_client.batch_progress.set(lambda i, n: progress.append((i, n)))
+    try:
+        out = data(gen(client, mid))
+    finally:
+        llm_client.batch_progress.reset(token)
+
+    payloads = [json.loads(call["messages"][1]["content"]) for call in calls]
+    assert all(len(call["messages"]) == 2 for call in calls)
+    texts = ["".join(s["text"] for s in p["segments"]) for p in payloads[:-1]]
+    assert texts[0] == texts[1] + texts[2] and texts[2] == texts[3] + texts[4]
+    assert [texts[i].removeprefix("任枫：") for i in (1, 3, 4)] == quotes
+    assert [payloads[i]["segments"][0]["segment_index"] for i in (1, 3, 4)] == indices
+    assert [w["items"][0]["content"] for w in payloads[-1]["chunks"]] == quotes
+    assert deadlines == [6, 7, 8, 8, 8, 8] and progress == [(1, 2), (2, 3), (3, 3)]
+    records = logs(client)
+    assert [r.finish_reason for r in records] == ["length", "stop", "length", "stop", "stop", "stop"]
+    assert records[-1].biz_type == "minutes_merge"
+    [final] = out["conclusions"]
+    [ref] = final["source_refs"]
+    assert (final["content"], ref["segment_index"], ref["quote"]) == (quotes[-1], indices[-1], quotes[-1])
+
+
+@pytest.mark.parametrize("mode", ["merge", "invalid", "reversed", "deadline"])
+def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    decisions = ["采用集中校验。", "改为分组校验。"]
+    assignments = ["林安负责整理核验记录。", "我负责汇总核验记录。"]
+    discussions = ["梳理核验流程。", "讨论交付安排。"]
+    notes = ["集中校验需要合并清单。", "是否需要抽查仍待确认。"]
+    raw = "\n".join(f"{speaker}：{discussions[i]}会议决定{decisions[i]}{assignments[i]}{notes[i]}{'附' * 4600}。"
+                    for i, speaker in enumerate(("周岚", "林安")))
+    mid = create(client, raw)["id"]
+    clock = [0]
+    config.llm_timeout_seconds, config.llm_total_timeout_seconds = 9, 10
+    monkeypatch.setattr(llm_client, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def respond(payload, attempt):
+        if attempt <= 2:
+            clock[0] += 4
+            [seg] = payload["segments"]
+            i = seg["segment_index"]
+            assert i == attempt - 1 and len(seg["text"]) <= llm_client.CHUNK_CHARS
+            def claim(quote):
+                return dict(content=quote, evidence=[dict(segment_index=i, quote=quote)])
+            conclusion, task = claim(decisions[i]), claim(assignments[i])
+            fields = dict(owner=None, owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+            items = [
+                dict(conclusion, **fields, item_type="conclusion"),
+                dict(task, **{**fields, "owner": "林安", "owner_status": "explicit"}, item_type="action_item"),
+            ]
+            if i == 1:
+                items.append(dict(claim(notes[i]), **fields, item_type="question"))
+            return dict(summary={"discussion": [claim(discussions[i])], "conclusions": [conclusion],
+                                 "actions": [task], "other": [claim(notes[i])]}, items=items)
+        first, last = payload["chunks"]
+        assert all(set(chunk) == {"chunk_index", "items"} for chunk in (first, last))
+        assert [first["chunk_index"], last["chunk_index"]] == [1, 2]
+        previous, duplicate = first["items"]
+        final, task, _ = last["items"]
+        assert duplicate["evidence"] == [{"segment_index": 0, "quote": assignments[0]}]
+        assert final["evidence"] == [{"segment_index": 1, "quote": decisions[1]}]
+        groups = [
+            dict(keep_id=final["id"], superseded_ids=[previous["id"]]),
+            dict(keep_id=task["id"], duplicate_ids=[duplicate["id"]]),
+        ]
+        if mode == "invalid":
+            # 非法归并不得部分生效，也不能凭空添加模型写入的引用。
+            groups[-1]["evidence"] = [{"segment_index": 9, "quote": "未说过的话"}]
+        if mode == "reversed" and attempt == 3:
+            groups[0] = dict(keep_id=previous["id"], superseded_ids=[final["id"]])
+        if mode == "deadline":
+            clock[0] += 3
+        return {"groups": groups}
+
+    calls = cloud(monkeypatch, config, respond)
+    progress = []
+    token = llm_client.batch_progress.set(lambda i, n: progress.append((i, n)))
+    try:
+        out = data(gen(client, mid))
+    finally:
+        llm_client.batch_progress.reset(token)
+    records = logs(client)
+    attempts = 2 if mode in ("reversed", "invalid") else 1
+    assert len(calls) == 2 + attempts and progress == [(1, 2), (2, 2)]
+    assert [r.biz_type for r in records] == ["minutes_extract"] * 2 + ["minutes_merge"] * attempts
+    if attempts == 2:
+        assert records[-2].error_category == "invalid_output" and records[-1].retried
+    if mode == "reversed":
+        assert "不能取代更晚或同窗的 superseded_ids" in calls[-1][-1]["content"]
+    assert records[-1].minutes_id == out["id"] and records[-1].prompt_version == "minutes-v3.7"
+    if mode in ("merge", "reversed"):
+        assert records[-1].status == "success"
+        assert [i["content"] for i in out["conclusions"]] == decisions[1:]
+        [task] = out["action_items"]
+        lines = out["summary"].splitlines()
+        assert "本次会议主要讨论：梳理核验流程；讨论交付安排。" in lines
+        assert "核心结论（共 1 项）：改为分组校验。" in lines
+        assert any(line.startswith("行动待办") and "汇总核验记录" in line for line in lines)
+        assert "其他重要信息：" + notes[1] in lines
+        assert "集中校验" not in out["summary"] and "整理核验记录" not in out["summary"]
+        assert [(r["segment_index"], r["quote"]) for r in task["source_refs"]] == list(enumerate(assignments))
+        assert [r["quote"] for r in out["conclusions"][0]["source_refs"]] == decisions[1:]
+    else:
+        assert records[-1].status == "failed"
+        assert records[-1].error_category == ("50401" if mode == "deadline" else "invalid_output")
+        assert [i["content"] for i in out["conclusions"]] == decisions and len(out["action_items"]) == 2
+
+
+def test_merge_repair_reports_bad_order_and_mismatched_type_together(client, config, monkeypatch):
+    first = ["暂定分批验收。", "复核由谁负责仍待确认。"]
+    last = ["会议决定统一验收。", "我负责复核。"]
+    turns = ["顾朗：" + "".join(first), "任枫：" + "".join(last)]
+    mid = create(client, "\n".join(turns))["id"]
+    monkeypatch.setattr(llm_client, "CHUNK_CHARS", max(map(len, turns)))
+
+    def extraction(index, quotes, kinds):
+        items = [dict(item_type=kind, content=q, evidence=[dict(quote=q, segment_index=index)],
+                      owner="任枫" if kind == "action_item" else None,
+                      owner_status="explicit" if kind == "action_item" else "unmentioned",
+                      due_date_raw=None, due_date_status="unmentioned") for q, kind in zip(quotes, kinds)]
+        return reply(json.dumps({"summary": {}, "items": items}))
+
+    calls = use_fake(monkeypatch, config, [
+        extraction(0, first, ["conclusion", "question"]), extraction(1, last, ["conclusion", "action_item"]),
+        reply('{"groups":[{"keep_id":1,"superseded_ids":[3]},{"keep_id":4,"duplicate_ids":[2]}]}'),
+        reply('{"groups":[{"keep_id":3,"superseded_ids":[1]},{"keep_id":4,"superseded_ids":[2]}]}'),
+    ])
+    out = data(gen(client, mid))
+    assert len(calls) == 4
+    feedback = calls[-1]["messages"][-1]["content"]
+    assert "第1组 keep_id=1(chunk 1, conclusion) 不能取代更晚或同窗的 superseded_ids=[3(chunk 2, conclusion)]" in feedback
+    assert "第2组 keep_id=4(chunk 2, action_item) 与 duplicate_ids=[2(chunk 1, question)] 的 item_type 不一致" in feedback
+    assert "前窗事项列入 superseded_ids" in feedback
+    assert not out["pending_items"]
+    assert [i["content"] for key in ("conclusions", "action_items") for i in out[key]] == last
 
 
 @pytest.mark.parametrize("upstream,status,code,count",[
@@ -215,9 +400,9 @@ def test_regeneration_guidance_in_every_provider_batch(client, config, monkeypat
     mid = create(client, "同步进展。\n继续讨论下一阶段。")["id"]
     first = data(gen(client, mid))
     monkeypatch.setattr(llm_client, "CHUNK_CHARS", 10)
-    calls = use_fake(monkeypatch, config, [reply(json.dumps(GOOD, ensure_ascii=False))]*2)
+    calls = use_fake(monkeypatch, config, [reply(json.dumps(GOOD, ensure_ascii=False))]*2 + [reply('{"groups":[]}')])
     result = data(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance=guidance))
-    assert result["revision_no"] == first["revision_no"] + 1 and len(calls) == 2
+    assert result["revision_no"] == first["revision_no"] + 1 and len(calls) == 3
     for call in calls:
         payload = json.loads(call["messages"][1]["content"])
         if expected is None:
@@ -245,9 +430,9 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     risk = {"content": "租金待确认", "evidence": [{"quote": "租金仍待确认。", "segment_index": 1}]}
     second = [{**risk, "content": "其他重要信息：" + risk["content"]}] if legacy_second_batch else {"other": [risk]}
     calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": summary, "items": []}))
-                                           for summary in ({"discussion": [overview]}, second)])
+                                           for summary in ({"discussion": [overview]}, second)] + [reply('{"groups":[]}')])
     result = data(gen(client, mid))
-    assert len(calls) == 2 and result["prompt_version"] == "minutes-v3.6.1"
+    assert len(calls) == 3 and result["prompt_version"] == "minutes-v3.7"
     assert "本次会议主要讨论：核对库存现状。" in result["summary"]
     assert "其他重要信息：租金待确认。" in result["summary"]
     assert [(r["segment_index"], r["anchor_texts"]) for r in result["summary_source_refs"]] == [

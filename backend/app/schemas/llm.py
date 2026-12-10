@@ -1,7 +1,7 @@
 """模型只能提交原话和候选句号，最终数据库坐标一律由后端计算。"""
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 
 from .api import Kind, Presence
 
@@ -34,6 +34,8 @@ class Candidate(Claim):
 
 class SummarySections(Structured):
     """模型逐栏给出自然语言和逐字依据，程序负责定位与渲染。"""
+    # 服务端记录归并已生效，概述兜底只能使用保留的事项。此标记不属于模型协议。
+    _reconciled: bool = PrivateAttr(default=False)
     discussion: list[Claim] = Field(default_factory=list)
     conclusions: list[Claim] = Field(default_factory=list)
     actions: list[Claim] = Field(default_factory=list)

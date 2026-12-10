@@ -29,7 +29,9 @@ def question(**parts):
 
 
 def test_decision_prompt_distinguishes_superseded_plans_from_cross_party_conflicts():
-    assert model.VERSION == "decision-v5"
+    assert model.VERSION == "decision-v6"
+    assert "行动项状态只反映该场会议当时的记录" in model.PROMPT and "后续会议或最新材料" in model.PROMPT
+    assert "next_actions" in model.PROMPT and "禁止性条款和硬约束" in model.PROMPT
     assert "核对全部当前生效材料" in model.PROMPT
     assert "conflicts 必须返回空数组 []" in model.PROMPT
     assert "按时间顺序写入 core_facts" in model.PROMPT and "不得列入 conflicts" in model.PROMPT
@@ -37,6 +39,8 @@ def test_decision_prompt_distinguishes_superseded_plans_from_cross_party_conflic
     assert "同一主体" not in model.PROMPT
     assert "同一项目或事项" in model.PROMPT and "并列双方原话与各自出处" in model.PROMPT
     assert "不同参与方" in model.PROMPT and "必须列入 conflicts" in model.PROMPT
+    assert "side_a_refs 与 side_b_refs 合计须引用至少两份不同材料" in model.PROMPT
+    assert "分别引用双方约束的原始出处" in model.PROMPT and "同一份汇总材料" in model.PROMPT
 
 
 def test_ref_merges_are_scoped_to_one_item_or_conflict_side():

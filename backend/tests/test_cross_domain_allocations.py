@@ -107,6 +107,39 @@ def test_cross_domain_meeting_lifecycle(client, config, monkeypatch, use_model):
     assert data(client.get(f"{BASE}/{b}/documents/{ref['document_id']}"))["is_deleted"]
     if use_model:
         assert len(calls) == 2
+        prompt = calls[-1][0]["content"]
+        assert "先逐一比对该项目的 conclusions 和 tasks" in prompt
+        assert "优先选择 update_conclusion" in prompt and "优先选择 update_task" in prompt
+
+
+def test_model_reconfirms_task_and_conclusion_without_field_changes(client, config, monkeypatch):
+    pid = data(client.post(PROJECTS, json={"name": "测量复核"}))["id"]
+    url = f"{PROJECTS}/{pid}"
+    task = data(client.post(url + "/tasks", json={"title": "整理标定记录", "owner": "任枫", "progress_note": "正在复核"}))
+    conclusion = data(client.post(url + "/conclusions", json={"content": "采用双探头记录", "note": "沿用现行规程"}))
+    mid, _ = minutes(client, "复核会", "2027-05-06T10:00", "任枫：我负责整理标定记录。\n顾朗：会议决定采用双探头记录。")
+
+    def answer(ctx, _):
+        rows = []
+        for item in ctx["items"]:
+            kind = "task" if item["item_type"] == "action_item" else "conclusion"
+            target, = ctx["projects"][0][kind + "s"]
+            rows.append({"minutes_item_id": item["id"], "project_id": pid, "target_action": "update_" + kind,
+                         "target_" + kind + "_id": target["id"], "proposed_payload": {}})
+        return {"allocations": rows}
+
+    calls = cloud(monkeypatch, config, answer)
+    suggestions = suggest(client, mid)
+    rows = {r["target_action"]: r for r in suggestions["allocations"]}
+    assert len(calls) == 1 and set(rows) == {"update_task", "update_conclusion"}
+    assert all(r["proposed_payload"] == {} for r in rows.values())
+    accept(client, mid, suggestions)
+    for kind, original, fields in (("task", task, ("title", "owner", "progress_note", "status")),
+                                   ("conclusion", conclusion, ("content", "note"))):
+        current, = data(client.get(url + "/" + kind + "s"))
+        assert current["id"] == original["id"] and all(current[f] == original[f] for f in fields)
+        assert current["last_source_minutes_item_id"] == rows["update_" + kind]["minutes_item_id"]
+        assert current["last_source_refs"] and current["last_source_meeting_id"] == mid
 
 
 def test_offline_abstains_on_lexical_overlap_and_ambiguous_links(client):
