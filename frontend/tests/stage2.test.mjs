@@ -62,7 +62,7 @@ test('跨会议的每条出处优先使用自己的会议，旧引文可用当�
   assert.equal(sourceLocation({ ...ref, meeting_id: undefined }), null)
   assert.equal(highlightSegment(codepoints('开场。𠮷😀。'), { segment_index: 1, char_start: 3, char_end: 6 }, querySource(link.query)).mark, '𠮷😀')
   assert.equal(querySource({ ...link.query, end: '1' }), null)
-  assert.equal(querySource({ ...link.query, seg: ['1'] }), null)
+  assert.equal(querySource({ ...link.query, segment: ['1'] }), null)
 })
 
 const row = (id, type = 'conclusion', more = {}) => ({ minutes_item_id: id, item_type: type, content: '回滚镜像已验证', item_status: 'open', ...more })
@@ -97,14 +97,21 @@ test('编辑该事项新建的任务保持创建动作与原编号，不覆盖�
   assert.deepEqual(buildAllocations(data, { 7: draft }, [7]).allocations[0], {
     minutes_item_id: 7, decision: 'assign_existing', project_id: 8, target_action: 'create_task', task_payload: { owner: '陈晨' } })
 })
-test('切换已有条目重新读取表单，新选目标没有实际修改时不提交', () => {
+test('原有任务可用空修改确认，更新结论优先采用本场内容且可保留旧值', () => {
   const r = row(3), d = allocationDraft(r)
   Object.assign(d, { decision: 'assign_existing', projectId: 8 })
   chooseTarget(d, r, 'update_task', 4, { tasks: [task], conclusions: [] })
   assert.equal(d.fields.deadline, task.due_date)
-  assert.throws(() => buildAllocations(data, { 3: d }, [3]), /已有条目的修改/)
+  const submission = () => buildAllocations(data, { 3: d }, [3]).allocations[0]
+  assert.deepEqual(submission().task_payload, {})
   chooseTarget(d, r, 'update_conclusion', 6, { tasks: [], conclusions: [{ id: 6, content: '旧结论', note: '确认过' }] })
-  assert.deepEqual([d.fields.title, d.fields.content, d.fields.note], ['', '旧结论', '确认过'])
+  assert.deepEqual([d.fields.title, d.fields.content, d.fields.note], ['', r.content, '确认过'])
+  assert.deepEqual(submission().conclusion_payload, { content: r.content })
+  d.fields.content = '旧结论'
+  assert.deepEqual(submission().conclusion_payload, {})
+  chooseTarget(d, r, 'update_conclusion', 6, { tasks: [], conclusions: [{ id: 6, content: '旧结论' }] }, { content: '建议复核新版', note: '待查验' })
+  assert.equal(d.fields.content, '建议复核新版')
+  assert.deepEqual(submission().conclusion_payload, { content: '建议复核新版', note: '待查验' })
 })
 test('项目任务状态按固定顺序和中文显示，修改期限能同步清空旧日期', () => {
   assert.deepEqual(statusOptions.map(s => s.label), ['进行中', '已完成', '未开始', '已取消'])
@@ -145,4 +152,31 @@ test('人工将建议改回原状态，提交时以屏幕上的最终值为准',
   draft.fields.status = 'in_progress'
   const body = buildAllocations(data, { 5: draft }, [5])
   assert.deepEqual(body.allocations[0].task_payload, { status: 'in_progress', due_date: '2026-12-21' })
+})
+
+test('从来源链接同时找到纪要事项与引文，兼容只有段号或事项的老记录', async () => {
+  const { citedMinute } = await import('../src/utils/minutesDraft.ts')
+  const { meetingLinkLocation } = await import('../src/utils/project.ts')
+  const ref = { meeting_id: 2, document_id: 8, segment_index: 0, char_start: 12, char_end: 21 }
+  const adjacent = { ...ref, char_start: 0, char_end: 9 }
+  const draft = { rows: [{ id: 3, source_refs: [adjacent] }, { id: 4, source_refs: [ref] }], summary_source_refs: [ref] }
+  const { query } = meetingLinkLocation(2, ref, 4)
+  assert.deepEqual(query, { doc: '8', segment: '0', start: '12', end: '21', item: '4' })
+  assert.deepEqual(citedMinute(draft, query.item, querySource(query)), { target: 4, link: { target: 4, index: 0, source: ref } })
+  assert.equal(citedMinute(draft, null, querySource({ ...query, segment: undefined, seg: '0' })).target, 4)
+  assert.equal(citedMinute(draft, '3', null).link.source, adjacent)
+  assert.equal(citedMinute(draft, '999', null), undefined)
+  assert.deepEqual(meetingLinkLocation(5, ref, 9), { path: '/meetings/5', query: { item: '9' } })
+  assert.equal(sourceLocation(ref, 5, 9).query.item, undefined)
+})
+
+test('详情返回原入口，直接打开详情则走所属列表并经过路由守卫', async t => {
+  const { goBack } = await import('../src/utils/navigation.ts')
+  const calls = [], router = { back: () => calls.push('后退'), push: path => calls.push(path) }
+  globalThis.window = { history: { state: { back: '/projects/3' } } }
+  t.after(() => { delete globalThis.window })
+  goBack(router, '/meetings')
+  window.history.state = null
+  goBack(router, '/meetings')
+  assert.deepEqual(calls, ['后退', '/meetings'])
 })

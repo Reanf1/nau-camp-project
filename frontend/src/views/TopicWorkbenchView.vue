@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { goBack } from '../utils/navigation'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { getTopic, listDecisions, listMaterials } from '../api/stage3'
 import type { DecisionAnswerOut, DecisionRef, MaterialOut, Snapshot, TopicOut } from '../types/stage3'
 import { topicError } from '../utils/topic'
@@ -12,10 +13,12 @@ import RealtimeVoice from '../components/RealtimeVoice.vue'
 import DecisionAnswer from '../components/DecisionAnswer.vue'
 import SourceRevisionDrawer from '../components/SourceRevisionDrawer.vue'
 import AppSelect from '../components/AppSelect.vue'
-const id = Number(useRoute().params.id),
+const router = useRouter(), id = Number(useRoute().params.id),
   topic = ref<TopicOut>(),
   materials = ref<MaterialOut[]>([]),
   answers = ref<DecisionAnswerOut[]>([])
+const mode = ref<'question' | 'voice'>('question'), voice = ref<InstanceType<typeof RealtimeVoice>>()
+const resultPanel = ref<HTMLElement>()
 const selected = ref<number>(),
   active = computed(() => answers.value.find((a) => a.id === selected.value))
 const source = ref<{
@@ -88,6 +91,7 @@ function showAnswer(a: DecisionAnswerOut) {
   if (a.topic_id !== id) return
   answers.value = [a, ...answers.value.filter((old) => old.id !== a.id)].sort((x, y) => y.id - x.id)
   selected.value = a.id
+  void nextTick(() => resultPanel.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
 }
 function view(s: Snapshot, r: DecisionRef) {
   source.value = {
@@ -108,7 +112,7 @@ function read(m: MaterialOut) {
 }
 </script>
 <template>
-  <RouterLink class="back-link" to="/topics">← 返回决策主题</RouterLink>
+  <button class="back-link" type="button" @click="goBack(router, '/topics')">← 返回</button>
   <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取主题</button></p>
   <p v-if="loading" class="paper empty" role="status">正在读取决策工作台…</p>
   <template v-else-if="topic && !error">
@@ -121,9 +125,17 @@ function read(m: MaterialOut) {
     <div class="topic-grid">
       <TopicMaterials :topic-id="id" :materials="materials" :refresh="refresh" @update="update" @view="read" />
       <div class="panel-stack">
-        <DecisionQuestion :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />
-        <RealtimeVoice :topic-id="id" :count="materials.length" @answer="showAnswer" />
         <section class="paper editor-section topic-flow">
+          <h2>向材料提问</h2>
+          <div class="work-tabs question-tabs" aria-label="提问方式">
+            <button :aria-pressed="mode === 'question'" @click="mode = 'question'">文字 / 音频提问</button>
+            <button :aria-pressed="mode === 'voice'" @click="mode = 'voice'">实时语音对话</button>
+            <span v-if="voice?.connected && mode === 'question'" class="tag" role="status">{{ voice.status }}</span>
+          </div>
+          <DecisionQuestion v-show="mode === 'question'" :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />
+          <RealtimeVoice v-show="mode === 'voice'" ref="voice" :topic-id="id" :count="materials.length" @answer="showAnswer" />
+        </section>
+        <section ref="resultPanel" class="paper editor-section topic-flow analysis-records">
           <h2>
             分析记录 <span class="count">{{ answers.length }}</span>
           </h2>
@@ -136,8 +148,8 @@ function read(m: MaterialOut) {
               "
           /></label>
           <p v-else class="meta">暂无已发布的分析。</p>
+          <DecisionAnswer v-if="active" :key="active.id" :answer="active" @view="view" />
         </section>
-        <DecisionAnswer v-if="active" :key="active.id" :answer="active" @view="view" />
       </div>
     </div>
     <SourceRevisionDrawer
@@ -189,7 +201,9 @@ function read(m: MaterialOut) {
   max-height: 12rem;
   margin-top: 0.8rem;
 }
-.decision-result > section {
+.analysis-records { scroll-margin-top: 1rem; }
+.question-tabs { align-items: center; }
+.analysis-records > .decision-result, .decision-result > section {
   border-top: 1px solid var(--line);
   padding-top: 1rem;
   margin-top: 1rem;

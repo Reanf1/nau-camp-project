@@ -2,7 +2,7 @@
 
 > **文档版本** v3.9，全三阶段（T1 单场纪要 + T2 项目跟进 + T3 多源决策与全双工实时语音）已完成并验收通过
 > **最后更新** 2026-12-09
-> **回归结果** 后端 313 项 pytest，前端 89 项单测（全站 0 个原生 `<select>`）。接口契约见 [stage1-api.md](stage1-api.md) · [stage2-api.md](stage2-api.md) · [stage3-api.md](stage3-api.md)，双线实测记录见 [stage1-test-report.md](stage1-test-report.md) · [stage2-test-report.md](stage2-test-report.md) · [stage3-test-report.md](stage3-test-report.md)。
+> **回归结果** 后端 316 项 pytest，前端 96 项单测（全站 0 个原生 `<select>`）。接口契约见 [stage1-api.md](stage1-api.md) · [stage2-api.md](stage2-api.md) · [stage3-api.md](stage3-api.md)，双线实测记录见 [stage1-test-report.md](stage1-test-report.md) · [stage2-test-report.md](stage2-test-report.md) · [stage3-test-report.md](stage3-test-report.md)。
 > **代码主目录**：`nau-camp-project/`（独立 GitHub 仓库 `Reanf1/nau-camp-project`，`main` 分支）  
 > **工程参考**：`docs/材料/environment.html`、`backend/app/README.md`、`db/README.md`、`frontend/README.md`、`scripts/README.md`、`backend/tests/README.md`
 
@@ -417,7 +417,7 @@ erDiagram
 | --- | --- | --- |
 | **阶段一：基础底座与单场会议纪要** | 补齐后端核心基础（配置、日志、`trace_id`、统一错误码、SQLite/MySQL 兼容连接、迁移表、防重表、模型重试和排查日志）与前端请求封装；实现 7 张基础表、选填信息和空值保护、多版本原文与分句、三道检查与优先检查提示、左右分栏编辑器、未保存提醒与二次确认、覆盖重生成、三格式导出 | 健康检查与能力接口正常；空库走通单场会议全流程；阶段一 11 项验收全通过；用真实长逐字稿验证定位准、不编造 |
 | **阶段二：项目多轮跟进与状态留痕（已完成）** | 完成 `002`–`005` 迁移（多对多关联、项目任务与结论台账、历史事件快照、持久化后台任务队列、失源保留与改期提醒）；接通百炼云端文件转写与声学说话人分离（支持 100 MiB / 60 分钟与格式内容深度校验）；实现逐段核听校对、会议内一步归属写入（含待新建项目联动与重名拦截）、按会议时间截断的只读项目进度、4 页签项目台账、乐观锁并发编辑、改稿失源处置与删会回滚 | 后端 251 项 pytest + 前端 65 项单测全通过；SQLite 与 MySQL 8.0 迁移全通过；完成隔离库真实云端大模型/ASR 与真实浏览器全流程点选验收，并产出[阶段二测试报告](stage2-test-report.md)（14 条实测记录）与 T2 脱敏样例 |
-| **阶段三：多源决策分析、全双工实时语音与整体收口（已完成）** | 完成 `006_phase3_decisions.sql` 迁移（决策主题、3–5 份锁定版本材料、分析历史与 `speech_job.topic_id`）；实现多格式文档解析（含 Excel 公式缓存值与文字型 PDF 页码）、`deepseek-v4.1-flash-1017` 五步研判与五项保护（默认关闭思考模式并支持思考耗尽/格式异常自动降级单次重试）、单次调用防重与 `40904` 拦截、短音频提问、`qwen3-tts-flash` 缓存朗读及基于 `qwen-audio-3.1-realtime-flash` 的 WebSocket 全双工实时语音（来源白名单校验、可调 VAD、首帧锁定设置、40ms 早期插话三步打断与工具调用落库）；补齐 `stage3-api.md`、`stage3-test-report.md` 与全三阶段脱敏样例 | 不依赖 T2 即可独立跑通 T3 全流程；后端 313 项 pytest + 前端 89 项单测全绿；SQLite & MySQL 8.0.46 `001`–`006` 迁移全通过；主控与独立 Codex 双线真实云端 + 无头 Edge 全链路实机验收通过 |
+| **阶段三：多源决策分析、全双工实时语音与整体收口（已完成）** | 完成 `006_phase3_decisions.sql` 迁移（决策主题、3–5 份锁定版本材料、分析历史与 `speech_job.topic_id`）；实现多格式文档解析（含 Excel 公式缓存值与文字型 PDF 页码）、`deepseek-v4.1-flash-1017` 五步研判与五项保护（默认关闭思考模式并支持思考耗尽/格式异常自动降级单次重试）、单次调用防重与 `40904` 拦截、短音频提问、`qwen3-tts-flash` 缓存朗读及基于 `qwen-audio-3.1-realtime-flash` 的 WebSocket 全双工实时语音（来源白名单校验、可调 VAD、首帧锁定设置、40ms 早期插话三步打断与工具调用落库）；补齐 `stage3-api.md`、`stage3-test-report.md` 与全三阶段脱敏样例 | 不依赖 T2 即可独立跑通 T3 全流程；后端 316 项 pytest + 前端 96 项单测全绿；SQLite & MySQL 8.0.46 `001`–`006` 迁移全通过；主控与独立 Codex 双线真实云端 + 无头 Edge 全链路实机验收通过 |
 
 ---
 

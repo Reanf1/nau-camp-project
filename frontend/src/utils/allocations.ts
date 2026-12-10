@@ -44,9 +44,15 @@ export function chooseTarget(draft: AllocationDraft, row: AllocationOut, action:
     values.due_time_display = suggested.due_date ?? suggested.due_date_raw ?? null
     values.due_date_raw = suggested.due_date_raw ?? null
   }
+  // 新选结论默认采用本场会议的说法，仍以原条目为基准计算修改。
+  if (action === 'update_conclusion' && existing && suggested.content == null) values.content = row.content
   draft.fields = itemFields(values)
   draft.base = { ...draft.fields }
   draft.proposed = { ...suggested }
+  if (action === 'update_conclusion' && existing && 'content' in existing) {
+    draft.base.content = existing.content
+    delete draft.proposed.content
+  }
 }
 export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec: SuggestedTarget, items?: ProjectItems, groups = new Map<string, NewProject>()) {
   const key = rec.draft_key, name = rec.proposed_new_project_name?.trim()
@@ -92,7 +98,6 @@ export function buildAllocations(data: AllocationsOut, choices: Record<number, A
     const payload = { ...d.proposed, ...edited }
     if ('owner' in edited) delete payload.owner_status
     if ('due_date' in edited) delete payload.due_date_status
-    if (targetId && !Object.keys(payload).length) throw new Error('请填写这次会议对已有条目的修改')
     if (kind === 'task') {
       if (targetId) entry.target_task_id = targetId
       entry.task_payload = payload

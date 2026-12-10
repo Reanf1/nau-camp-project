@@ -111,7 +111,8 @@ def write(session, project, kind, entity, payload, *, meeting=None, item=None, d
             entity.origin_minutes_item_id = item.id
         session.add(entity)
     else:
-        if not patch:
+        # 会议可再次确认同一条目，仅记录本场事项与出处。
+        if not patch and (meeting is None or item is None):
             raise invalid("请填写要修改的字段")
         entity.revision_no += 1
         if origin and item:
@@ -149,22 +150,58 @@ def get_entity(session, project, kind, eid, *, allow_deleted=False):
     return entity
 
 
-def public(session, kind, entity):
-    meeting = session.get(Meeting, entity.last_source_meeting_id) if entity.last_source_meeting_id else None
-    common = dict(
-        id=entity.id,
-        project_id=entity.project_id,
-        **values(kind, entity),
-        revision_no=entity.revision_no,
-        created_at=entity.created_at,
-        updated_at=entity.updated_at,
-        last_source_meeting_id=entity.last_source_meeting_id,
-        last_source_meeting_title=meeting.title if meeting else None,
-        last_source_meeting_deleted=bool(meeting and meeting.deleted),
+def _entity_outputs(session, kind, query):
+    model = MODELS[kind]
+    # 与撤回重建使用同一贡献顺序。人工修改也是贡献，不能跳过它去取较早的会议引文。
+    latest = (
+        contribution_query(model.project_id)
+        .with_only_columns(ProjectEvent.id)
+        .where(getattr(ProjectEvent, kind + "_id") == model.id)
+        .order_by(func.coalesce(ProjectEvent.sequence_no, ProjectEvent.id).desc(), ProjectEvent.id.desc())
+        .correlate(model)
+        .limit(1)
+        .scalar_subquery()
     )
-    if kind == "task":
-        return TaskOut(**common, task_code=entity.task_code, origin_minutes_item_id=entity.origin_minutes_item_id)
-    return ConclusionOut(**common, conclusion_code=code(kind, entity))
+    query = (
+        query.add_columns(
+            Meeting.title, Meeting.deleted, ProjectEvent.source_minutes_item_id, ProjectEvent.source_refs
+        )
+        .outerjoin(Meeting, Meeting.id == model.last_source_meeting_id)
+        .outerjoin(
+            ProjectEvent,
+            (ProjectEvent.id == latest)
+            & (ProjectEvent.source_kind == "meeting")
+            & (ProjectEvent.meeting_id == Meeting.id)
+            & Meeting.deleted.is_(False),
+        )
+    )
+    for entity, title, deleted, item_id, refs in session.execute(query):
+        refs = refs or []
+        if any(ref.get("meeting_id") is None for ref in refs):
+            refs = refs_with_meetings(session, refs)
+        common = dict(
+            id=entity.id,
+            project_id=entity.project_id,
+            **values(kind, entity),
+            revision_no=entity.revision_no,
+            created_at=entity.created_at,
+            updated_at=entity.updated_at,
+            last_source_meeting_id=entity.last_source_meeting_id,
+            last_source_meeting_title=title,
+            last_source_meeting_deleted=bool(deleted),
+            last_source_minutes_item_id=item_id,
+            last_source_refs=refs,
+        )
+        if kind == "task":
+            yield TaskOut(
+                **common, task_code=entity.task_code, origin_minutes_item_id=entity.origin_minutes_item_id
+            )
+        else:
+            yield ConclusionOut(**common, conclusion_code=code(kind, entity))
+
+
+def public(session, kind, entity):
+    return next(_entity_outputs(session, kind, select(MODELS[kind]).filter_by(id=entity.id)))
 
 
 def list_entities(session, pid, kind):
@@ -172,7 +209,7 @@ def list_entities(session, pid, kind):
     q = select(model).filter_by(project_id=pid, deleted=False)
     if kind == "task":
         q = q.order_by(case(TASK_ORDER, value=model.status, else_=4))
-    return [public(session, kind, e) for e in session.scalars(q.order_by(model.id))]
+    return list(_entity_outputs(session, kind, q.order_by(model.id)))
 
 
 def event_out(session, event):

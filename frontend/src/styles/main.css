@@ -30,6 +30,9 @@
   --el-bg-color: #fafbf6;
   --el-border-radius-base: 2px;
   --el-border-radius-small: 2px;
+}
+/* 会议页按需加载组件库；首次打开任一模块都沿用相同的字体。 */
+html:root {
   --el-font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 
@@ -54,13 +57,12 @@ body {
   --source-wash: #fff4d5;
   --line: #cbd4ca;
   --muted: #52695e;
-  --serif: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
 }
 h1, h2, h3, h4, p { margin: 0; }
 h1, h2, h3, h4 { color: var(--ink); overflow-wrap: anywhere; }
-h1 { font: 600 clamp(2.2rem, 4vw, 3.35rem)/1.22 var(--serif); }
+h1 { font: 600 clamp(2.2rem, 4vw, 3.35rem)/1.22 var(--el-font-family); }
 h2 { font: 650 1.22rem/1.4 var(--el-font-family); }
-h3 { font: 650 1.02rem/1.45 var(--el-font-family); }
+h3, .task-group-title { color: var(--ink); font: 650 1.02rem/1.45 var(--el-font-family); }
 h4, .fields-heading { font: 600 .9rem/1.45 var(--el-font-family); color: #355447; }
 a { color: inherit; text-decoration: none; }
 button, .button, input, textarea { font: inherit; }
@@ -106,6 +108,7 @@ input, textarea, .app-select {
 textarea { resize: vertical; line-height: 1.7; }
 /* 保留按钮代理的文件选择器原生隐藏行为。 */
 input[type="file"][hidden] { display: none; }
+input::file-selector-button { font-family: var(--el-font-family); }
 input::placeholder, textarea::placeholder { color: #6d7a71; }
 /* 所有选择器共用表单高度；弹层以触发控件的视口坐标定位，只向下展开。 */
 button.app-select { display: flex; justify-content: space-between; height: 2.55rem; text-align: left; font: inherit; }
@@ -126,7 +129,7 @@ small { font: 400 .77rem var(--el-font-family); color: var(--muted); }
 .masthead { background: var(--ink); color: #f6f6de; border-bottom: 3px solid #a7bf6d; }
 .mast-inner, .workspace { width: min(1440px, 100%); padding-inline: clamp(1rem, 4.2vw, 4.5rem); margin: auto; }
 .mast-inner { display: flex; align-items: center; gap: clamp(1.4rem, 4.6vw, 5rem); min-height: 4.25rem; }
-.brand { display: flex; align-items: center; gap: .7rem; font: 600 1.25rem var(--serif); white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: .7rem; font: 600 1.25rem var(--el-font-family); white-space: nowrap; }
 .brand-mark, .document-symbol {
   display: flex; flex-direction: column; justify-content: center; gap: 4px;
   width: 1.65rem; height: 1.95rem; padding: .28rem; border: 1.5px solid #a7bf6d; border-radius: 2px;
@@ -301,7 +304,7 @@ button.source-chip[aria-pressed="true"], button.source-chip[aria-pressed="true"]
 .transcript-pane > .meta, .version-switch { margin-top: .8rem; }
 .segment-list { margin-top: .8rem; overflow: auto; max-height: max(20rem, calc(100dvh - 15rem)); overscroll-behavior: contain; scrollbar-gutter: stable; }
 .segment { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: .3rem; padding: .85rem .25rem; border-top: 1px solid var(--line); }
-.sentence-no { color: #62766a; font: .82rem/1.8 monospace; }
+.sentence-no { color: #62766a; font: .82rem/1.8 var(--el-font-family); }
 .speaker { color: #39543e; font-size: .82rem; }
 .segment p { line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
 .segment.highlighted { background: var(--source-wash); }
@@ -359,6 +362,9 @@ label.check { display: inline-flex; align-items: center; gap: .4rem; font-weight
 .return-item { display: none; }
 @media (max-width: 880px) {
   .return-item { display: inline-flex; }
+  /* 原文在页面末尾，预留半屏（含页面已有的底部留白），最后一句也能居中。 */
+  .source-landing { margin-bottom: max(0px, calc(50dvh - 4rem)); }
+  .source-landing:has(.return-item) > .section-head { position: sticky; top: .5rem; z-index: 1; background: var(--paper); }
   .project-work-grid .segment-list { max-height: min(65dvh, max(7rem, calc(100dvh - 9rem))); }
 }
 .audio-draft audio, .editor-section audio { width: 100%; margin: .8rem 0; }
@@ -378,6 +384,8 @@ details > .check { display: flex; margin: .45rem 0; }
 .app-dialog .item-fields, .app-dialog .item-fields .form-grid { gap: 1rem; }
 .item-fields .form-grid { margin-block: 0; }
 .editor-section > h3, .editor-section > div > h3 { margin-top: 1rem; }
+.allocation-original { margin-top: .9rem; padding: .85rem 1rem; background: #f1f5ec; border: 1px solid #d2ddd0; border-radius: 5px; }
+.allocation-original p { margin-top: .45rem; line-height: 1.65; white-space: pre-wrap; }
 .fields-heading { margin: 1.05rem 0 .65rem; padding-top: .85rem; border-top: 1px solid #d6dfd3; }
 .item-link { display: block; width: fit-content; max-width: 100%; height: auto; text-align: left; border: 0;
   padding: .35rem 0; color: var(--ink); background: transparent; font-weight: 650; overflow-wrap: anywhere; }
@@ -389,7 +397,7 @@ details > .check { display: flex; margin: .45rem 0; }
   width: 100%; padding: .68rem .8rem; border-bottom: 1px solid #e2e8e0; border-radius: 4px; line-height: 1.6; }
 .overview-list .item-link:last-child { border-bottom-color: transparent; }
 .overview-list .item-link:hover { background: #eef3e8; text-decoration: none; }
-.code-badge { padding: .12rem .38rem; color: #355447; background: #eaf0e5; border-radius: 3px; font: 600 .78rem/1.5 ui-monospace, monospace; }
+.code-badge { padding: .12rem .38rem; color: #355447; background: #eaf0e5; border-radius: 3px; font: 600 .78rem/1.5 var(--el-font-family); }
 .overview-text, .item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .project-item > * + * { display: block; margin-block: .85rem 0; }
 .project-item > .action-meta { display: flex; }

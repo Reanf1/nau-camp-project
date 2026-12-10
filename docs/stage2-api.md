@@ -111,6 +111,8 @@
 
 清单仅返回有效条目。任务按进行中、已完成、未开始、已取消排序，同状态按条目 ID 正序。任务编号为 T-001 等，结论编号为 C-001 等。业务结论使用 content 和可选 note。更新可选文本字段时，省略表示保留，传 null 表示清空。仅传 owner 或 due_date 时会推导相应明确程度；明确程度为 explicit 时须有具体值。各清单提供最近来源会议的编号、标题和删除标记，纯手工条目可无会议。
 
+条目的最新有效贡献来自会议时，`last_source_minutes_item_id` 指向该会议的来源事项，`last_source_refs` 给出可高亮的原文引文，每条含所属文档的 `meeting_id`。撤回贡献后按剩余有效历史重算。最新贡献来自项目内人工修改、无会议来源或来源会议已删除时，这两个字段分别返回 `null` 和 `[]`。人工修改后仍可用 `last_source_meeting_id` 查看最近参与的会议。
+
 项目详情与会议归属分别在 `stale_items` 列出本项目或本会议中已失去现行纪要来源的有效条目。改稿重新生成前已写入的贡献继续有效，提醒按项目、来源会议与目标条目汇总。`action_kind` 标明旧事项曾新建或推进该目标。向处置接口传 entity_type、entity_id、source_meeting_id 和 decision。keep 确认保留这些旧贡献，withdraw 仅撤回该组旧贡献，按其余有效会议和手工历史重建目标，无剩余贡献时软删除。重复处置或来源已变化时返回 409/40903。两种操作均写入项目人工操作历史（keep_stale_item、withdraw_stale_item），可查来源与快照。已处理的提示消失。当该会议在项目中所有失源提醒及仍待确认的新版事项均已处理，且纪要与原文一致时，needs_resync 恢复为 false。
 
 ### 在会议内确认归属
@@ -123,7 +125,9 @@
 
 已有匹配项目时优先推荐该项目。即使项目库为空，也只有原文明示了有名称和清晰工作边界的独立项目或专项工作，才建议按原文名称新建。不同的新项目各用一个 draft_key，同一项目的结论和行动项共用同一键和全称。闲聊、单次通知和归属不明确的事项留空。
 
-模型输入包括本场会议的生效原文全文、正式行动项和结论及其引文，以及所有有效项目的有效任务和结论。服务端逐组在事项内容、引文和本场生效原文中查证建议的项目全称。全称只在开场出现、后续用简称时也可通过。仅在会议标题出现或完全缺少依据的名称会清空，该组事项显示为暂不归属。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。更新须传对应目标 ID 和至少一个有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
+模型输入包括本场会议的生效原文全文、正式行动项和结论及其引文，以及所有有效项目的有效任务和结论。服务端逐组在事项内容、引文和本场生效原文中查证建议的项目全称。全称只在开场出现、后续用简称时也可通过。仅在会议标题出现或完全缺少依据的名称会清空，该组事项显示为暂不归属。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。模型建议更新时须给出对应目标 ID 和有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
+
+人工确认 `update_task` 或 `update_conclusion` 须传对应的目标 ID。`progress_note` 与 `note` 均可省略。本场会议仅再次确认同一条目时，可传空的 `task_payload: {}` 或 `conclusion_payload: {}`，也可省略该载荷。条目保留其业务字段，修订号递增，历史记录本场事项、引文及变更前后快照。
 
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
@@ -702,6 +706,8 @@ interface TaskOut {
   last_source_meeting_id: number | null
   last_source_meeting_title: string | null
   last_source_meeting_deleted: boolean
+  last_source_minutes_item_id: number | null
+  last_source_refs: Array<ProjectRef>
   deleted: boolean
   task_code: string
   description: string | null
@@ -728,6 +734,8 @@ interface ConclusionOut {
   last_source_meeting_id: number | null
   last_source_meeting_title: string | null
   last_source_meeting_deleted: boolean
+  last_source_minutes_item_id: number | null
+  last_source_refs: Array<ProjectRef>
 }
 
 // 新版业务快照保存全部业务字段。旧审批只能回填当时已保存的字段。

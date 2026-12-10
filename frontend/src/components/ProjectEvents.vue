@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { EventOut } from '../types/stage2'
 import { localMinute, meetingTime } from '../utils/meetingForm'
+import { meetingLinkLocation } from '../utils/project'
 import ProjectFieldDiff from './ProjectFieldDiff.vue'
 import ProjectSources from './ProjectSources.vue'
 
@@ -24,9 +25,9 @@ const actions: Record<EventOut['action'], string> = { create_task: '新增任务
         <span v-if="event.source_kind === 'manual'">项目内修改</span>
         <span v-else-if="event.source_kind === 'system'">随会议删除自动撤回</span>
         <span v-if="event.meeting_deleted">{{ meetingTime({ meeting_datetime: event.meeting_datetime ?? undefined }) }} 来源会议已删除（{{ event.meeting_title || '原名未记录' }}）</span>
-        <RouterLink v-else-if="event.meeting_id" class="text-link" :to="'/meetings/' + event.meeting_id">相关会议 · {{ meetingTime({ meeting_datetime: event.meeting_datetime ?? undefined }) }} {{ event.meeting_title || '查看会议' }}</RouterLink></p>
+        <RouterLink v-else-if="event.meeting_id" class="text-link" :to="meetingLinkLocation(event.meeting_id, event.source_refs[0], event.source_minutes_item_id)">相关会议 · {{ meetingTime({ meeting_datetime: event.meeting_datetime ?? undefined }) }} {{ event.meeting_title || '查看会议' }}</RouterLink></p>
       <ProjectFieldDiff v-if="event.target_type !== 'meeting' && !event.affected_items.length" :before="event.action === 'keep_stale_item' ? null : event.before_snapshot" :after="event.after_snapshot" />
-      <ProjectSources :refs="event.source_refs" :meeting-id="event.meeting_id" />
+      <ProjectSources :item-id="event.source_minutes_item_id" :refs="event.source_refs" :meeting-id="event.meeting_id" />
       <ul v-if="event.affected_items.length" class="affected-items" aria-label="随会议撤回的条目"><li v-for="item in event.affected_items" :key="item.entity_type + item.id">
         {{ item.entity_type === 'task' ? '任务' : '结论' }} {{ item.code }} · {{ item.title }} <span class="tag">{{ item.disposition === 'deleted' ? '已删除' : '已恢复' }}</span>
         <ProjectFieldDiff :before="item.before_snapshot" :after="item.after_snapshot" /></li></ul>

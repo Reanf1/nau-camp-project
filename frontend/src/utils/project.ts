@@ -13,13 +13,22 @@ export const projectSourcePane: InjectionKey<{
   show: (button: string, source: ProjectRef) => Promise<void>
 }> = Symbol('会议原文侧栏')
 
-export function sourceLocation(ref: ProjectRef, meetingId?: number | null) {
+export function meetingLinkLocation(meetingId: number, ref?: ProjectRef, itemId?: number | null) {
+  const query: Record<string, string> = {}
+  if (ref && (ref.meeting_id ?? meetingId) === meetingId) Object.assign(query, { doc: String(ref.document_id), segment: String(ref.segment_index), start: String(ref.char_start), end: String(ref.char_end) })
+  // 引文可来自另一场会议，仅把事项编号交给它所属的会议。
+  if (itemId) query.item = String(itemId)
+  return { path: '/meetings/' + meetingId, query }
+}
+export function sourceLocation(ref: ProjectRef, meetingId?: number | null, itemId?: number | null) {
   const mid = ref.meeting_id ?? meetingId
   if (!mid) return null
-  return { path: '/meetings/' + mid, query: { doc: String(ref.document_id), seg: String(ref.segment_index), start: String(ref.char_start), end: String(ref.char_end) } }
+  const location = meetingLinkLocation(mid, ref, mid === meetingId ? itemId : null)
+  location.query.focus = 'source'
+  return location
 }
 export function querySource(query: Record<string, unknown>): Ref | null {
-  const values = [query.doc, query.seg, query.start, query.end]
+  const values = [query.doc, query.segment ?? query.seg, query.start, query.end]
   if (!values.every(v => typeof v === 'string' && /^\d+$/.test(v))) return null
   const offsets = values.map(Number)
   if (!offsets.every(Number.isSafeInteger)) return null

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProgressBar from './ProgressBar.vue'
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import { realtimeUrl } from '../api/stage3'
 import type { ClientVoiceEvent, DecisionAnswerOut, ServerVoiceEvent, TurnMode } from '../types/stage3'
@@ -11,7 +12,6 @@ import AppSelect from './AppSelect.vue'
 const props = withDefaults(defineProps<{ topicId: number; count?: number }>(), { count: 0 })
 const emit = defineEmits<{ answer: [value: DecisionAnswerOut] }>()
 const caps = inject(capabilitiesKey),
-  expanded = ref(false),
   ready = ref(false),
   connected = ref(false),
   status = ref('未连接')
@@ -305,19 +305,13 @@ function sendText() {
   typed.value = savedText.value = ''
   sessionStorage.removeItem(textKey)
 }
-function toggle() {
-  expanded.value = !expanded.value
-}
+defineExpose({ connected, status })
 onBeforeUnmount(disconnect)
 </script>
 <template>
-  <section class="paper editor-section">
-    <div class="section-head">
-      <div class="badges"><h2>实时语音对话</h2><span v-if="connected && !expanded" class="tag" role="status">{{ status }}</span></div>
-      <button :aria-expanded="expanded" @click="toggle">{{ expanded ? '收起对话' : '展开对话' }}</button>
-    </div>
-    <div v-show="expanded" class="voice-body">
-      <p class="meta" role="status">{{ status }}</p>
+  <div class="voice-body">
+      <ProgressBar v-if="status === '正在分析材料'" :label="status" />
+      <p v-else class="meta" role="status">{{ status }}</p>
       <div class="form-grid voice-settings">
         <label
           >轮次判断<AppSelect
@@ -360,6 +354,5 @@ onBeforeUnmount(disconnect)
         </p>
       </div>
       <p v-if="events.length" class="meta">{{ events.join(' · ') }}</p>
-    </div>
-  </section>
+  </div>
 </template>

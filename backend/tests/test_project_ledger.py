@@ -23,6 +23,46 @@ def card(minutes, kind):
     return minutes["action_items" if kind == "task" else "conclusions"][0]["id"]
 
 
+@pytest.mark.parametrize(("kind", "field"), [("task", "title"), ("conclusion", "content")])
+def test_meeting_reconfirmation_and_latest_source_refs(client, kind, field):
+    pid = project(client)
+    url = f"{PROJECTS}/{pid}/{kind}s"
+    entity = data(client.post(url, json={field: "初稿"}))
+    eid = entity["id"]
+    assert entity["last_source_minutes_item_id"] is None and entity["last_source_refs"] == []
+
+    def confirm_from_meeting(payload):
+        mid, minutes = round_of(client)
+        item = minutes["action_items" if kind == "task" else "conclusions"][0]
+        decision = choice(item["id"], pid, "update_" + kind, target=eid)
+        apply(client, mid, {**decision, kind + "_payload": payload})
+        [row] = data(client.get(url))
+        assert row[field] == "更新稿"
+        assert row["last_source_meeting_id"] == mid and row["last_source_minutes_item_id"] == item["id"]
+        assert row["last_source_refs"] == [{**ref, "meeting_id": mid} for ref in item["source_refs"]]
+        assert row["last_source_refs"]
+        return row
+
+    # 仅确认出处也产生一条会议事件，撤回它后再展示上一次有效会议的出处。
+    previous = confirm_from_meeting({field: "更新稿"})
+    row = confirm_from_meeting({})
+    event = data(client.get(f"{API}/{kind}s/{eid}/history"))[0]
+    assert row["revision_no"] == previous["revision_no"] + 1
+    assert event["before_snapshot"] == event["after_snapshot"]
+    assert event["source_kind"] == "meeting" and event["source_minutes_item_id"] == row["last_source_minutes_item_id"]
+    assert event["source_refs"] == row["last_source_refs"]
+    data(client.delete(f"{PROJECTS}/{pid}/meetings/{row['last_source_meeting_id']}"))
+    [restored] = data(client.get(url))
+    assert restored["last_source_minutes_item_id"] == previous["last_source_minutes_item_id"]
+    assert restored["last_source_refs"] == previous["last_source_refs"]
+
+    manual = data(client.patch(f"{url}/{eid}", json={field: "人工修订稿"}))
+    assert manual["last_source_meeting_id"] == previous["last_source_meeting_id"]
+    assert manual["last_source_minutes_item_id"] is None and manual["last_source_refs"] == []
+    assert data(client.get(url)) == [manual]
+    err(client.patch(f"{url}/{eid}", json={}), 422, 42213)
+
+
 def test_minute_clock_and_export(client, config):
     payload = {"title": "筹备会", "meeting_datetime": "2026-12-03T23:34", "raw_text": FIRST}
     m = data(client.post(BASE, json=payload))

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProgressBar from './ProgressBar.vue'
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiError } from '../api/client'
 import { askDecision, getDecision, getDecisionProgress, uploadQuestion } from '../api/stage3'
@@ -18,7 +19,9 @@ const caps = inject(capabilitiesKey),
 const audioFile = ref<HTMLInputElement>(),
   uploading = ref(false),
   busy = ref(false),
-  stage = ref(''),
+  progressId = ref(''),
+  phase = ref<DecisionProgress['stage']>('preparing'),
+  stage = computed(() => analysisStages[phase.value]),
   error = ref(''),
   stale = ref(false)
 const alternate = ref<{ result: QuestionAudioOut; filename: string }>()
@@ -108,12 +111,13 @@ async function run(resume = false, restoredDraft?: string) {
   if (uploading.value || alternate.value) cancelUpload()
   busy.value = true
   error.value = ''
-  stage.value = analysisStages.preparing
+  phase.value = 'preparing'
   const old = pending.value
   const sameQuestion = old && old.question_text === question.value.trim() && old.speech_job_id === job.value
   const body = old && (resume || sameQuestion) ? old : {
     request_id: newRequestId(), question_text: question.value.trim(), speech_job_id: job.value
   }
+  progressId.value = body.request_id
   const submittedDraft = restoredDraft ?? (!resume || sameQuestion ? signature.value : undefined)
   let refreshingMaterials = stale.value
   try {
@@ -144,12 +148,13 @@ async function run(resume = false, restoredDraft?: string) {
     while (alive) {
       progress ??= await getDecisionProgress(props.topicId, body.request_id)
       if (!alive) return
-      stage.value = analysisStages[progress.stage]
+      phase.value = progress.stage === 'succeeded' ? 'verifying' : progress.stage
       if (progress.status === 'failed')
         throw new ApiError(400, progress.error_code ?? 0, progress.error_message || '分析未完成。')
       if (progress.status === 'succeeded' && progress.answer_id) {
         const answer = await getDecision(progress.answer_id)
         if (!alive) return
+        phase.value = 'succeeded'
         emit('answer', answer)
         forgetRequest()
         // 只移除本次提交的副本；核对期间可以编辑或另存下一条问题。
@@ -184,8 +189,7 @@ async function run(resume = false, restoredDraft?: string) {
 }
 </script>
 <template>
-  <section class="paper editor-section topic-flow">
-    <h2>向材料提问</h2>
+  <div class="topic-flow">
     <label
       >决策问题<textarea
         v-model="question"
@@ -226,9 +230,10 @@ async function run(resume = false, restoredDraft?: string) {
     </div>
     <p v-if="count < 3" class="meta">添加至少 3 份材料即可开始分析。</p>
     <p v-else-if="caps && !caps.llm.available" class="meta">分析服务暂不可用，可先整理材料。</p>
-    <p v-if="busy" class="notice" role="status">{{ stage }}</p>
+    <ProgressBar v-if="uploading" label="正在上传并转写问题录音" />
+    <ProgressBar v-if="busy || (phase === 'succeeded' && !question.trim() && !uploading)" :key="progressId" :label="stage" :stage="phase" />
     <p v-if="error" class="notice error" role="alert">
       {{ error }} <button v-if="stale" :disabled="busy" @click="run()">刷新材料并重新分析</button>
     </p>
-  </section>
+  </div>
 </template>

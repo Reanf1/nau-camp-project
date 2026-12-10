@@ -28,7 +28,7 @@ watch(() => props.latest, latest => {
 }, { immediate: true })
 onBeforeUnmount(() => { ++sequence })
 
-async function display(id: number, source: Source | null = null, sourceMeetingId?: number) {
+async function display(id: number, source: Source | null = null, sourceMeetingId?: number, centerExcerpt = false) {
   const turn = ++sequence
   loading.value = true; error.value = ''
   try {
@@ -37,13 +37,16 @@ async function display(id: number, source: Source | null = null, sourceMeetingId
     const doc = cached?.meeting_id === meetingId ? cached : await getDocument(meetingId, id)
     if (turn !== sequence) return false
     cache.set(id, doc)
-    shown.value = doc; selected.value = source
+    shown.value = doc; selected.value = source; loading.value = false
     await nextTick()
     if (turn !== sequence) return false
     if (source) {
       const line = list.value?.querySelector('[data-index="' + source.segment_index + '"]')
       const excerpt = line?.querySelector('mark') ?? line
-      if (sourceMeetingId && list.value && excerpt) {
+      if (centerExcerpt) {
+        if (!excerpt) return false
+        excerpt.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      } else if (sourceMeetingId && list.value && excerpt) {
         // 侧栏核对只移动原文容器，避免浏览器连同左侧编辑区一起滚动。
         const frame = list.value.getBoundingClientRect(), rect = excerpt.getBoundingClientRect()
         if (rect.top < frame.top || rect.height > list.value.clientHeight) list.value.scrollTop += rect.top - frame.top

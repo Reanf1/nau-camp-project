@@ -22,7 +22,7 @@ export function taskLocation(task: BackgroundTaskOut) {
 // 只记住任务编号，刷新或返回时从服务端核对结果，录音和纪要正文不写入浏览器存储。
 export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingId?: number) {
   const storageKey = 'meeting-task:' + kind + ':' + meetingId
-  const progress = ref('')
+  const progress = ref(''), currentTask = shallowRef<BackgroundTaskOut>()
   let disposed = false
   onScopeDispose(() => { disposed = true })
   function pending() {
@@ -34,6 +34,7 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
   }
   async function follow(input: number | BackgroundTaskOut): Promise<TaskResults[K] | undefined> {
     const id = typeof input === 'number' ? input : input.id
+    currentTask.value = typeof input === 'number' ? undefined : input
     if (typeof input !== 'number') {
       if (meetingId) globalThis.sessionStorage?.setItem(storageKey, String(id))
       ++queueChange.value
@@ -45,6 +46,7 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
         const task = await getBackgroundTask<K>(id)
         if (disposed) return
         if (task.task_type !== kind || task.meeting_id !== (meetingId ?? null)) throw new Error('任务与当前页面不匹配，请从任务队列重新打开。')
+        currentTask.value = task
         progress.value = taskProgress(task)
         if (!taskActive(task)) {
           ++queueChange.value
@@ -64,5 +66,5 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
       await new Promise(resolve => setTimeout(resolve, delay))
     }
   }
-  return { progress, pending, follow, forget }
+  return { progress, currentTask, pending, follow, forget }
 }

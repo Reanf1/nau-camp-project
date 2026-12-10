@@ -674,7 +674,6 @@ test('实时语音按材料数开放连接，切换判停方式沿用固定栏�
   voiceSocket(t)
   for (const [count, mode] of [[undefined, 'server_vad'], [0, 'manual'], [2, 'smart_turn'], [3, 'manual'], [5, 'server_vad']]) {
     const { html, state } = await render('RealtimeVoice', { topicId: 1, count }, s => {
-      s.expanded = true
       s.mode = mode
     })
     const allowed = count >= 3
@@ -718,7 +717,6 @@ test('配置经服务端确认才启用采集，首帧锁定两项设置，重�
   try {
     const { html } = await render('RealtimeVoice', { topicId: 1, count: 3 }, async s => {
       view = s
-      s.expanded = true
       s.connect()
       packet({ type: 'session.ready' })
       s.enableMic()
@@ -827,16 +825,12 @@ test('实时会话逐片播放，插话清空队列，旧研判只追加历史�
       packet({ type: 'session.ready' })
       packet({ type: 'session.updated', mode: 'manual', silence_duration_ms: 800 })
       assert.match(state.micHint, /http:\/\/localhost:5174\b/)
-      state.toggle()
       state.typed = '核对换班时间'
       state.sendText()
       assert.equal(frames.at(-1).type, 'text')
-      state.toggle()
-      assert.equal(state.expanded, false)
       assert.ok(state.connected && state.ready)
       assert.equal(state.captions.at(-1).text, '核对换班时间')
       assert.equal(frames.some(f => f.type === 'close'), false)
-      state.toggle()
       for (const [i, cut] of ['input_audio_buffer.speech_started', 'button', 'interrupted'].entries()) {
         packet({ type: 'response.created', response_id: 'r' + i })
         const base = { response_id: 'r' + i, item_id: 'a' + i }
@@ -930,14 +924,12 @@ test('实时研判重试和新的播报会清除旧错误，迟到答案保留�
   assert.ok(state.error)
   state.receive({ type: 'response.created', response_id: '新回答' })
   assert.equal(state.error, '')
-  const collapsed = await render('RealtimeVoice', { topicId: 1, count: 3 }, s => {
+  const analyzing = await render('RealtimeVoice', { topicId: 1, count: 3 }, s => {
     s.connected = true
-    s.expanded = true
     s.receive({ type: 'tool_call_started', ...retry })
-    s.toggle()
   })
-  assert.match(collapsed.html, /<span class="tag" role="status">正在分析材料<\/span>/)
-  assert.equal(collapsed.state.connected, true)
+  assert.match(analyzing.html, /role="progressbar" aria-label="正在分析材料"/)
+  assert.equal(analyzing.state.connected, true)
 })
 test('跨模块和详情导航更新标签页标题，取消导航保留原标题，站点图标随页面内嵌', async () => {
   globalThis.document = { title: '', addEventListener() {}, removeEventListener() {} }
@@ -966,5 +958,37 @@ test('跨模块和详情导航更新标签页标题，取消导航保留原标�
     delete globalThis.document
     delete globalThis.location
     delete window.history
+  }
+})
+
+test('提问方式共享卡片并保留组件，发布结果后定位同卡内的分析记录', async () => {
+  const { state, html } = await render('TopicWorkbenchView', {}, s => {
+    s.topic = { id: 1, title: '配送交接' }
+    s.loading = false
+    s.showAnswer(answer)
+    s.voice = { connected: true, status: '正在倾听' }
+    s.mode = 'question'
+  })
+  assert.match(html, /向材料提问[\s\S]*文字 \/ 音频提问[\s\S]*实时语音对话[\s\S]*正在倾听/)
+  assert.match(html, /class="voice-body"[^>]*display:none/)
+  assert.match(html, /analysis-records[^>]*>[\s\S]*查看分析[\s\S]*<article class="decision-result topic-flow"/)
+  let scroll
+  state.resultPanel = { scrollIntoView(options) { scroll = options } }
+  state.showAnswer({ ...answer, id: 99 })
+  await Promise.resolve()
+  assert.equal(state.selected, 99)
+  assert.deepEqual(scroll, { behavior: 'smooth', block: 'start' })
+})
+
+test('统一进度条使用分段实值，模型等待显示估算，核对及完成使用正式阶段', async () => {
+  for (const [props, value] of [
+    [{ stage: 'preparing' }, 6], [{ stage: 'calling_llm' }, 88], [{ stage: 'verifying' }, 94],
+    [{ stage: 'succeeded' }, 100], [{ task: { status: 'running', progress_current: 2, progress_total: 5 } }, 40],
+    [{ task: { status: 'queued', progress_current: 0, progress_total: 1 } }, 0],
+  ]) {
+    const { state, html } = await render('ProgressBar', { label: '整理交接记录', ...props }, s => { s.now = s.start + 180_000 })
+    assert.equal(state.percent, value)
+    assert.match(html, new RegExp('role="progressbar"[^>]*aria-valuenow="' + value + '"'))
+    assert.match(html, /已耗时 180 秒/)
   }
 })

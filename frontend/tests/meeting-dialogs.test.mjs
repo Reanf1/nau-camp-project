@@ -161,7 +161,8 @@ test('会议进度只读，单项目默认选中，多项目切换重新读取�
   }, { meetingId: 2 })
   assert.deepEqual(ids, [undefined, 8])
   for (const label of ['查看项目', '截止本次会议前，该项目暂无更早的会议进展', '本场会议新建了该项目', '由结论推进', '进行中', '已完成', '李明', '陈晨']) assert.ok(html.includes(label), label)
-  assert.match(html, /href="\/meetings\/6\?doc=12&amp;seg=3&amp;start=5&amp;end=8"/)
+  assert.ok(html.indexOf('本场会议带来的变化') < html.indexOf('截止本次会议前的项目发展'))
+  assert.match(html, /href="\/meetings\/6\?doc=12&amp;segment=3&amp;start=5&amp;end=8&amp;focus=source"/)
 })
 
 test('任务和结论维护按条目地址提交修改字段，手工新增的任务默认未开始', async () => {
@@ -407,6 +408,9 @@ test('软件发布归属按写入方式列出精简目标，初次打开忽略�
     s.selectTarget(rows[3], 'update_conclusion', 6)
   }, { meetingId: 2 })
   assert.match(suggested, /<div class="form-grid allocation-fields"><label>写入方式[\s\S]*?<label>目标任务/)
+  assert.match(suggested, /原有结论 · C-006[\s\S]*更新后结论/)
+  assert.match(suggested, /原有任务 · T-041[\s\S]*更新后任务/)
+  assert.match(suggested, /补充说明 <small>（选填）/)
   assert.match(suggested, /aria-label="目标结论"/)
   assert.doesNotMatch(suggested, /更新已有任务：T-|更新已有结论：C-|对应项目条目|建议同组事项归入|创建并归入|采用归属建议/)
   assert.equal(suggested.match(/已填入 AI 建议/g).length, 1)
@@ -438,8 +442,8 @@ test('物流调度进度中的本场出处走侧栏，跨场出处保留会议�
     if (name === 'ProjectProgressPanel') await s.load()
   }, {}, '/meetings/2?tab=progress')
   assert.match(html, /<button[^>]*class="source-chip"[^>]*>查看出处 · 原文第 2 段/)
-  assert.match(html, /href="\/meetings\/8\?doc=11&amp;seg=1&amp;start=3&amp;end=7"/)
-  assert.doesNotMatch(html, /href="\/meetings\/2\?doc=/)
+  assert.match(html, /href="\/meetings\/8\?doc=11&amp;segment=1&amp;start=3&amp;end=7&amp;focus=source"/)
+  assert.match(html, /href="\/meetings\/2\?doc=19&amp;segment=1&amp;start=3&amp;end=7"[^>]*>相关会议/)
 })
 
 test('桌面底部下拉与横屏日期面板先滚出空间再向下展开', async t => {
@@ -709,6 +713,34 @@ test('窄屏从归属草稿定位原文后可返回同一事项，桌面只移�
   assert.deepEqual(moved, ['原文', '事项']); assert.equal(editor.choices[1].fields.note, '已安排复检')
 })
 
+test('项目链接同时高亮纪要和原句，单列查看出处时只滚到原句，点会议名称时停在事项', async () => {
+  const source = { document_id: 5, segment_index: 0, char_start: 1, char_end: 3 }
+  const doc = { ...originalDoc, normalized_text: '🔧机房复核', segments: [{ segment_index: 0, char_start: 0, char_end: 5 }] }
+  for (const [narrow, focusSource] of [[true, true], [true, false], [false, true], [false, false]]) {
+    const scrolled = []
+    const path = '/meetings/2?doc=5&segment=0&start=1&end=3&item=9' + (focusSource ? '&focus=source' : '')
+    let view
+    const html = await render('MeetingWorkbenchView', async (name, state) => {
+      if (name === 'MeetingWorkbenchView') {
+        view = state; view.loading = false; view.meeting = textMeeting; view.latest = doc
+        window.matchMedia = query => { assert.equal(query, '(max-width: 880px)'); return { matches: narrow } }
+        view.draft = { rows: [{ id: 9, source_refs: [source] }], summary_source_refs: [] }
+        view.editor = { revealItem: target => scrolled.push(['事项', target]) }
+      }
+      if (name !== 'TranscriptPane') return
+      const mark = { scrollIntoView: ({ block }) => scrolled.push(['原句', block]), getBoundingClientRect: () => ({ top: 0, bottom: 20, height: 20 }) }
+      state.list = { clientHeight: 200, getBoundingClientRect: () => ({ top: 0, bottom: 200 }),
+        querySelector: selector => selector === '[data-index="0"]' && { querySelector: s => s === 'mark' && mark } }
+      view.pane = { display: state.display }
+      await view.revealCitation()
+      assert.equal(view.citedItem, 9); assert.equal(view.active.index, 0)
+    }, {}, path)
+    assert.match(html, /<mark>机房<\/mark>/)
+    assert.equal(html.includes('返回事项'), focusSource)
+    assert.deepEqual(scrolled, narrow && focusSource ? [['原句', 'center']] : [['事项', 9]])
+  }
+})
+
 test('录音上传失败沿用原任务重试，建会认领最后的校对稿', async () => {
   const calls = [], job = { id: 17, raw_text: '说话人 1：更换滤芯。', raw_segments_json: [], speaker_map_json: {} }
   const audioTask = ticket('speech_transcribe', { meeting_id: null, speech_job_id: 17 })
@@ -895,4 +927,45 @@ test('项目和条目编辑共用离开保护，取消保留草稿，保存失�
       s[key] = undefined
     }
   })
+})
+
+test('保存后离开时，跨页签显示归属缺项与纪要错误', async () => {
+  let revealed, scrolled
+  await render('MeetingWorkbenchView', async (name, s) => {
+    if (name !== 'MeetingWorkbenchView') return
+    s.allocation = { dirty: true, save: async () => false, revealError: () => { revealed = s.tab } }
+    assert.equal(await s.saveBeforeLeave(), false)
+    assert.equal(revealed, 'projects')
+    s.allocation = undefined
+    s.loading = false
+    s.acceptMinutes({ id: 2, status: 'saved', revision_no: 1, summary: '原摘要', summary_source_refs: [], action_items: [], pending_items: [], conclusions: [] })
+    s.draft.summary = ''
+    s.errorBanner = { querySelector: () => null, focus() {}, scrollIntoView() { scrolled = s.tab } }
+    assert.equal(await s.saveBeforeLeave(), false)
+    assert.equal(scrolled, 'minutes')
+    assert.match(s.error, /摘要不能为空/)
+  }, {}, '/meetings/2')
+})
+
+test('归属提交已成功时，后续项目刷新失败仍可离开', async () => {
+  const row = { minutes_item_id: 8, content: '复核泵房停机时间', item_type: 'conclusion', source_refs: [] }
+  const result = { minutes_revision: 1, allocation_revision: 1, allocations: [row] }
+  let confirmed = false, failRefresh
+  respond = ({ url }) => {
+    if (url.endsWith(':confirm')) { confirmed = true; return { code: 0, data: { ...result, allocation_revision: 2 } } }
+    if (url.endsWith('/projects') && confirmed) { failRefresh = true; return { code: 50301, message: '稍后重试' } }
+    if (url.endsWith('/projects')) return { code: 0, data: [] }
+    return { code: 0, data: result }
+  }
+  await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    s.changeDecision(row, 'assign_new'); s.choices[8].newProject.name = '机组维护'
+    assert.equal(await s.confirm(true), true)
+    assert.deepEqual(s.changed, [])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(failRefresh)
+    assert.equal(s.reloadNeeded, true)
+    assert.match(s.error, /归属已保存，列表刷新失败/)
+  }, { meetingId: 2 })
 })

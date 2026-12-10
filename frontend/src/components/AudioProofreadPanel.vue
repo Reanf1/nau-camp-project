@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProgressBar from './ProgressBar.vue'
 import { newRequestId } from '../utils/requestId'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, errorText } from '../api/client'
@@ -15,7 +16,7 @@ import AudioFileInput from './AudioFileInput.vue'
 const props = defineProps<{ meetingId?: number; latest?: Document; taskId?: number }>()
 const limits = inject(limitsKey)
 const tracker = useBackgroundTask('speech_transcribe', props.meetingId)
-const tracking = ref(false), historical = ref(false)
+const uploading = ref(false), tracking = ref(false), historical = ref(false)
 let openedTask: number | undefined
 const draftMode = props.meetingId === undefined
 const emit = defineEmits<{ confirmed: [document: Document]; status: [status: SpeechOut['status']] }>()
@@ -112,14 +113,14 @@ async function select(value: File | null, seconds?: number) {
 }
 async function transcribe() {
   if (busy.value || tracking.value) return
-  busy.value = true; error.value = ''; message.value = ''
+  busy.value = true; uploading.value = true; tracker.currentTask.value = undefined; tracker.progress.value = ''; error.value = ''; message.value = ''
   try {
     const jid = retryId.value ?? job.value?.id
     const result = jid ? await retryJob(jid) : file.value && await uploadAudio(props.meetingId, file.value, requestId.value, duration.value)
     if (result) {
       openedTask = props.taskId || result.id
       retryId.value = result.speech_job_id ?? undefined
-      busy.value = false
+      uploading.value = false; busy.value = false
       emit('status', 'transcribing')
       await followTask(result)
     }
@@ -137,7 +138,7 @@ async function transcribe() {
     }
     error.value = draftMode && cause instanceof ApiError && cause.code === 50202 && retryId.value
       ? '转写未完成，已保留录音，可重试转写。' : errorText(cause)
-  } finally { busy.value = false }
+  } finally { uploading.value = false; busy.value = false }
 }
 let segmentStopAt: number | null = null
 let segmentTimer: ReturnType<typeof setInterval> | undefined
@@ -261,8 +262,7 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
     <p v-if="loading" class="meta">正在读取录音…</p>
     <fieldset :disabled="busy || loading || tracking">
       <AudioFileInput v-if="draftMode || (!loading && !job)" @select="select" @reading="reading = $event" />
-      <p v-if="busy && draftMode" class="meta upload-status" role="status">正在上传录音…</p>
-      <p v-if="tracking" class="notice" role="status">录音转写 · {{ tracker.progress.value || '排队中' }}</p>
+      <ProgressBar v-if="uploading || tracking || waiting" :label="uploading ? (retryId ? '正在提交转写' : '正在上传录音') : '录音转写 · ' + (tracker.progress.value || '等待转写')" :task="tracker.currentTask.value" />
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>
       <button v-if="!tracking && !job && (retryId || file) && (!draftMode || error)" :disabled="reading" @click="transcribe">
         {{ retryId ? '重试转写' : '上传并转写' }}</button>

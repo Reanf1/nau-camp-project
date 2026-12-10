@@ -52,15 +52,19 @@ def test_published_evidence_is_immutable_and_replayable(client, decision_topic):
     err(client.post(url, json={**body, "question_text": "同号不同题"}), 409, 40906)
 
 
-def test_grounding_retracts_invalid_offsets_wrong_document_and_one_sided_conflicts(
-    client, decision_topic, monkeypatch, config
+@pytest.mark.parametrize("has_valid_facts", [True, False])
+def test_grounding_retracts_invalid_refs_and_downgrades_only_without_facts(
+    client, decision_topic, monkeypatch, config, has_valid_facts
 ):
+    judgment = dict(label="inference", summary="两份材料的温度口径仍需核对。", stance="待复核")
+    actions = [dict(label="recommendation", text="核对试验与设计采用的温度口径。")]
+
     def respond(payload, _):
         raw = model.mock(payload["question"], payload["materials"])
         r = raw["result_json"]
         f = r["core_facts"][0]
         ref = f["source_refs"][0]
-        # 未传坐标但引文唯一，可以精确回填；显式越界、错属或伪造版本不能修复。
+        # 唯一引文可回填坐标，伪造的引文、材料或版本必须撤出。
         f["source_refs"] = [{k: v for k, v in ref.items() if k not in ("char_start", "char_end")}]
         r["core_facts"].append(
             dict(
@@ -76,18 +80,27 @@ def test_grounding_retracts_invalid_offsets_wrong_document_and_one_sided_conflic
         )
         conflict = r["conflicts"][0]
         r["conflicts"] += [{**conflict, "side_b_refs": [ref]}, {**conflict, "side_b_refs": []}]
-        r["judgment"]["summary"] = r["speech_script"] = "伪造的审定结果"
+        if not has_valid_facts:
+            r["core_facts"] = r["core_facts"][-1:]
+        r["judgment"], r["next_actions"] = judgment, actions
+        r["speech_script"] = "伪造的审定结果"
         raw["judgment_status"] = "sufficient"
         return raw
 
     calls = cloud(monkeypatch, config, respond)
     answer = data(client.post(decision_topic + "/decisions", json=question()))
     r = answer["result_json"]
-    assert len(calls) == 1 and answer["judgment_status"] == "insufficient_evidence"
+    assert len(calls) == 1
     assert len(r["conflicts"]) == 1 and len(r["unverified_warnings"]) >= 6
     assert "伪造" not in str(r["core_facts"]) + r["speech_script"]
-    assert r["core_facts"][0]["source_refs"][0]["char_start"] == 8
-    assert r["next_actions"] == []
+    if has_valid_facts:
+        assert answer["judgment_status"] == "sufficient"
+        assert r["core_facts"][0]["source_refs"][0]["char_start"] == 8
+        assert r["judgment"] == judgment and r["next_actions"] == actions
+    else:
+        assert answer["judgment_status"] == "insufficient_evidence"
+        assert r["judgment"]["summary"] == "现有可核对的事实不足以支持原判断。"
+        assert r["core_facts"] == [] and r["next_actions"] == []
 
 
 def test_length_guard_and_no_relevant_facts(client, config, decision_topic):
@@ -496,15 +509,22 @@ def test_consistent_sources_support_judgment_at_five_material_limit(client, deci
     assert result["judgment"]["label"] == "inference" and result["next_actions"] == []
 
 
-def test_decision_ref_realigns_unique_codepoints_and_limits_speech():
-    text = "🌑同一句。不同。重复。重复。"
+def test_decision_refs_locate_and_deduplicate_codepoint_slices_and_limit_speech():
+    text = "🌑同一句。不同。重复。重复。温控 \t\n 上限。另 一处。另\t一处。"
 
     def ref(q, a, b):
         return dict(material_id=1, material_revision_id=10, quote=q, char_start=a, char_end=b)
 
+    first, second = text.index("重复。"), text.rindex("重复。")
     quotes = [
         ref("同一句。", 2, 99),
-        ref("重复。", 0, 3),
+        ref("重复。", second - 1, 99),
+        ref("重复。", second, second + 3),
+        ref("重复。", None, None),
+        ref("重复。", "未知", None),
+        ref("温控 上限。", 0, 3),
+        ref("温控上限。", 0, 3),
+        ref("另一处。", 0, 3),
         ref("没有。", 0, 3),
         {**ref("同一句。", 1, 5), "material_id": 9},
     ]
@@ -520,7 +540,7 @@ def test_decision_ref_realigns_unique_codepoints_and_limits_speech():
                     summary="冲突摘要" + "乙" * 430,
                     side_a="甲",
                     side_b="乙",
-                    side_a_refs=[valid],
+                    side_a_refs=[valid, valid],
                     side_b_refs=[{**valid, "material_id": 2, "material_revision_id": 11}],
                 )
             ],
@@ -532,7 +552,12 @@ def test_decision_ref_realigns_unique_codepoints_and_limits_speech():
         ),
     }
     _, result = model.verify(raw, {10: (1, text), 11: (2, text)})
-    assert [r.model_dump() for r in result.core_facts[0].source_refs] == [valid]
+    refs = result.core_facts[0].source_refs
+    assert [(r.char_start, r.quote) for r in refs] == [
+        (1, "同一句。"), (second, "重复。"), (first, "重复。"), (text.index("温控"), "温控 \t\n 上限。")
+    ]
+    assert all(text[r.char_start:r.char_end] == r.quote for r in refs)
+    assert [r.model_dump() for r in result.conflicts[0].side_a_refs] == [valid]
     assert len(result.unverified_warnings) == 3
     assert 0 < len(result.speech_script) <= 350
     assert all(section in result.speech_script for section in ("判断", "事实", "分歧", "缺口", "建议"))

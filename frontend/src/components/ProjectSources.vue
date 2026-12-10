@@ -2,11 +2,11 @@
 import { computed, inject, onBeforeUnmount, useId } from 'vue'
 import type { ProjectRef } from '../types/stage2'
 import { projectSourcePane, sourceLocation } from '../utils/project'
-const props = defineProps<{ refs: ProjectRef[]; meetingId?: number | null; inline?: boolean }>()
+const props = defineProps<{ refs: ProjectRef[]; meetingId?: number | null; inline?: boolean; itemId?: number | null }>()
 const sidebar = inject(projectSourcePane, null), id = useId()
 const links = computed(() => props.refs.map((source, index) => {
   const meetingId = source.meeting_id ?? props.meetingId
-  return { source: { ...source, meeting_id: meetingId }, to: sourceLocation(source, meetingId), button: [id, index, source.document_id, source.segment_index, source.char_start, source.char_end].join(':'),
+  return { source: { ...source, meeting_id: meetingId }, to: sourceLocation(source, props.meetingId, props.itemId), button: [id, index, source.document_id, source.segment_index, source.char_start, source.char_end].join(':'),
     local: sidebar && (props.inline || meetingId === sidebar.meetingId) }
 }))
 onBeforeUnmount(() => {

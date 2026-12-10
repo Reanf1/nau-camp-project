@@ -176,6 +176,8 @@ export interface TaskOut {
   last_source_meeting_id: number | null
   last_source_meeting_title: string | null
   last_source_meeting_deleted: boolean
+  last_source_minutes_item_id: number | null
+  last_source_refs: ProjectRef[]
   deleted: boolean
   task_code: string
   description: string | null
@@ -202,6 +204,8 @@ export interface ConclusionOut {
   last_source_meeting_id: number | null
   last_source_meeting_title: string | null
   last_source_meeting_deleted: boolean
+  last_source_minutes_item_id: number | null
+  last_source_refs: ProjectRef[]
 }
 
 export type TaskSnapshot = TaskPayload & Record<string, unknown> & { deleted?: boolean }

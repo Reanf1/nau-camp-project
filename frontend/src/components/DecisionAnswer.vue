@@ -68,9 +68,9 @@ async function speak() {
 onBeforeUnmount(stop)
 </script>
 <template>
-  <article class="paper editor-section decision-result topic-flow">
+  <article class="decision-result topic-flow">
     <p class="meta">分析时间 · {{ localMinute(answer.created_at) }}</p>
-    <h2>{{ answer.question_text }}</h2>
+    <h3>{{ answer.question_text }}</h3>
     <div class="badges">
       <span v-for="s in snapshot" :key="s.material_id" class="tag">{{ s.title }} · 第 {{ s.version }} 版</span>
     </div>

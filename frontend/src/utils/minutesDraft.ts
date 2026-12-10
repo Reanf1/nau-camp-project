@@ -141,6 +141,21 @@ export function toggleSource(active: ActiveSource | null, link: ActiveSource) {
   return active?.target === link.target && active.index === link.index ? null : link
 }
 
+// 优先按事项编号定位。旧记录只有引文时，先匹配精确区间，再匹配同一原文段落。
+export function citedMinute(draft: MinutesDraft, item: unknown, ref: Ref | null) {
+  const row = typeof item === 'string' && /^\d+$/.test(item) ? draft.rows.find(r => r.id === Number(item)) : undefined
+  const candidates = row ? [row] : [...draft.rows, { id: 'summary' as const, source_refs: draft.summary_source_refs }]
+  if (ref) {
+    for (const exact of [true, false]) {
+      for (const candidate of candidates) {
+        const index = candidate.source_refs.findIndex(s => sourceKey(s) === sourceKey(ref) &&
+          (exact ? s.char_start === ref.char_start && s.char_end === ref.char_end : s.char_start < ref.char_end && s.char_end > ref.char_start))
+        if (index >= 0) return { target: candidate.id, link: { target: candidate.id, index, source: candidate.source_refs[index] } }
+      }
+    }
+  }
+  if (row) return { target: row.id, link: !ref && row.source_refs.length ? { target: row.id, index: 0, source: row.source_refs[0] } : null }
+}
 export function savedSource(link: ActiveSource, before: MinutesDraft, after: MinutesDraft): ActiveSource | null {
   let target = link.target
   if (typeof target === 'number' && target < 0) {

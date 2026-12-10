@@ -196,6 +196,8 @@ class TaskOut(Timed):
     last_source_meeting_id: int | None
     last_source_meeting_title: str | None
     last_source_meeting_deleted: bool
+    last_source_minutes_item_id: int | None = None
+    last_source_refs: list[ProjectRef] = Field(default_factory=list)
     deleted: bool = False
     task_code: str
     description: str | None
@@ -251,6 +253,8 @@ class ConclusionOut(Timed):
     last_source_meeting_id: int | None
     last_source_meeting_title: str | None
     last_source_meeting_deleted: bool
+    last_source_minutes_item_id: int | None = None
+    last_source_refs: list[ProjectRef] = Field(default_factory=list)
 
 
 class LinkMeeting(Input):

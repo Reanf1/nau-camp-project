@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import ProgressBar from './ProgressBar.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, errorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
 import { allocationDraft, applySuggestion, buildAllocations, chooseTarget, defaultAction, isUpdate, itemKind, type WriteAction, type AllocationDraft, type ProjectItems } from '../utils/allocations'
 import { newRequestId, requestNumber } from '../utils/requestId'
+import { scrollToTop } from '../utils/navigation'
 import { projectNameKey } from '../utils/project'
 import { ask } from '../utils/decisions'
 import { namedOptions } from '../utils/selectOptions'
+import TaskDetails from './TaskDetails.vue'
 import ActionItemMeta from './ActionItemMeta.vue'
 import { useBackgroundTask } from '../utils/backgroundTasks'
 import StaleItems from './StaleItems.vue'
@@ -29,7 +32,7 @@ const original = ref<Record<number, string>>({}), suggested = ref(new Set<number
 const items = ref<Record<number, ProjectItems>>({}), pending = new Map<number, Promise<ProjectItems>>()
 const error = ref(''), busy = ref(false), message = ref('')
 const failedProject = ref<number>(), reloadNeeded = ref(false), attempted = ref(false), editingName = ref<number>()
-const form = ref<HTMLFieldSetElement>()
+const form = ref<HTMLFieldSetElement>(), errorBanner = ref<HTMLElement>()
 const requestId = requestNumber()
 const changed = computed(() => (data.value?.allocations ?? []).map(r => r.minutes_item_id)
   .filter(id => JSON.stringify(choices.value[id]) !== original.value[id]))
@@ -91,6 +94,7 @@ async function load(suggest = false, taskId?: number) {
   busy.value = true; error.value = ''; message.value = ''; failedProject.value = undefined
   reloadNeeded.value = false
   suggesting.value = !!(suggest || taskId)
+  tracker.currentTask.value = undefined
   tracker.progress.value = ''
   let reading = !suggesting.value
   try {
@@ -240,42 +244,67 @@ function selectTarget(row: AllocationOut, action: WriteAction, targetId?: number
   if (draft.projectId && draft.projectId === applied.projectId && applied.action === action && applied.targetId === targetId) Object.assign(draft, applied)
   else chooseTarget(draft, row, action, targetId, draft.projectId ? items.value[draft.projectId] : undefined)
 }
-async function confirm() {
+function originalItem(draft: AllocationDraft) {
+  if (!isUpdate(draft.action) || !draft.projectId) return
+  const list = items.value[draft.projectId]
+  return (draft.action === 'update_task' ? list?.tasks : list?.conclusions)?.find(item => item.id === draft.targetId)
+}
+async function revealError(focusBanner = true) {
+  await nextTick()
+  const field = projectIssue.value && form.value?.querySelector(`[data-project-for="${projectIssue.value.id}"]`)
+  if (field) {
+    field.querySelector<HTMLElement>('input,button')?.focus({ preventScroll: true })
+    field.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  } else if (focusBanner && errorBanner.value) {
+    errorBanner.value.focus({ preventScroll: true })
+    errorBanner.value.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  } else scrollToTop()
+}
+async function refreshConfirmedProjects(confirmed: AllocationsOut) {
+  items.value = {}
+  try {
+    const list = await listProjects()
+    if (!alive || data.value !== confirmed) return
+    projects.value = list
+    const ids = new Set(confirmed.allocations.map(r => r.applied_project_id))
+    await Promise.all(Array.from(ids, id => id && fetchItems(id)))
+  } catch (cause) {
+    if (!alive || data.value !== confirmed) return
+    error.value = '归属已保存，列表刷新失败。' + errorText(cause)
+    reloadNeeded.value = true
+  }
+}
+async function confirm(leaving = false) {
   if (busy.value || !data.value) return false
   if (!changed.value.length) return true
   reloadNeeded.value = false; failedProject.value = undefined; error.value = ''; message.value = ''
   attempted.value = true
-  const issue = projectIssue.value
-  if (issue) {
-    await nextTick()
-    const field = form.value?.querySelector(`[data-project-for="${issue.id}"]`)
-    field?.querySelector<HTMLElement>('input,button')?.focus({ preventScroll: true })
-    field?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    return false
-  }
+  if (projectIssue.value) { await revealError(); return false }
   busy.value = true
-  let reading = false
   try {
     const body = buildAllocations(data.value, choices.value, changed.value)
     accept(await confirmAllocations(props.meetingId, { ...body, request_id: requestId(body) }))
     emit('confirmed')
     message.value = '归属已确认，项目中的任务和结论已更新。'
-    items.value = {}
-    reading = true
-    projects.value = await listProjects()
-    const ids = [...new Set(data.value.allocations.map(r => r.applied_project_id))]
-    await Promise.all(ids.map(id => id ? fetchItems(id) : undefined))
+    scrollToTop()
+    const refreshing = refreshConfirmedProjects(data.value)
+    if (!leaving) await refreshing
     return true
-  } catch (cause) { error.value = errorText(cause); reloadNeeded.value = reading || isConflict(cause); return false }
+  } catch (cause) {
+    error.value = errorText(cause); reloadNeeded.value = isConflict(cause)
+    await revealError(false)
+    return false
+  }
   finally { busy.value = false }
 }
-defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed(() => busy.value && !suggesting.value), save: confirm })
+defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed(() => busy.value && !suggesting.value), save: () => confirm(true), revealError })
 </script>
 <template>
   <section class="paper editor-section">
     <div class="section-head"><h2>事项归属</h2><button :disabled="busy" @click="load(true)">AI 识别归属建议</button></div>
+    <ProgressBar v-if="suggesting" :label="tracker.progress.value || '正在分析事项归属'" :task="tracker.currentTask.value" />
     <StaleItems :items="data?.stale_items ?? []" :disabled="busy" @refresh="refreshStale" />
-    <p v-if="error && !projectIssue" class="notice error" role="alert">{{ error }} <button v-if="failedProject" :disabled="busy" @click="readSelectedItems(failedProject)">重新读取项目条目</button><button v-else-if="reloadNeeded" :disabled="busy" @click="load()">重新读取归属</button></p>
+    <p v-if="error && !projectIssue" ref="errorBanner" tabindex="-1" class="notice error" role="alert">{{ error }} <button v-if="failedProject" :disabled="busy" @click="readSelectedItems(failedProject)">重新读取项目条目</button><button v-else-if="reloadNeeded" :disabled="busy" @click="load()">重新读取归属</button></p>
     <p v-else-if="message && !projectIssue" class="notice success" role="status">{{ message }}</p>
     <fieldset v-if="data" ref="form" :disabled="busy">
       <p v-if="!data.allocations.length" class="meta">当前纪要还没有可归属的正式结论或行动项。</p>
@@ -284,7 +313,7 @@ defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed((
           <span v-if="suggested.has(row.minutes_item_id)" class="tag amber">已填入 AI 建议</span></div>
         <p class="read-content">{{ row.content }}</p>
         <ActionItemMeta v-if="row.item_type === 'action_item'" :item="{ ...row, status: row.item_status, due_time_display: row.due_time_display || row.due_date || row.due_date_raw }" />
-        <ProjectSources :refs="row.source_refs" :meeting-id="meetingId" inline />
+        <ProjectSources :item-id="row.minutes_item_id" :refs="row.source_refs" :meeting-id="meetingId" inline />
         <template v-for="draft in [choices[row.minutes_item_id]]" :key="row.minutes_item_id">
           <div class="form-grid allocation-fields allocation-start">
             <label>归属决定<AppSelect label="归属决定" :model-value="draft.decision" :options="decisions" @update:model-value="changeDecision(row, $event)" /></label>
@@ -306,13 +335,21 @@ defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed((
             </div>
             <p v-if="linkedCode(row, draft)" class="meta">当前关联：{{ linkedCode(row, draft) }}</p>
             <template v-if="!isUpdate(draft.action) || draft.targetId">
-              <h4 class="fields-heading">{{ itemKind(draft.action) === 'task' ? '任务详情' : '结论详情' }}</h4><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.action)" />
+              <template v-for="original in [originalItem(draft)]" :key="draft.targetId">
+                <section v-if="original" class="allocation-original">
+                  <template v-if="'task_code' in original"><h4>原有任务 · {{ original.task_code }}</h4><p>{{ original.title }}</p>
+                    <TaskDetails :task="original" /><p v-if="!original.progress_note" class="meta">进展说明：未填写</p></template>
+                  <template v-else><h4>原有结论 · {{ original.conclusion_code }}</h4><p>{{ original.content }}</p>
+                    <p class="meta">补充说明：{{ original.note || '未填写' }}</p></template>
+                </section>
+              </template>
+              <h4 class="fields-heading">{{ isUpdate(draft.action) ? (draft.action === 'update_task' ? '更新后任务' : '更新后结论') : (draft.action === 'create_task' ? '任务详情' : '结论详情') }}</h4><ProjectItemFields v-model="draft.fields" :kind="itemKind(draft.action)" />
             </template>
           </template>
         </template>
       </article>
-      <button v-if="data.allocations.length" class="primary" :disabled="!changed.length" @click="confirm">确认归属</button>
+      <button v-if="data.allocations.length" class="primary" :disabled="!changed.length" @click="confirm()">确认归属</button>
     </fieldset>
-    <p v-if="busy" class="meta" role="status">{{ suggesting ? (tracker.progress.value || '正在提交归属建议任务…') : '正在处理事项归属…' }}</p>
+    <p v-if="busy && !suggesting" class="meta" role="status">正在处理事项归属…</p>
   </section>
 </template>

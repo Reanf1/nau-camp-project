@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProgressBar from './ProgressBar.vue'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { listBackgroundTasks } from '../api/stage2'
@@ -38,7 +39,7 @@ function visit(task: BackgroundTaskOut) {
       <div class="section-head"><button v-if="task.meeting_id" class="item-link" :title="task.title" @click="visit(task)">{{ task.title }}</button>
         <strong v-else>草稿{{ task.title }}</strong><span class="tag">{{ taskStatus[task.status] }}</span></div>
       <p v-if="task.status === 'failed'" class="field-error">{{ taskFailure(task) }}</p>
-      <p v-else-if="taskActive(task)" class="meta">{{ taskProgress(task) }}</p>
+      <ProgressBar v-else-if="taskActive(task)" :label="taskProgress(task)" :task="task" />
     </article>
   </AppDialog>
 </template>

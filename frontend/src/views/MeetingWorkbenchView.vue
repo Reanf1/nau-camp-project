@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ProgressBar from '../components/ProgressBar.vue'
+import { goBack, scrollToTop } from '../utils/navigation'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 import 'element-plus/es/components/dropdown/style/css'
@@ -28,7 +30,7 @@ import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { queue, useBackgroundTask } from '../utils/backgroundTasks'
 import { useDraftGuard } from '../utils/draftGuard'
-import { buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, savedSource, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
+import { citedMinute, buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, savedSource, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { limitsKey, newTranscript, validatedSource, type TranscriptForm } from '../utils/transcript'
 
 const route = useRoute(), router = useRouter(), id = Number(route.params.id)
@@ -47,7 +49,21 @@ const deletedDoc = computed(() => citedDoc.value?.is_deleted ? citedDoc.value : 
 const tabs = { minutes: '会议纪要', projects: '事项归属', progress: '项目进度' } as const
 const tab = computed(() => route.query.tab === 'progress' ? 'progress' : route.query.tab === 'projects' ? 'projects' : 'minutes')
 function switchTab(value: keyof typeof tabs) {
-  void router.replace({ path: route.path, query: { tab: value === 'minutes' ? undefined : value } })
+  return router.replace({ path: route.path, query: { tab: value === 'minutes' ? undefined : value } })
+}
+// 浏览器后退会先移动历史指针。校验未通过时，等路由恢复当前记录再更新页签，
+// 避免 replace 把来源项目页的历史记录改写成会议页。
+function revealFailedTab(value: keyof typeof tabs) {
+  async function reveal() {
+    if (!alive) return
+    if (tab.value !== value) await switchTab(value)
+    await nextTick()
+    if (value === 'projects') await allocation.value?.revealError()
+    else await revealSaveError()
+  }
+  const current = window.history?.state?.current
+  if (current && current !== route.fullPath) window.addEventListener('popstate', reveal, { once: true })
+  else return reveal()
 }
 const audioOpened = ref(false), audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
 async function closeAudio() {
@@ -91,10 +107,12 @@ watch(tab, value => {
   clearProjectSource()
 }, { immediate: true })
 const sourceQuery = computed(() => querySource(route.query))
+const focusSource = computed(() => route.query.focus === 'source' && !!sourceQuery.value)
 const limits = inject(limitsKey)
 const meeting = ref<Meeting>(), latest = ref<Document>(), minutes = ref<Minutes | null>(null), draft = ref<MinutesDraft>()
 const pane = ref<InstanceType<typeof TranscriptPane>>(), target = ref<number | 'summary' | null>(null)
 const editor = ref<InstanceType<typeof MinutesEditor>>(), invalid = ref<Target>()
+const citedItem = ref<Target>()
 const active = ref<ActiveSource | null>(null), editInfo = ref(false), infoDialog = ref<InstanceType<typeof MeetingDialog>>()
 let selection = 0, pendingKey: Target | null = null
 const loading = ref(true), operation = ref(''), exporting = ref(false)
@@ -209,11 +227,22 @@ onMounted(openWorkbench)
 watch([queueTaskId, () => route.query.tab, queue], resumeTasks)
 
 // 同一路径的不同查询参数不会重建页面，等待原文面板挂载后再按版本和码点定位。
-watch([sourceQuery, pane, loading], async ([source, panel, pending]) => {
-  if (!source || !panel || pending) return
+async function revealCitation() {
+  const source = sourceQuery.value, item = route.query.item, panel = pane.value
+  if ((!source && !item) || loading.value || tab.value !== 'minutes') return
+  const turn = ++selection
+  const found = draft.value && citedMinute(draft.value, item, source)
+  active.value = found?.link ?? null
+  citedItem.value = found?.target
   await nextTick()
-  if (panel === pane.value && source === sourceQuery.value) await panel.display(source.document_id, source)
-}, { flush: 'post' })
+  if (turn !== selection || panel !== pane.value) return
+  const excerpt = source ?? found?.link?.source
+  // 单列布局只有一个落点。「查看出处」停在原句，会议名称链接停在纪要卡片。
+  const centerExcerpt = focusSource.value && window.matchMedia('(max-width: 880px)').matches
+  const shown = excerpt && await panel?.display(excerpt.document_id, excerpt, found ? id : undefined, centerExcerpt)
+  if (turn === selection && found && !(centerExcerpt && shown)) editor.value?.revealItem(found.target)
+}
+watch([sourceQuery, () => route.query.item, focusSource, pane, loading], revealCitation, { flush: 'post' })
 async function refreshSyncedMinutes() {
   if (!meeting.value?.has_minutes || dirty.value || busy.value) return
   const previous = minutes.value
@@ -262,6 +291,7 @@ async function save() {
     notifyMinutesChanged()
     if (audit.value === 'draft') audit.value = null
     message.value = '修改已保存'
+    scrollToTop()
     return true
   } catch (cause) {
     const target = cause instanceof ApiError && cause.code === 42210 ? serverTarget(cause.data, itemKeys) : undefined
@@ -325,6 +355,7 @@ function acceptGenerated(result: Minutes, scope?: RegenerateScope) {
 async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, instructions?: string, existingTask?: number) {
   if (busy.value || loading.value) return
   if (mode === 'ensure' && dirty.value && !existingTask) return
+  generation.currentTask.value = undefined
   generation.progress.value = ''
   operation.value = 'generate'; clearFeedback(); target.value = null
   try {
@@ -420,17 +451,25 @@ async function closeDocument() {
   }
   docEditor.value = false
 }
-useDraftGuard(hasDraft, computed(() => (docBusy.value && operation.value !== 'generate') || !!allocation.value?.busy || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), async () => {
+async function saveBeforeLeave() {
   if (editInfo.value && infoDialog.value?.dirty && !(await infoDialog.value.save())) return false
   if (audioPanel.value?.dirty && !(await audioPanel.value.save())) return false
-  if (allocation.value?.dirty && !(await allocation.value.save())) return false
+  if (allocation.value?.dirty && !(await allocation.value.save())) {
+    await revealFailedTab('projects')
+    return false
+  }
   if (docDirty.value && !(await saveDocument())) return false
-  return save()
-})
+  if (dirty.value && !(await save())) {
+    await revealFailedTab('minutes')
+    return false
+  }
+  return true
+}
+useDraftGuard(hasDraft, computed(() => (docBusy.value && operation.value !== 'generate') || !!allocation.value?.busy || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), saveBeforeLeave)
 
 function resetLink(key?: Target) {
   if (key !== undefined && key !== target.value && key !== pendingKey && key !== active.value?.target) return
-  ++selection; pendingKey = null; target.value = null; active.value = null
+  ++selection; citedItem.value = undefined; pendingKey = null; target.value = null; active.value = null
   pane.value?.clearHighlight()
 }
 async function bind(key: Target) {
@@ -504,7 +543,7 @@ async function exportFile(format: ExportFormat) {
 </script>
 
 <template>
-  <RouterLink class="back-link" to="/meetings"><span aria-hidden="true">←</span> 返回</RouterLink>
+  <button class="back-link" type="button" @click="goBack(router, '/meetings')">← 返回</button>
   <p v-if="loading" class="paper empty" role="status">正在载入会议工作台…</p>
   <div v-if="error" ref="errorBanner" tabindex="-1" class="notice error" role="alert">{{ error }}
     <button v-if="invalid !== undefined" @click="editor?.locate(invalid)">定位到该项</button>
@@ -565,7 +604,7 @@ async function exportFile(format: ExportFormat) {
     <p v-if="meeting.latest_speech_job_status && meeting.latest_speech_job_status !== 'confirmed'" class="notice amber">
       请先在原录音中确认校对稿，再生成纪要。</p>
     <p v-else-if="!latest" class="notice amber">尚未添加会议原文。</p>
-    <p v-if="operation === 'generate'" class="notice" role="status">{{ generationStatus }}</p>
+    <ProgressBar v-if="operation === 'generate'" :label="generationStatus" :task="generation.currentTask.value" />
     <section v-if="minutes?.date_change_warnings?.length" class="notice amber date-warnings">
       <div class="section-head"><h3>会议日期已更改，请核对行动项的截止时间</h3>
         <button :disabled="busy" @click="dismissWarnings">已核对，关闭提醒</button></div>
@@ -590,15 +629,17 @@ async function exportFile(format: ExportFormat) {
     <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
     <p v-if="message" class="notice success" role="status">{{ message }}</p>
     <div class="work-grid" :class="{ 'with-save-bar': dirty }">
-      <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :saved-summary="minutes.summary" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :invalid="invalid"
+      <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :saved-summary="minutes.summary" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :cited-item="citedItem" :invalid="invalid"
         @show="show" @bind="bind" @reset-link="resetLink" @corrected="corrected" @invalid="flagEmpty" />
       <section v-else class="paper empty">
         <div class="document-symbol" aria-hidden="true"><i></i><i></i><i></i></div>
         <h2>{{ operation === 'generate' || minutes?.status === 'generating' ? '正在生成纪要' : '尚无已保存纪要' }}</h2>
         <p>生成后可在此核对摘要、结论、议题和行动项。</p>
       </section>
-      <TranscriptPane v-if="latest" ref="pane" :latest="latest" :cited="citedDoc" :bound-id="minutes?.document_id ?? null" :picking="target !== null" :busy="busy"
-        @edit="editDocument" @pick="pick" @cancel="resetLink()" @change-version="resetLink()" />
+      <TranscriptPane v-if="latest" ref="pane" :class="{ 'source-landing': focusSource }" :latest="latest" :cited="citedDoc" :bound-id="minutes?.document_id ?? null" :picking="target !== null" :busy="busy"
+        @edit="editDocument" @pick="pick" @cancel="resetLink()" @change-version="resetLink()">
+        <template #navigation><button v-if="focusSource && citedItem !== undefined" type="button" class="return-item" @click="editor?.revealItem(citedItem)">返回事项</button></template>
+      </TranscriptPane>
     </div>
     <div v-if="dirty" class="floating-save">
       <span>有未保存的修改</span>

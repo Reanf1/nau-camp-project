@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { goBack } from '../utils/navigation'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { listMeetings } from '../api/stage1'
@@ -6,7 +7,7 @@ import { deleteConclusion, deleteTask, getConclusions, getProject, getTasks, lin
 import { errorText } from '../api/client'
 import type { ConclusionOut, ProjectDetail, ProjectMeeting, ProjectOut, TaskOut } from '../types/stage2'
 import type { Meeting } from '../types/stage1'
-import { statusOptions } from '../utils/project'
+import { meetingLinkLocation, statusOptions } from '../utils/project'
 import type { ItemKind } from '../utils/projectFields'
 import { localMinute, meetingTime } from '../utils/meetingForm'
 import { ask } from '../utils/decisions'
@@ -101,7 +102,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
 }
 </script>
 <template>
-  <RouterLink class="back-link" to="/projects">← 返回项目列表</RouterLink>
+  <button class="back-link" type="button" @click="goBack(router, '/projects')">← 返回</button>
   <p v-if="loading" class="paper empty" role="status">正在读取项目…</p>
   <p v-if="error" class="notice error" role="alert">{{ error }} <button @click="load">重新读取项目</button></p>
   <template v-if="project">
@@ -122,7 +123,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
       <section class="paper editor-section"><h2>下属任务概览 <span class="count">{{ tasks.length }}</span></h2>
         <div class="badges"><span v-for="g in groups" :key="g.value" class="tag">{{ g.label }} {{ g.tasks.length }}</span></div>
         <p v-if="!tasks.length" class="meta">暂无任务。</p>
-        <template v-for="group in groups" :key="group.value"><div v-if="group.tasks.length" class="overview-group"><h3>{{ group.label }}</h3>
+        <template v-for="group in groups" :key="group.value"><div v-if="group.tasks.length" class="overview-group"><h3 class="task-group-title">{{ group.label }}</h3>
           <div class="overview-list"><button v-for="t in group.tasks" :key="t.id" class="item-link" :title="t.title" @click="show('task', t.id)">
             <span class="code-badge">{{ t.task_code }}</span><span class="overview-text">{{ t.title }}</span></button></div></div></template></section>
     </div>
@@ -130,7 +131,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
       <div class="section-head"><h2>{{ tabs[tab] }}</h2><button class="primary" @click="editingItem = { kind: tab === 'tasks' ? 'task' : 'conclusion' }">＋ 新增{{ tabs[tab] }}</button></div>
       <p v-if="!(tab === 'tasks' ? tasks : conclusions).length" class="meta">暂无{{ tabs[tab] }}。</p>
       <template v-for="group in tab === 'tasks' ? groups.map(g => ({ label: g.label, rows: g.tasks })) : [{ label: '', rows: conclusions }]" :key="group.label">
-        <h3 v-if="group.rows.length && group.label">{{ group.label }} <span class="count">{{ group.rows.length }}</span></h3>
+        <h3 class="task-group-title" v-if="group.rows.length && group.label">{{ group.label }} <span class="count">{{ group.rows.length }}</span></h3>
         <article v-for="row in group.rows" :key="row.id" class="entry project-item" :class="'task_code' in row ? 'entry-task' : 'entry-conclusion'">
           <div class="section-head"><button class="item-link" :aria-expanded="isOpened(row)"
             :title="'task_code' in row ? row.title : row.content" @click="show('task_code' in row ? 'task' : 'conclusion', row.id)">
@@ -140,7 +141,7 @@ async function removeMeeting(meeting: ProjectMeeting) {
               <button class="quiet delete" :disabled="busy" @click="removeItem('task_code' in row ? 'task' : 'conclusion', row)">删除</button></div></div>
           <TaskDetails v-if="'task_code' in row" :task="row" /><p v-else-if="row.note" class="read-content">补充说明：{{ row.note }}</p>
           <span v-if="row.last_source_meeting_deleted" class="meta">来源会议已删除（{{ row.last_source_meeting_title || '原名未记录' }}）</span>
-          <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="'/meetings/' + row.last_source_meeting_id">来源会议 · {{ row.last_source_meeting_title }}</RouterLink>
+          <RouterLink v-else-if="row.last_source_meeting_id" class="text-link" :to="meetingLinkLocation(row.last_source_meeting_id, row.last_source_refs?.[0], row.last_source_minutes_item_id)">来源会议 · {{ row.last_source_meeting_title }}</RouterLink>
           <span v-else class="meta">项目内修改</span>
           <div v-if="isOpened(row)" class="item-history-panel"><h4>发展过程</h4>
             <ProjectHistory :project-id="id" :task-id="'task_code' in row ? row.id : undefined" :conclusion-id="'task_code' in row ? undefined : row.id" :revision="project.state_revision" /></div>

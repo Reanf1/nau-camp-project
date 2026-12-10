@@ -10,7 +10,7 @@ import { ask } from '../utils/decisions'
 import SourceChips from './SourceChips.vue'
 
 const draft = defineModel<MinutesDraft>({ required: true })
-const props = defineProps<{ savedSummary: string; busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target }>()
+const props = defineProps<{ savedSummary: string; busy: boolean; canBind: boolean; active: ActiveSource | null; invalid?: Target; citedItem?: Target }>()
 const emit = defineEmits<{
   show: [link: ActiveSource]; bind: [key: Target]; resetLink: [key: Target]
   corrected: [key: Target]; invalid: [key: Target]
@@ -54,7 +54,10 @@ function finishRegeneratedSection(scope: Exclude<RegenerateScope, 'all'>) {
     fresh.clear()
   }
 }
-defineExpose({ locate, finishRegeneratedSection })
+function revealItem(key: Target) {
+  root.value?.querySelector(`[data-minute-id="${key}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+defineExpose({ locate, revealItem, finishRegeneratedSection })
 function add(kind: Kind, pending: boolean) {
   let key = -1
   while (rowFor(key)) key--
@@ -101,7 +104,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
 
 <template>
   <fieldset ref="root" class="editor paper" :disabled="busy">
-    <section class="editor-section" :class="{ 'summary-fallback': highlightedSummary && (undo.has('summary') || !fragments.some(part => part.marked)) }">
+    <section class="editor-section" data-minute-id="summary" :class="{ 'active-entry': citedItem === 'summary', 'summary-fallback': highlightedSummary && (undo.has('summary') || !fragments.some(part => part.marked)) }">
       <div class="section-head"><h2>会议摘要</h2>
         <div class="entry-actions">
           <template v-if="undo.has('summary')">
@@ -126,8 +129,8 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
         </div>
       </div>
       <p v-if="!group.rows.length" class="meta">暂无{{ group.title === '行动项清单' ? '行动项' : group.title }}</p>
-      <article v-for="(row, index) in group.rows" :key="row.id" class="entry"
-        :class="[group.key === 'pending_items' ? 'entry-pending' : row.item_type === 'action_item' ? 'entry-task' : 'entry-conclusion', { 'active-entry': active?.target === row.id }]">
+      <article v-for="(row, index) in group.rows" :key="row.id" :data-minute-id="row.id" class="entry"
+        :class="[group.key === 'pending_items' ? 'entry-pending' : row.item_type === 'action_item' ? 'entry-task' : 'entry-conclusion', { 'active-entry': active?.target === row.id || citedItem === row.id }]">
         <div class="section-head">
           <div class="badges">
             <span :class="group.key === 'pending_items' ? ['tag', 'pending-' + row.item_type] : 'entry-label'">{{ itemLabel(row) }} {{ index + 1 }}</span>
