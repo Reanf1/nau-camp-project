@@ -2,7 +2,12 @@
 import re
 from datetime import date, timedelta
 
-DATE_EXPR = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|今天|明后天|明天|后天|尽快|近期|下周再看|稍后|时间待定|日期待定|day after tomorrow|tomorrow|today|(?:next |this )?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|asap|soon", re.I)
+ABSOLUTE_DATE = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}\s*月\s*\d{1,2}\s*[日号]")
+COUNT = r"(?:[0-9]{1,7}|[零〇一二两三四五六七八九十百千]{1,12})"
+DURATION = re.compile(rf"(?<![\d.-])({COUNT})\s*(天|周|(?:个\s*)?(?:星期|工作日))\s*(?:后|内)"
+                      r"|(?<![a-z])in\s+([0-9]{1,7})\s+(days?|weeks?)\b", re.I)
+DATE_EXPR = re.compile(ABSOLUTE_DATE.pattern + "|" + re.sub(r"\((?!\?)", "(?:", DURATION.pattern)
+                       + r"|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|今天|明后天|明天|后天|尽快|近期|下周再看|稍后|时间待定|日期待定|day after tomorrow|tomorrow|today|(?:next |this )?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|asap|soon", re.I)
 CLOCK = r"(?:(凌晨|早上|上午|中午|下午|傍晚|晚上)?([0-9零〇一二两三四五六七八九十]{1,3})[点时](半|[0-9零〇一二三四五六七八九十]{1,3}分)?|([0-9]{1,2}):([0-9]{2}))"
 # 供分句器嵌入的表达式只匹配整段日期，不暴露钟点解析用的捕获组。
 DUE_PHRASE = re.compile(r"(?:" + DATE_EXPR.pattern + r")(?:\s*" + re.sub(r"\((?!\?)", "(?:", CLOCK) + r")?(?:之?前)?", re.I)
@@ -22,6 +27,17 @@ def _calendar_day(value, meeting_date):
             return None
     if meeting_date is None:
         return None
+    if duration := DURATION.fullmatch(value):
+        number = duration[1] or duration[3]
+        # “三五天”等连续汉字数码表示概数，不能当作三十五天。
+        if not number.isascii() and len(number) > 1 and not any(place in number for place in "十百千"):
+            return None
+        count = chinese_number(number)
+        unit = duration[2] or duration[4]
+        if count is None or "工作日" in unit:
+            return None
+        days = count if unit in ("天", "day", "days") else 7 * count
+        return meeting_date + timedelta(days=days) if days <= (date.max - meeting_date).days else None
     relative = {"今天": 0, "today": 0, "明天": 1, "tomorrow": 1, "后天": 2, "day after tomorrow": 2}
     if value in relative:
         return meeting_date + timedelta(days=relative[value])
@@ -92,7 +108,7 @@ def resolve_date(raw, meeting_date: date | None):
 # 带显式数位的复合数词可以独立识别；孤立数字字形须结合量词，避免把普通词误读为数量。
 DIGIT = r"[零〇一二两三四五六七八九]"
 NUMERALS = r"[零〇一二两三四五六七八九十百千万]"
-QUANTITIES = rf"(?:{DIGIT}+[十百千万]{NUMERALS}*|[十百千]{DIGIT}{NUMERALS}*|{NUMERALS}+(?=[人位种元份场点名台张天项月日年个]|选项))"
+QUANTITIES = rf"(?:{DIGIT}+[十百千万]{NUMERALS}*|[十百千]{DIGIT}{NUMERALS}*|{NUMERALS}+(?=[人位种元份场点名台张天项月日年个]|(?:周|星期)[后内]|选项))"
 
 
 def comparable(text, meeting_date=None):

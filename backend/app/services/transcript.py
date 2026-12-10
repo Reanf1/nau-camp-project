@@ -167,7 +167,13 @@ def loses_negation(claim, context):
                 return True
             if "调整" in obj and any(p == "stable" and shares_text(s, obj) for p, s in source):
                 return True
-        elif any(obj in s for p, s in source if p == "positive") or not any(shares_text(s, obj) for s in same):
+        elif any(obj in s for p, s in source if p == "positive"):
+            return True
+        elif polarity == "negative":
+            # 引文本身已明确否定或维持原状时，允许同义转述使用不同的连续字词。
+            if not any(p in ("negative", "stable") for p, _ in source):
+                return True
+        elif not any(shares_text(s, obj) for s in same):
             return True
     return False
 

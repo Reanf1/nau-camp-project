@@ -23,7 +23,7 @@ from .mock_extractor import metadata_participants, mock_extract, mock_metadata, 
 from .background import batch_progress
 from .transcript import prepare, sentence_spans
 
-PROMPT_VERSION = "minutes-v3.7"
+PROMPT_VERSION = "minutes-v3.8"
 CHUNK_CHARS = 5000
 
 
@@ -39,9 +39,10 @@ discussion 用自然完整的一句话概括实际讨论的核心议题、变化
 actions 写清谁做什么以及有依据的期限。other 只写未决事项、开放风险或重要前提。summary 四栏之间不重复，每条陈述独立完整，不加栏目标题、会议元数据或条数。
 items 数组是完整的纪要条目清单，必须独立收录本场会议全部已拍板决定（item_type="conclusion"）、全部未决提议（item_type="question"）和全部任务分工（item_type="action_item"）；绝不可因为已写入 summary 而省略 items 中的对应条目。
 同一发言段可含多句，quote 只摘取支持当前陈述的关键原句，保持原话连续，避免整段照抄，附全局 segment_index。已明确采用、调整、限制或排除某一方案的决定均属于 conclusion。
-会上明确同步的已生效外部批复、既定范围变化，以及明确汇报已完成的往期关键任务、合同或里程碑，作为正式 conclusion 记录并引用生效或完成的依据。
+会上明确同步的已生效外部批复和既定范围变化列为正式 conclusion。逐件记录明确汇报已交付、签收、完成、获批或结项的独立交付物或里程碑，每件各列一条 conclusion 并引用相应原话。
 提议和未决事项为 question。所有 question 的 content 用简洁的第三人称客观概括具体未决事务，
 说明尚待决定的内容及原文明示的前提。省去对话铺垫、说话人署名和重复的状态尾缀。
+已在会上得到明确解答的解释性提问无需列为 question。仅列截至散会仍需决策、补证或后续确认的事项。
 同一个未决/待确认事项只输出一条，不要把同一件事按不同措辞拆成多条待确认条目，可把多处相关原话一并放进 evidence。
 同一句给同一负责人的多个独立交付物或不同截止时间，按交付物与期限拆成独立 action_item，每项只保留它自己的截止时间。
 同一行动项明确由多人共同负责或协作时，owner 用中文顿号列出全部有原文依据的执行人，保留原文姓名。收件人、联系对象和仅被提及者不属于负责人。

@@ -29,7 +29,10 @@ def question(**parts):
 
 
 def test_decision_prompt_distinguishes_superseded_plans_from_cross_party_conflicts():
-    assert model.VERSION == "decision-v6"
+    assert model.VERSION == "decision-v7"
+    assert "最新材料的记录日期为观察日" in model.PROMPT and "尚未到期的任务不能称为逾期" in model.PROMPT
+    assert "尚未批准或尚无执行条件" in model.PROMPT and "材料明文禁止" in model.PROMPT
+    assert "引文本身须直接包含本侧主张的核心数值、期限或约束" in model.PROMPT
     assert "行动项状态只反映该场会议当时的记录" in model.PROMPT and "后续会议或最新材料" in model.PROMPT
     assert "next_actions" in model.PROMPT and "禁止性条款和硬约束" in model.PROMPT
     assert "核对全部当前生效材料" in model.PROMPT
@@ -688,6 +691,23 @@ def test_decision_refs_locate_and_deduplicate_codepoint_slices_and_limit_speech(
     assert len(result.unverified_warnings) == 3
     assert 0 < len(result.speech_script) <= 350
     assert all(section in result.speech_script for section in ("判断", "事实", "分歧", "缺口", "建议"))
+
+
+def test_speech_summary_keeps_conflict_quantities_and_clean_sentence_endings():
+    for limit in (6, 9):
+        assert model.brief("上限为125.5千克且不可超出", limit) == "上限为…"
+    comparison = "每批至少交付125.5千克，现有条件仅能交付104千克，差额为21.5千克"
+    conflict = SimpleNamespace(summary="经各方逐项核对，" * 40 + comparison + "；", side_a="需求侧已提交规格",
+                               side_b="执行侧已核实产能")
+    result = SimpleNamespace(judgment=SimpleNamespace(summary="当前条件不足；"), core_facts=[SimpleNamespace(text="双方已复核！")],
+                             conflicts=[conflict], missing_info_gaps=["增量条件待核实？"], next_actions=[SimpleNamespace(text="复核余量、")])
+    script = model.speech_summary(result)
+    assert comparison + "。" in script and len(script) <= 350
+    assert not any(mark + "。" in script for mark in "。；;！？，、 ")
+    conflict.summary = "需求与产能尚未对齐"
+    conflict.side_a = "经合同双方逐项核实，本期验收时每批交付数量至少为125.5千克"
+    conflict.side_b = "依据本期验收窗口，产能上限为104千克"
+    assert all(side in model.speech_summary(result) for side in (conflict.side_a, conflict.side_b))
 
 
 def test_wav_repair_handles_extra_chunks_and_valid_trailing_metadata(tmp_path):

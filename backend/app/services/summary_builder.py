@@ -195,6 +195,7 @@ def _legacy_statements(wording, items):
 def build_summary(claims, items, grounder, meeting_date, metadata=None):
     confirmed = [i for i in items if i["confirmation_source"] != "unconfirmed"]
     conclusions = [i for i in confirmed if i["item_type"] == "conclusion"]
+    preferred = {}
     actions = [i for i in confirmed if i["item_type"] == "action_item"]
     pending = [i for i in items if i["confirmation_source"] == "unconfirmed"]
     sections = {k: {} for k in FIELDS.values()}
@@ -248,7 +249,13 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None):
                 fact = comparable(text, meeting_date)
                 if legacy and target in counts:
                     fact = re.sub(rf"(?<!\d){counts[target]}\s*项", "项", fact)
-                if target == "conclusion" and deferred(context):
+                if target == "conclusion":
+                    # 摘要建议只用于选卡，展示文字和出处均取自已确定结论；同段多卡时不能仅凭段号绑定。
+                    matches = [i for i in items if all(grounder.overlaps(i["source_refs"], r) for r in sources)]
+                    exact = [i for i in matches if same_summary(text, i["content"])]
+                    matched = exact if structured._reconciled or exact else matches
+                    if len(matched) == 1 and matched[0] in conclusions:
+                        preferred.setdefault(matched[0]["content"], len(preferred))
                     continue
                 if numbers_supported(fact, quotes) and not conflicts_with_year(text, context, meeting_date) and not loses_negation(text, context):
                     if legacy and target == "action":
@@ -264,6 +271,7 @@ def build_summary(claims, items, grounder, meeting_date, metadata=None):
                 if (numbers_supported(comparable(fact, meeting_date), comparable(source, meeting_date))
                         and not conflicts_with_year(fact, source, meeting_date) and not loses_negation(fact, source)):
                     sections["other"].setdefault(fact, []).extend(item["source_refs"])
+    conclusions.sort(key=lambda i: preferred.get(i["content"], len(preferred)))
     intro = [] if not metadata else [f"会议主题：{metadata['title']}", f"会议时间：{metadata['meeting_date']} {metadata['meeting_hour']}"]
     return render_summary(sections, conclusions, actions, pending, intro, grounder, people, metadata=metadata,
                           structured=structured, fill_partial=legacy)
@@ -346,7 +354,7 @@ def build_saved_summary(sections, cards, grounder, day, metadata):
                 if not refs or all(grounder.overlaps(refs, r) for r in sources):
                     refs = sources
                 break
-            if (card["is_manually_edited"] or any(source_uses[r["quote"]] > 1 for r in card["source_refs"])
+            if (key == "conclusion" or card["is_manually_edited"] or any(source_uses[r["quote"]] > 1 for r in card["source_refs"])
                     or not all(grounder.overlaps(refs, r) for r in sources)
                     or any(n in proposal and n not in wording for n in names)
                     or not numbers_supported(comparable(proposal, day), comparable(wording, day))):

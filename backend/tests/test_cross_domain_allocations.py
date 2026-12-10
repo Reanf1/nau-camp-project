@@ -132,6 +132,7 @@ def test_model_reconfirms_task_and_conclusion_without_field_changes(client, conf
     suggestions = suggest(client, mid)
     rows = {r["target_action"]: r for r in suggestions["allocations"]}
     assert len(calls) == 1 and set(rows) == {"update_task", "update_conclusion"}
+    assert "proposed_payload 必须为 {}" in calls[0][0]["content"] and "禁止将确认行为" in calls[0][0]["content"]
     assert all(r["proposed_payload"] == {} for r in rows.values())
     accept(client, mid, suggestions)
     for kind, original, fields in (("task", task, ("title", "owner", "progress_note", "status")),

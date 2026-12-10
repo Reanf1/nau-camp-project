@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 from app.schemas.llm import Candidate, Claim, Extraction, Quote
 from app.services.transcript import prepare
-from app.services.datetime_parser import deadline_values
+from app.services.datetime_parser import checked_deadline, DATE_EXPR, deadline_values
 from app.services.grounder import Grounder, merge_summary_refs
 from app.services.verifier import verify
 from app.services import llm_client
@@ -143,6 +143,50 @@ def test_pending_questions_need_both_similar_topics_and_common_sources():
     ("星期一", date(2027, 1, 1), "2027-01-04"), ("下下周二", date(2026, 12, 11), "2026-12-22")])
 def test_relative_weekday_rollover(raw, day, expected):
     assert deadline_values(raw, day)[1] == expected
+
+
+@pytest.mark.parametrize("raw,day,expected", [
+    ("两周后", date(2026, 11, 2), date(2026, 11, 16)), ("3天后", date(2026, 12, 30), date(2027, 1, 2)),
+    ("三天内", date(2028, 2, 27), date(2028, 3, 1)), ("一周内", DAY, date(2026, 12, 8)),
+    ("两个星期后", DAY, date(2026, 12, 15)), ("in 2 weeks", DAY, date(2026, 12, 15)),
+    ("in 3 days", DAY, date(2026, 12, 4)), ("两周后", None, None), ("3个工作日内", DAY, None), ("尽快", DAY, None),
+])
+def test_calendar_duration_deadlines(raw, day, expected):
+    assert DATE_EXPR.fullmatch(raw)
+    grounded, fields = checked_deadline(raw, "explicit", [f"交付期限为 {raw}。"], day)
+    assert grounded and fields["due_date"] == expected and fields["due_date_raw"] == raw
+    assert fields["due_date_status"] == ("explicit" if expected else "tbd")
+    assert fields["due_time_display"] == (expected.isoformat() if expected else raw)
+
+
+def test_duration_evidence_accepts_equivalent_numerals_but_keeps_approximation_unresolved():
+    grounded, fields = checked_deadline("2周后", "explicit", ["两周后交接。"], DAY)
+    assert grounded and fields["due_date"] == date(2026, 12, 15)
+    assert deadline_values("三五天内", DAY) == (None, "三五天内")
+
+
+def test_synonymous_negation_preserves_supported_assignment():
+    from app.services.transcript import loses_negation
+
+    quote = "我负责核对索引，前次校验不需要再做一遍。"
+    item = candidate("action_item", "核对索引，前次校验不再重做", [Quote(quote=quote)], "顾朗")
+    _, _, (saved,) = check("顾朗：" + quote, item, DAY)
+    assert saved["confirmation_source"] == "ai_confirmed" and saved["owner"] == "顾朗"
+    assert loses_negation("不再重做", "再重做，旁件不动")
+    assert loses_negation("不再重做", "索引已更新")
+
+
+def test_core_summary_uses_only_confirmed_cards_even_with_shared_evidence():
+    text, _, spans = prepare("任枫：编号沿用原表，签收安排另行复核。", 1000)
+    ref = Quote(quote=spans[0].text, segment_index=0)
+    kept = candidate("conclusion", "编号沿用原表", [ref])
+    unsure = candidate("conclusion", "签收安排另行复核", [ref])
+    unsure.low_confidence = True
+    claims = [Claim(content=c.content, evidence=[ref]) for c in (unsure, kept)]
+    out, _, cards = verify(Extraction(summary={"conclusions": claims}, items=[kept, unsure]),
+                           Grounder(1, text, spans), DAY)
+    assert [c["confirmation_source"] for c in cards] == ["ai_confirmed", "unconfirmed"]
+    assert "核心结论（共 1 项）：编号沿用原表。" in out.splitlines()
 
 
 @pytest.mark.parametrize("source,quote,name,expected", [

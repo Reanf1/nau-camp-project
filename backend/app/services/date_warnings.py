@@ -4,7 +4,7 @@ from sqlalchemy import delete, select
 
 from app.models import MinutesItem
 from app.models.projects import MinutesDateWarning
-from .datetime_parser import DATE_EXPR, deadline_values
+from .datetime_parser import ABSOLUTE_DATE, deadline_values
 
 
 def clear(session, minutes_id, item_ids=None):
@@ -22,9 +22,8 @@ def refresh(session, minutes_id, day):
         )
     ):
         raw = item.due_date_raw
-        # 解析器支持的日历日期均以数字起始，含省略年份的月日也属于绝对日期。
-        token = DATE_EXPR.match((raw or "").strip())
-        if not token or token[0][0].isdigit():
+        # “3天后”也以数字起始，只有具体年月日或月日可直接排除。
+        if not raw or ABSOLUTE_DATE.match(raw.strip()):
             continue
         parsed, suggested = deadline_values(raw, day)
         if parsed:

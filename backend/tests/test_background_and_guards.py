@@ -340,7 +340,7 @@ def test_stale_contributions_keep_withdraw_and_resync(client):
 def test_date_warnings_preserve_original_deadlines(client):
     mid, minutes = round_of(
         client,
-        "林安：我负责明天下午三点前提交报告。\n周晓：我负责下周三提交清单。\n贺宁：我负责12月15日提交说明。",
+        "林安：我负责明天下午三点前提交报告。\n周晓：我负责下周三提交清单。\n贺宁：我负责12月15日提交说明。\n顾朗：我负责3天内汇总回执。",
     )
     base, url = f"{BASE}/{mid}", f"{API}/minutes/{minutes['id']}"
     original = minutes["action_items"]
@@ -350,9 +350,10 @@ def test_date_warnings_preserve_original_deadlines(client):
     data(client.patch(base, json={"meeting_date": "2026-12-08"}))
     saved = data(client.get(base + "/minutes"))
     warnings = saved["date_change_warnings"]
-    assert len(warnings) == 2 and {w["suggested_due_display"] for w in warnings} == {
+    assert len(warnings) == 3 and {w["suggested_due_display"] for w in warnings} == {
         "2026-12-09 15:00",
         "2026-12-16",
+        "2026-12-11",
     }
     assert saved["action_items"] == original and minutes["date_change_warnings"] == []
     edited = data(
@@ -361,7 +362,7 @@ def test_date_warnings_preserve_original_deadlines(client):
             json={"revision_no": saved["revision_no"], "items": [{"id": warnings[0]["item_id"], "confirm": True}]},
         )
     )
-    assert [w["item_id"] for w in edited["date_change_warnings"]] == [warnings[1]["item_id"]]
+    assert edited["date_change_warnings"] == warnings[1:]
     assert not data(client.post(base + "/minutes:dismiss-date-warnings"))["date_change_warnings"]
     data(client.patch(base, json={"meeting_date": "2026-12-15"}))
     assert not data(gen(client, mid, mode="regenerate", confirm_overwrite=True))["date_change_warnings"]

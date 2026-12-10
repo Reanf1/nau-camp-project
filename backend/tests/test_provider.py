@@ -76,6 +76,7 @@ def test_single_window_truncation_repair_omits_partial_output(client, config, mo
     assert "过长被截断" in messages[0]["content"] and "完整合规的 JSON" in messages[0]["content"]
     assert "已生效外部批复" in messages[0]["content"] and "不同截止时间" in messages[0]["content"]
     assert "紧凑 JSON" in messages[0]["content"] and "避免整段照抄" in messages[0]["content"]
+    assert "每件各列一条 conclusion" in messages[0]["content"] and "已在会上得到明确解答" in messages[0]["content"]
     assert [(log.biz_type, log.finish_reason, log.status) for log in logs(client)] == [
         ("minutes_extract", "length", "failed"), ("minutes_extract", "stop", "success")
     ]
@@ -201,13 +202,13 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
         assert records[-2].error_category == "invalid_output" and records[-1].retried
     if mode == "reversed":
         assert "不能取代更晚或同窗的 superseded_ids" in calls[-1][-1]["content"]
-    assert records[-1].minutes_id == out["id"] and records[-1].prompt_version == "minutes-v3.7"
+    assert records[-1].minutes_id == out["id"] and records[-1].prompt_version == "minutes-v3.8"
     if mode in ("merge", "reversed"):
         assert records[-1].status == "success"
         assert [i["content"] for i in out["conclusions"]] == decisions[1:]
         [task] = out["action_items"]
         lines = out["summary"].splitlines()
-        assert "本次会议主要讨论：梳理核验流程；讨论交付安排。" in lines
+        assert any(line.startswith("本次会议主要讨论：") and "改为分组校验" in line for line in lines)
         assert "核心结论（共 1 项）：改为分组校验。" in lines
         assert any(line.startswith("行动待办") and "汇总核验记录" in line for line in lines)
         assert "其他重要信息：" + notes[1] in lines
@@ -218,6 +219,38 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
         assert records[-1].status == "failed"
         assert records[-1].error_category == ("50401" if mode == "deadline" else "invalid_output")
         assert [i["content"] for i in out["conclusions"]] == decisions and len(out["action_items"]) == 2
+
+
+def test_reconciled_summary_prioritizes_final_decisions_without_reviving_old_overview(client, config, monkeypatch):
+    routine = ["清单留档。", "沿用模板。", "规范编号。", "备份回执。"]
+    pending = ["校验方式待审。", "交接地点待审。", "反馈周期待审。"]
+    final = ["采用逐件校验。", "改由现场交接。", "按月汇总反馈。"]
+    turns = ["顾朗：" + "".join(routine + pending), "任枫：" + "".join(final)]
+    mid = create(client, "\n".join(turns))["id"]
+    monkeypatch.setattr(llm_client, "CHUNK_CHARS", max(map(len, turns)))
+
+    def answer(payload, _):
+        if "chunks" in payload:
+            first, last = payload["chunks"]
+            return {"groups": [dict(keep_id=new["id"], superseded_ids=[old["id"]])
+                               for old, new in zip(first["items"][len(routine):], last["items"])]}
+        seg, = payload["segments"]
+        idx = seg["segment_index"]
+        items = []
+        for text in (final if idx else routine + pending):
+            items.append(dict(item_type="question" if text in pending else "conclusion", content=text,
+                              evidence=[dict(quote=text, segment_index=idx)], owner=None, owner_status="unmentioned",
+                              due_date_raw=None, due_date_status="unmentioned"))
+        return dict(items=items, summary={"discussion": [dict(content=pending[0], evidence=items[-3]["evidence"])]}
+                    if idx == 0 else {})
+
+    cloud(monkeypatch, config, answer)
+    out = data(gen(client, mid))
+    assert [i["content"] for i in out["conclusions"]] == routine + final and not out["pending_items"]
+    core = next(line for line in out["summary"].splitlines() if line.startswith("核心结论"))
+    assert core == "核心结论（共 7 项）：" + "；".join(t.rstrip("。") for t in final + routine[:1]) + "。"
+    assert "待审" not in out["summary"]
+    assert any(r["segment_index"] == 1 and final[0] in r["quote"] for r in out["summary_source_refs"])
 
 
 def test_merge_repair_reports_bad_order_and_mismatched_type_together(client, config, monkeypatch):
@@ -241,6 +274,9 @@ def test_merge_repair_reports_bad_order_and_mismatched_type_together(client, con
     ])
     out = data(gen(client, mid))
     assert len(calls) == 4
+    prompt = calls[-1]["messages"][0]["content"]
+    assert "综合重述" in prompt and "各项暂定事项均已" in prompt
+    assert "所有独立结论、限定条件与例外" in prompt and "保留含未覆盖规则的条目" in prompt
     feedback = calls[-1]["messages"][-1]["content"]
     assert "第1组 keep_id=1(chunk 1, conclusion) 不能取代更晚或同窗的 superseded_ids=[3(chunk 2, conclusion)]" in feedback
     assert "第2组 keep_id=4(chunk 2, action_item) 与 duplicate_ids=[2(chunk 1, question)] 的 item_type 不一致" in feedback
@@ -432,7 +468,7 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     calls = use_fake(monkeypatch, config, [reply(json.dumps({"summary": summary, "items": []}))
                                            for summary in ({"discussion": [overview]}, second)] + [reply('{"groups":[]}')])
     result = data(gen(client, mid))
-    assert len(calls) == 3 and result["prompt_version"] == "minutes-v3.7"
+    assert len(calls) == 3 and result["prompt_version"] == "minutes-v3.8"
     assert "本次会议主要讨论：核对库存现状。" in result["summary"]
     assert "其他重要信息：租金待确认。" in result["summary"]
     assert [(r["segment_index"], r["anchor_texts"]) for r in result["summary_source_refs"]] == [
