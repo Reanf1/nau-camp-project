@@ -62,6 +62,7 @@ export interface DecisionRef {
   char_start: number
   char_end: number
   quote: string
+  location?: string
 }
 
 export interface DecisionResult {

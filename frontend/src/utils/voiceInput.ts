@@ -5,7 +5,7 @@ import workletUrl from '../audio/pcm-input.worklet.js?url&no-inline'
 
 type InputCallbacks = {
   frame: (pcm: ArrayBuffer, mode: TurnMode) => boolean
-  commit: () => void
+  commit: (hasAudio: boolean) => void
   unavailable: () => void
 }
 
@@ -47,7 +47,7 @@ export function useVoiceInput(callbacks: InputCallbacks) {
     function deliver(data: ArrayBuffer | 'commit') {
       if (generation !== current) return
       if (data === 'commit') {
-        if (committing.value && sent) callbacks.commit()
+        if (committing.value) callbacks.commit(sent)
         committing.value = false
       } else if (mode !== 'manual' || recording.value || committing.value) {
         if (callbacks.frame(data, mode)) sent = true

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ProgressBar from './ProgressBar.vue'
-import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { ApiError } from '../api/client'
 import { askDecision, getDecision, getDecisionProgress, uploadQuestion } from '../api/stage3'
 import type { AskDecision, DecisionAnswerOut, DecisionProgress, QuestionAudioOut } from '../types/stage3'
@@ -8,6 +8,8 @@ import { analysisStages, canAnalyze, capabilitiesKey, topicError } from '../util
 import { newRequestId } from '../utils/requestId'
 import { validateAudio, audioDuration } from '../utils/audio'
 import { useDraftGuard } from '../utils/draftGuard'
+import { useVoiceInput } from '../utils/voiceInput'
+import { pcmBytesPerSecond, questionWav } from '../utils/wav'
 const props = defineProps<{ topicId: number; count: number; refresh: () => Promise<void> }>()
 const emit = defineEmits<{ answer: [value: DecisionAnswerOut] }>()
 const emptyDraft = JSON.stringify(['', null, ''])
@@ -29,18 +31,48 @@ const scope = 'topic-question:' + props.topicId,
   pending = ref<AskDecision>()
 let alive = true,
   selection = 0
+const capture = shallowRef<AudioContext>(), recordedSeconds = ref(0)
+let frames: ArrayBuffer[] = [], recordedBytes = 0
+const microphone = useVoiceInput({
+  frame(pcm) {
+    const limits = caps?.value?.limits
+    const next = recordedBytes + pcm.byteLength
+    if (limits && (next + 44 > limits.max_audio_upload_mb * 1024 ** 2 || next / pcmBytesPerSecond > limits.max_audio_duration_seconds)) {
+      cancelRecording()
+      error.value = '录音超过本次可转写的上限，请缩短问题后重新录音。'
+      return false
+    }
+    frames.push(pcm)
+    recordedBytes = next
+    recordedSeconds.value = Math.floor(next / pcmBytesPerSecond)
+    return true
+  },
+  commit() {
+    // 音频线程发回结束回执时，最后一段不足 40 毫秒的语音也已收到。
+    const duration = recordedBytes / pcmBytesPerSecond
+    const file = duration >= 0.3 ? questionWav(frames) : undefined
+    cancelRecording()
+    if (file) void transcribe(file, duration)
+    else error.value = '录音太短，请重新录音并说完问题后再结束。'
+  },
+  unavailable: microphoneUnavailable
+})
+const { recording, committing } = microphone
+defineExpose({ recording })
+const audioInUse = computed(() => !!capture.value || uploading.value)
 const signature = computed(() => JSON.stringify([question.value, job.value ?? null, filename.value]))
-const dirty = computed(() => uploading.value || signature.value !== draftSaved.value)
-const uploadDisabled = computed(() => busy.value || uploading.value || !caps?.value?.asr.available)
+const dirty = computed(() => audioInUse.value || signature.value !== draftSaved.value)
+const uploadDisabled = computed(() => busy.value || audioInUse.value || !caps?.value?.asr.available)
 function storeDraft() {
   sessionStorage.setItem(scope, signature.value)
   draftSaved.value = signature.value
   return Promise.resolve(true)
 }
-useDraftGuard(dirty, uploading, storeDraft)
+useDraftGuard(dirty, audioInUse, storeDraft)
 onBeforeUnmount(() => {
   alive = false
   selection++
+  cancelRecording()
 })
 onMounted(() => {
   const draft = sessionStorage.getItem(scope),
@@ -76,10 +108,39 @@ function adoptAudio(result: QuestionAudioOut, name: string) {
   filename.value = name
   alternate.value = undefined
 }
-async function attach(event: Event) {
+function cancelRecording() {
+  microphone.close()
+  if (capture.value) void capture.value.close().catch(() => {})
+  capture.value = undefined
+  frames = []; recordedBytes = 0; recordedSeconds.value = 0
+}
+function microphoneUnavailable() {
+  cancelRecording()
+  const { origin, port } = window.location
+  const address = window.isSecureContext === false ? 'http://localhost' + (port ? ':' + port : '') : origin
+  error.value = '请在本机 ' + address + ' 允许麦克风权限，或改用打字 / 上传音频提问。'
+}
+async function startRecording() {
+  if (uploadDisabled.value) return
+  error.value = ''
+  if (!navigator.mediaDevices?.getUserMedia || typeof AudioContext === 'undefined') return microphoneUnavailable()
+  let ctx: AudioContext | undefined
+  try {
+    ctx = new AudioContext()
+    capture.value = ctx
+    await Promise.all([ctx.resume(), microphone.open(ctx, 'manual')])
+    // 授权可能晚于取消、离页或下一次录音，只启动当前设备。
+    if (capture.value === ctx && microphone.micReady.value) microphone.toggle()
+  } catch {
+    if (capture.value === ctx) microphoneUnavailable()
+  }
+}
+function attach(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (file) return transcribe(file)
+}
+async function transcribe(f: File, duration?: number) {
   if (uploadDisabled.value || !caps?.value) return
-  const f = (event.target as HTMLInputElement).files?.[0]
-  if (!f) return
   const n = ++selection
   const initial = question.value
   uploading.value = true
@@ -87,7 +148,7 @@ async function attach(event: Event) {
   alternate.value = undefined
   try {
     validateAudio(f, caps.value.limits)
-    validateAudio(f, caps.value.limits, await audioDuration(f))
+    validateAudio(f, caps.value.limits, duration ?? await audioDuration(f))
     if (n !== selection) return
     const out = await uploadQuestion(props.topicId, f, newRequestId())
     if (n !== selection) return
@@ -107,8 +168,8 @@ function forgetRequest() {
   pending.value = undefined
 }
 async function run(resume = false, restoredDraft?: string) {
-  if (busy.value || (!resume && ((!stale.value && !canAnalyze(props.count)) || !question.value.trim()))) return
-  if (uploading.value || alternate.value) cancelUpload()
+  if (busy.value || audioInUse.value || (!resume && ((!stale.value && !canAnalyze(props.count)) || !question.value.trim()))) return
+  if (alternate.value) cancelUpload()
   busy.value = true
   error.value = ''
   phase.value = 'preparing'
@@ -209,7 +270,7 @@ async function run(resume = false, restoredDraft?: string) {
     <div class="toolbar-actions">
       <button
         class="primary"
-        :disabled="busy || !canAnalyze(count) || !question.trim() || !caps?.llm.available"
+        :disabled="busy || audioInUse || !canAnalyze(count) || !question.trim() || !caps?.llm.available"
         @click="run()"
       >
         {{ busy ? '正在分析…' : '开始分析' }}
@@ -217,6 +278,10 @@ async function run(resume = false, restoredDraft?: string) {
       <button :disabled="uploadDisabled" @click="audioFile?.click()">
         {{ uploading ? '正在转写…' : '上传音频提问' }}
       </button>
+      <button type="button" :disabled="capture ? !recording : uploadDisabled" @click="capture ? microphone.toggle() : startRecording()">
+        {{ capture ? '结束录音并转文字' : '按键录音提问' }}
+      </button>
+      <button v-if="capture" type="button" @click="cancelRecording">取消录音</button>
       <button v-if="uploading" @click="cancelUpload">取消语音提问</button>
       <input
         ref="audioFile"
@@ -228,12 +293,14 @@ async function run(resume = false, restoredDraft?: string) {
         @change="attach"
       />
     </div>
+    <p v-if="recording" class="meta" role="status">正在录音 · {{ recordedSeconds }} 秒</p>
+    <p v-else-if="capture" class="meta" role="status">{{ committing ? '正在结束录音…' : '正在打开麦克风…' }}</p>
     <p v-if="count < 3" class="meta">添加至少 3 份材料即可开始分析。</p>
     <p v-else-if="caps && !caps.llm.available" class="meta">分析服务暂不可用，可先整理材料。</p>
     <ProgressBar v-if="uploading" label="正在上传并转写问题录音" />
-    <ProgressBar v-if="busy || (phase === 'succeeded' && !question.trim() && !uploading)" :key="progressId" :label="stage" :stage="phase" />
+    <ProgressBar v-if="busy || (phase === 'succeeded' && !question.trim() && !audioInUse)" :key="progressId" :label="stage" :stage="phase" />
     <p v-if="error" class="notice error" role="alert">
-      {{ error }} <button v-if="stale" :disabled="busy" @click="run()">刷新材料并重新分析</button>
+      {{ error }} <button v-if="stale" :disabled="busy || audioInUse" @click="run()">刷新材料并重新分析</button>
     </p>
   </div>
 </template>

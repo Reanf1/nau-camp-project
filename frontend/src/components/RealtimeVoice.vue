@@ -63,7 +63,7 @@ const microphone = useVoiceInput({
     audioStarted.value = true
     return true
   },
-  commit: () => send({ type: 'audio.commit' }),
+  commit: hasAudio => { if (hasAudio) send({ type: 'audio.commit' }) },
   unavailable: () => { micHint.value = fallback }
 })
 const { micReady, acquiring, recording, committing } = microphone

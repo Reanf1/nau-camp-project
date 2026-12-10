@@ -7,6 +7,7 @@ import { renderToString } from 'vue/server-renderer'
 import { createMemoryHistory, createRouter, routeLocationKey, RouterView } from 'vue-router'
 import { createServer } from 'vite'
 import { canAddMaterial, canAnalyze, evidenceSlice, lockedSource, validateDocument } from '../src/utils/topic.ts'
+import { questionWav } from '../src/utils/wav.ts'
 
 const caps = {
   llm: { available: true },
@@ -520,6 +521,7 @@ test('语音问题可校对，按阶段轮询且只接收核实答案；材料�
 test('分析中阻止第二次选录音；下一条问题和未提交的转写稿都受离开保护', async () => {
   const props = { topicId: 1, count: 3, refresh: async () => {} }
   const { html } = await render('DecisionQuestion', props, s => { s.busy = true })
+  assert.match(html, /<button[^>]* disabled[^>]*>\s*按键录音提问/)
   const input = html.match(/<input\b[^>]*type="file"[^>]*>/u)?.[0]
   assert.match(input, /\bhidden\b/)
   assert.match(input, /\bdisabled\b/)
@@ -630,6 +632,131 @@ function replaceForTest(t, target, name, value) {
   Object.defineProperty(target, name, { configurable: true, value })
   t.after(() => old ? Object.defineProperty(target, name, old) : Reflect.deleteProperty(target, name))
 }
+
+test('出处显示锁定版本的段落、页码或工作表；旧答案仅显示版本', async () => {
+  const locations = ['第 3 段', '第 2 页 · 第 1 段', '工作表「夜班」· 第 4 行', '', undefined]
+  for (const location of locations) {
+    const { html } = await render('DecisionSources', { refs: [{ ...cite, location }], snapshot: [{ ...source, version: 1 }] })
+    assert.ok(html.includes('查看出处 · 换班计划（第 1 版' + (location ? ' · ' + location : '') + '）'))
+  }
+})
+
+test('问题录音使用标准 44 字节 WAV 头，按小端 PCM16 原样保留尾帧', async () => {
+  const frames = [Uint8Array.of(0, 128, 255, 127).buffer, Uint8Array.of(1, 0).buffer]
+  const file = questionWav(frames), bytes = Buffer.from(await file.arrayBuffer())
+  assert.deepEqual([file.name, file.type, file.size], ['voice-question.wav', 'audio/wav', 50])
+  assert.deepEqual([0, 8, 12, 36].map(i => bytes.toString('ascii', i, i + 4)), ['RIFF', 'WAVE', 'fmt ', 'data'])
+  assert.deepEqual([4, 16, 24, 28, 40].map(i => bytes.readUInt32LE(i)), [42, 16, 16000, 32000, 6])
+  assert.deepEqual([20, 22, 32, 34].map(i => bytes.readUInt16LE(i)), [1, 1, 2, 16])
+  assert.deepEqual(Array.from(bytes.subarray(44)), [0, 128, 255, 127, 1, 0])
+})
+
+// 只替换物理设备，组件仍走实际 48kHz 采集、降采样、结束回执、WAV 封装和上传。
+function questionMic(t) {
+  const contexts = [], tracks = []
+  replaceForTest(t, navigator, 'mediaDevices', { async getUserMedia() {
+    const track = { stop() { this.stopped = true } }
+    tracks.push(track)
+    return { getTracks: () => [track], getAudioTracks: () => [track] }
+  } })
+  replaceForTest(t, globalThis, 'AudioContext', class {
+    sampleRate = 48000
+    constructor() { contexts.push(this) }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+    createScriptProcessor() { return this.processor = { connect() {}, disconnect() {} } }
+    async resume() {}
+    async close() { this.closed = true }
+  })
+  return { tracks, contexts, feed(samples) {
+    contexts.at(-1).processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(samples).fill(.5) } })
+  } }
+}
+
+test('按键录音结束后先转写，保留转写期间的手填问题，分析只提交用户核对后的文字', async t => {
+  const mic = questionMic(t), props = { topicId: 1, count: 3, refresh: async () => {} }
+  calls = []; sessionStorage.clear()
+  const { state, html } = await render('DecisionQuestion', props, async s => {
+    s.question = '待核对的问题'
+    await s.startRecording()
+    mic.feed(48003)
+    await s.run()
+    await s.attach({ target: { files: [new File(['其他录音'], '其他.wav')] } })
+  })
+  assert.match(html, /正在录音 · 1 秒/)
+  for (const title of ['开始分析', '上传音频提问']) assert.match(html, new RegExp('<button[^>]* disabled[^>]*>\\s*' + title))
+  assert.ok(html.includes('结束录音并转文字') && html.includes('取消录音'))
+  assert.equal(calls.length, 0)
+  const ids = new Set()
+  for (const edited of [false, true]) {
+    if (edited) { await state.startRecording(); mic.feed(48003) }
+    const gate = Promise.withResolvers()
+    handle = async ({ url, data }) => {
+      assert.equal(url, '/v1/topics/1/question-audio')
+      const file = data.get('file')
+      assert.deepEqual([file.name, file.size], ['voice-question.wav', 44 + 16001 * 2])
+      ids.add(data.get('request_id'))
+      return gate.promise
+    }
+    state.microphone.toggle()
+    assert.ok(state.uploading && mic.tracks.at(-1).stopped && mic.contexts.at(-1).closed)
+    if (edited) state.question = '保留我的新问题'
+    gate.resolve({ job_id: 81, raw_text: '新机组是否就绪' })
+    await new Promise(resolve => setImmediate(resolve))
+    if (edited) {
+      assert.equal(state.question, '保留我的新问题')
+      state.adoptAudio(state.alternate.result, state.alternate.filename)
+    }
+    assert.deepEqual([state.question, state.job], ['新机组是否就绪', 81])
+  }
+  assert.equal(ids.size, 2)
+  state.question = '新机组是否具备交接条件？'
+  handle = ({ url, data }) => {
+    if (url.endsWith('/decisions')) {
+      assert.equal(JSON.parse(data).question_text, '新机组是否具备交接条件？')
+      assert.equal(JSON.parse(data).speech_job_id, 81)
+      return progress('succeeded', { status: 'succeeded', answer_id: 31 })
+    }
+    return answer
+  }
+  await state.run()
+  assert.deepEqual(calls.map(c => c.url.split('/').at(-1)), ['question-audio', 'question-audio', 'decisions', '31'])
+})
+
+test('取消、空录音、过短录音和卸载均释放麦克风；拒绝授权提示当前端口并保留文字', async t => {
+  const mic = questionMic(t)
+  const component = (await vite.ssrLoadModule('/src/components/DecisionQuestion.vue')).default
+  const app = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+    .createApp({ ...component, render: () => null }, { topicId: 1, count: 3, refresh: async () => {} })
+  app.provide(ssrContextKey, {}); app.provide(key, ref(caps))
+  sessionStorage.clear(); calls = []
+  const state = app.mount({}).$.setupState
+  state.question = '回退方案是否齐备？'
+  for (const samples of [0, 1000, 48000]) {
+    await state.startRecording()
+    if (samples) mic.feed(samples)
+    if (samples === 48000) state.cancelRecording()
+    else { state.microphone.toggle(); assert.match(state.error, /录音太短/) }
+    assert.ok(mic.tracks.at(-1).stopped && mic.contexts.at(-1).closed)
+  }
+  const device = navigator.mediaDevices.getUserMedia
+  navigator.mediaDevices.getUserMedia = async () => { throw new Error('NotAllowedError') }
+  await state.startRecording()
+  assert.equal(state.error, '请在本机 http://localhost:5174 允许麦克风权限，或改用打字 / 上传音频提问。')
+  assert.equal(state.uploadDisabled, false); assert.equal(state.question, '回退方案是否齐备？')
+  state.caps = { ...caps, asr: { available: false } }
+  const opened = mic.contexts.length
+  await state.startRecording()
+  assert.equal(mic.contexts.length, opened)
+  state.caps = caps
+  const permission = Promise.withResolvers()
+  navigator.mediaDevices.getUserMedia = () => permission.promise
+  const opening = state.startRecording()
+  app.unmount()
+  permission.resolve(await device())
+  await opening
+  assert.ok(mic.tracks.every(track => track.stopped) && mic.contexts.every(ctx => ctx.closed))
+  assert.equal(calls.length, 0)
+})
 
 function voiceSocket(t) {
   let ws

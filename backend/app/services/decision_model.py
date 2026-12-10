@@ -241,6 +241,19 @@ def _call_attempt(db, settings, topic_id, question, docs, content, deadline, att
             s.add(LLMCallLog(**stats))
 
 
+def segment_location(segments, start, end):
+    """用锁定版本中与最终引文相交的分段生成位置标签。"""
+    labels = [
+        seg["location"]
+        for seg in segments
+        if seg["char_start"] < end and start < seg["char_end"] and seg.get("location")
+    ]
+    if not labels:
+        return ""
+    first, last = labels[0], labels[-1]
+    return first if first == last else f"{first}–{last}"
+
+
 def verify(raw, texts):
     warnings = []
 
@@ -283,7 +296,7 @@ def verify(raw, texts):
                 mid, rid, q = r["material_id"], r["material_revision_id"], r["quote"]
                 if type(mid) is not int or type(rid) is not int or not isinstance(q, str) or not q.strip():
                     raise ValueError
-                actual, text = texts[rid]
+                actual, text, segments = texts[rid]
                 if mid != actual:
                     raise ValueError
                 a, b = locate(rid, text, q, r.get("char_start"), r.get("char_end"))
@@ -293,7 +306,12 @@ def verify(raw, texts):
                 seen.add(key)
                 valid.append(
                     DecisionRef(
-                        material_id=mid, material_revision_id=rid, char_start=a, char_end=b, quote=text[a:b]
+                        material_id=mid,
+                        material_revision_id=rid,
+                        char_start=a,
+                        char_end=b,
+                        quote=text[a:b],
+                        location=segment_location(segments, a, b),
                     ).model_dump()
                 )
             except (TypeError, KeyError, ValueError):

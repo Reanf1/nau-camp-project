@@ -124,6 +124,7 @@ class DecisionRef(Input):
     char_start: int
     char_end: int
     quote: str
+    location: str = ""
 
 
 class Evidence(Input):

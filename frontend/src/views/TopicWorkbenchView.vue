@@ -18,6 +18,7 @@ const router = useRouter(), id = Number(useRoute().params.id),
   materials = ref<MaterialOut[]>([]),
   answers = ref<DecisionAnswerOut[]>([])
 const mode = ref<'question' | 'voice'>('question'), voice = ref<InstanceType<typeof RealtimeVoice>>()
+const questionPanel = ref<InstanceType<typeof DecisionQuestion>>()
 const resultPanel = ref<HTMLElement>()
 const selected = ref<number>(),
   active = computed(() => answers.value.find((a) => a.id === selected.value))
@@ -131,8 +132,9 @@ function read(m: MaterialOut) {
             <button :aria-pressed="mode === 'question'" @click="mode = 'question'">文字 / 音频提问</button>
             <button :aria-pressed="mode === 'voice'" @click="mode = 'voice'">实时语音对话</button>
             <span v-if="voice?.connected && mode === 'question'" class="tag" role="status">{{ voice.status }}</span>
+            <span v-if="mode === 'voice' && questionPanel?.recording" class="tag" role="status">提问录音中</span>
           </div>
-          <DecisionQuestion v-show="mode === 'question'" :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />
+          <DecisionQuestion v-show="mode === 'question'" ref="questionPanel" :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />
           <RealtimeVoice v-show="mode === 'voice'" ref="voice" :topic-id="id" :count="materials.length" @answer="showAnswer" />
         </section>
         <section ref="resultPanel" class="paper editor-section topic-flow analysis-records">
@@ -225,16 +227,15 @@ function read(m: MaterialOut) {
   padding: .85rem;
 }
 .evidence-link {
+  display: inline-block;
   max-width: 100%;
-  gap: .15rem;
   color: #184e38;
   border-color: #769382;
   background: #eff6ed;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   text-align: left;
 }
-.evidence-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.evidence-link > :last-child { flex: none; }
 .evidence-text {
   margin-top: .85rem;
   white-space: pre-wrap;

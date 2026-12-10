@@ -13,16 +13,79 @@ import pytest
 from app.core.errors import AppError
 from app.db.base import utcnow
 from app.models import IdempotencyRecord, LLMCallLog
+from app.models.decisions import DecisionAnswer
 from app.models.projects import SpeechJob
 from app.services import answer_speech, llm_client
 from app.services import decision_model as model
 from conftest import API, BASE, METADATA, cloud, data, err, round_of, uid
 from pydantic import SecretStr
 from sqlalchemy import select
+from test_stage3_materials import office, pdf
 
 
 def question(**parts):
     return {"request_id": uid(), "question_text": "工作温度的证据是否一致？", **parts}
+
+
+def test_published_ref_locations_follow_verified_segments(client, config, monkeypatch):
+    tid = data(client.post(API + "/topics", json={"title": "交付核查"}))["id"]
+    url = f"{API}/topics/{tid}"
+    note = {"title": "记录", "text": "初检说明。\n🌑工位就绪。试验通过。\n允许交付。"}
+    data(client.post(url + "/materials", json=note))
+    for name, blob in (("试验.pdf", pdf(["First", "Second"])), ("台账.xlsx", office("xlsx"))):
+        data(client.post(url + "/materials/upload", files={"file": (name, blob)}))
+
+    quotes = {
+        "记录": ["试验通过。", "🌑工位就绪。试验通过。", "试验通过。 允许交付。"],
+        "试验.pdf": ["Second"],
+        "台账.xlsx": ["模块 | 32"],
+    }
+
+    def respond(payload, _):
+        raw = model.mock(payload["question"], payload["materials"])
+        facts = []
+        for doc in payload["materials"]:
+            for quote in quotes[doc["title"]]:
+                # 模型给出错误坐标和位置，最终标签须依据校准后的原文区间。
+                ref = dict(
+                    material_id=doc["material_id"], material_revision_id=doc["material_revision_id"],
+                    quote=quote, char_start=0, char_end=1, location="第 99 页",
+                )
+                facts.append(dict(label="fact", text=quote, source_refs=[ref]))
+        raw["result_json"]["core_facts"] = facts
+        return raw
+
+    cloud(monkeypatch, config, respond)
+    answer = data(client.post(url + "/decisions", json=question()))
+    refs = [fact["source_refs"][0] for fact in answer["result_json"]["core_facts"]]
+    assert {r["quote"]: r["location"] for r in refs} == {
+        "试验通过。": "第 2 段",
+        "🌑工位就绪。试验通过。": "第 2 段",
+        "试验通过。\n允许交付。": "第 2 段–第 3 段",
+        "Second": "[第 2 页] 第 4 段",
+        "模块 | 32": "[工作表 温控] 第 4 段",
+    }
+    assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
+
+
+def test_historical_answer_without_ref_locations(client, decision_topic):
+    answer = data(client.post(decision_topic + "/decisions", json=question()))
+    result = answer["result_json"]
+    refs = [
+        ref
+        for item in result["core_facts"] + result["supporting_evidence"] + result["conflicts"]
+        for key in ("source_refs", "side_a_refs", "side_b_refs")
+        for ref in item.get(key, [])
+    ]
+    # 保存旧格式的 JSON，分别通过历史详情与列表核对读出的默认值。
+    for ref in refs:
+        assert ref.pop("location")
+    with client.app.state.db.write() as session:
+        session.get(DecisionAnswer, answer["id"]).result_json = result
+    for ref in refs:
+        ref["location"] = ""
+    assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
+    assert data(client.get(decision_topic + "/decisions")) == [answer]
 
 
 def test_published_evidence_is_immutable_and_replayable(client, decision_topic):
@@ -551,13 +614,13 @@ def test_decision_refs_locate_and_deduplicate_codepoint_slices_and_limit_speech(
             unverified_warnings=[],
         ),
     }
-    _, result = model.verify(raw, {10: (1, text), 11: (2, text)})
+    _, result = model.verify(raw, {10: (1, text, []), 11: (2, text, [])})
     refs = result.core_facts[0].source_refs
     assert [(r.char_start, r.quote) for r in refs] == [
         (1, "同一句。"), (second, "重复。"), (first, "重复。"), (text.index("温控"), "温控 \t\n 上限。")
     ]
     assert all(text[r.char_start:r.char_end] == r.quote for r in refs)
-    assert [r.model_dump() for r in result.conflicts[0].side_a_refs] == [valid]
+    assert [r.model_dump() for r in result.conflicts[0].side_a_refs] == [{**valid, "location": ""}]
     assert len(result.unverified_warnings) == 3
     assert 0 < len(result.speech_script) <= 350
     assert all(section in result.speech_script for section in ("判断", "事实", "分歧", "缺口", "建议"))

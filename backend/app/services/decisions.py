@@ -124,7 +124,7 @@ def submit(db, cfg, tid, body, pool=None):
                     )
                     snapshot.append(info)
                     docs.append({**info, "segments": r.segments_json})
-                    texts[r.id] = (m.id, r.normalized_text)
+                    texts[r.id] = (m.id, r.normalized_text, r.segments_json)
                 content = model.payload(body.question_text, docs)
                 if len(content) + len(model.PROMPT) > cfg.t3_max_context_chars:
                     raise AppError(413, 41300, "问题与完整材料超过研判长度上限，请精简材料")

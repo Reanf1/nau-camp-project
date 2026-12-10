@@ -9,9 +9,9 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **316 / 316 通过**（T1+T2 255 项 + T3 61 项，耗时 ~25.9s） |
+| 后端全量测试 | `cd backend && .venv/bin/python -m pytest -q` | **318 / 318 通过**（T1+T2 255 项 + T3 63 项，耗时 ~27.7s） |
 | 前端类型检查与生产构建 | `cd frontend && npm run type-check && npm run build` | **0 错误，构建成功** |
-| 前端交互与实时语音单测 | `cd frontend && node --test tests/*.test.mjs` | **96 / 96 通过**（全站 0 原生 `<select>`） |
+| 前端交互与实时语音单测 | `cd frontend && node --test tests/*.test.mjs` | **100 / 100 通过**（全站 0 原生 `<select>`） |
 | 自定义下拉规范检查 | `grep -rn '<select' frontend/src/ \| wc -l` | **0 处原生 `<select>`**（全站统一 `AppSelect.vue`） |
 | 数据库双引擎迁移 | SQLite & MySQL 8.0.46 执行 `001`–`006` 迁移（含空库、旧库升级与重复迁移） | **全部通过** |
 
