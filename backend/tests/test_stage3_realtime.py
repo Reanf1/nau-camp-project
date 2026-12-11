@@ -36,6 +36,8 @@ def test_mock_turn_modes_audio_and_verified_answers(client, decision_topic):
         )
         ws.send_json({"type": "audio.append", "audio": "bad frame"})
         assert ws.receive_json()["code"] == 42200
+        ws.send_json({"type": "session.configure", "mode": "manual", "unknown": True})
+        assert ws.receive_json()["code"] == 42200
         ws.send_json({"type": "session.configure", "mode": "smart_turn"})
         assert ws.receive_json()["mode"] == "smart_turn"
         ws.send_json({"type": "session.configure", "mode": "manual"})
@@ -70,38 +72,37 @@ def test_mock_turn_modes_audio_and_verified_answers(client, decision_topic):
     assert len(data(client.get(decision_topic + "/decisions"))) == 2
 
 
-@pytest.mark.parametrize("text_ack", [True, False])
+@pytest.mark.parametrize(("mode", "text_ack", "explicit_cancel"), [
+    ("server_vad", True, False), ("smart_turn", False, False), ("server_vad", False, True),
+])
 def test_realtime_upstream_contract_duplicate_tools_and_barge_in(
-    client, config, decision_topic, monkeypatch, text_ack
+    client, config, decision_topic, monkeypatch, mode, text_ack, explicit_cancel
 ):
     frames = []
 
     class Wire(MockConnection):
+        next_vad_response = False
+
         async def send(self, packet):
             msg = json.loads(packet)
             frames.append(msg)
             # 实际供应商可能直接关闭连接，因此这些旧协议帧必须完全消失。
             assert msg["type"] != "conversation.item.delete"
             assert not any(part["type"] == "input_audio" for part in msg.get("item", {}).get("content", []))
-            if msg["type"] == "response.cancel" and not text_ack:
-                # VAD 已经终止上轮，只返回取消被拒的回包，无额外 response.done。
-                self.playing.cancel()
-                self.emit(
-                    "error",
-                    response_id=self.response_id,
-                    error={"code": "response_cancel_not_active", "event_id": msg["event_id"]},
-                )
-            else:
-                await super().send(packet)
-                if msg["type"] == "response.cancel":
-                    # 迟到的非致命取消回包不能误报为语音连接失败。
-                    self.emit("error", error={"event_id": msg["event_id"], "message": "no active response"})
+            await super().send(packet)
 
         def emit(self, kind, **fields):
             if kind == "response.audio.delta":
                 super().emit(kind, **{**fields, "delta": "%%%"})
                 fields["delta"] = fields["delta"][:80] + "\n" + fields["delta"][80:]
             super().emit(kind, **fields)
+            if kind == "input_audio_buffer.speech_started":
+                self.next_vad_response = True
+            if kind == "response.created" and self.next_vad_response:
+                self.next_vad_response = False
+                # 旧回答的 done 已到达，新回答已经开始。错误不带请求或回答编号。
+                super().emit("error", error={"code": "response_cancel_not_active"} if explicit_cancel
+                             else {"message": "Cancellation failed: no active response"})
             if kind == "response.function_call_arguments.done":
                 super().emit(kind, **fields)
 
@@ -123,7 +124,8 @@ def test_realtime_upstream_contract_duplicate_tools_and_barge_in(
         until(ws, "session.ready")
         msg = frames[0]["session"]
         assert msg["tools"][0]["name"] == "analyze_topic_materials" and "试验记录" in msg["instructions"]
-        ws.send_json({"type": "session.configure", "mode": "server_vad", "silence_duration_ms": 800})
+        assert "插话或追问" in msg["instructions"]
+        ws.send_json({"type": "session.configure", "mode": mode, "silence_duration_ms": 800})
         until(ws, "session.updated")
         assert (msg["voice"], msg["input_audio_format"], msg["output_audio_format"]) == (
             "longanqian_v3.1",
@@ -135,12 +137,14 @@ def test_realtime_upstream_contract_duplicate_tools_and_barge_in(
         transcript = until(ws, "response.audio_transcript.delta")["delta"]
         until(ws, "response.audio.delta")
         played_ms = 100 if text_ack else 40
-        ws.send_json(
-            {"type": "playback", "played_ms": played_ms, "played_text": transcript[:6] if text_ack else ""}
-        )
+        ack = {"played_ms": played_ms, "played_text": transcript[:6] if text_ack else ""}
+        ws.send_json({"type": "interrupt" if explicit_cancel else "playback", **ack})
+        if explicit_cancel:
+            assert until(ws, "interrupted")["played_ms"] == played_ms
         ws.send_json({"type": "audio.append", "audio": "AAA="})
         until(ws, "input_audio_buffer.speech_started")
-        assert until(ws, "interrupted")["played_ms"] == played_ms
+        if not explicit_cancel:
+            assert until(ws, "interrupted")["played_ms"] == played_ms
         # 浏览器清空队列后再附最终回执，不能二次取消或阻塞随后这轮普通话提问。
         ws.send_json(
             {"type": "interrupt", "played_ms": played_ms, "played_text": transcript[:6] if text_ack else ""}
@@ -149,8 +153,9 @@ def test_realtime_upstream_contract_duplicate_tools_and_barge_in(
         second = until(ws, "decision_answer_ready")["answer"]
         until(ws, "response.audio.delta")
         ws.send_json({"type": "close"})
-        while ws.receive()["type"] != "websocket.close":
-            pass
+        while (packet := ws.receive())["type"] != "websocket.close":
+            assert json.loads(packet["text"])["type"] != "error"
+        assert packet["code"] == 1000
     outputs = [
         json.loads(e["item"]["output"])
         for e in frames
@@ -161,7 +166,7 @@ def test_realtime_upstream_contract_duplicate_tools_and_barge_in(
     assert [a["id"] for a in data(client.get(decision_topic + "/decisions"))] == [
         o["answer_id"] for o in reversed(outputs)
     ]
-    assert sum(e["type"] == "response.cancel" for e in frames) == 1
+    assert sum(e["type"] == "response.cancel" for e in frames) == int(explicit_cancel)
     assert outputs[-1].get("previously_heard_text") == (transcript[:6] if text_ack else None)
 
 
@@ -355,6 +360,53 @@ def session_for(config, provider):
     session = realtime.Session(ws, 1, provider, "")
     session.ready = True
     return session, messages
+
+
+@pytest.mark.parametrize("terminal", ["done", "cancel_error", "speech_started"])
+def test_late_cancel_error_preserves_next_response_reservation(config, terminal):
+    async def check():
+        wire = HeldProvider()
+        session, messages = session_for(config, wire)
+        runner = asyncio.create_task(session.provider_loop())
+        try:
+            wire.emit("response.created", response={"id": "first"})
+            await messages.get()
+            wire.emit("response.audio.delta", response_id="first", item_id="spoken",
+                      delta=base64.b64encode(bytes(48 * 40)).decode())
+            await messages.get()
+            ack = {"played_ms": 40, "played_text": ""}
+            await session.interrupt(playback=ack)
+            assert (await messages.get())["played_ms"] == 40 and session.cancel_id
+            if terminal == "done":
+                wire.emit("response.done", response={"id": "first", "status": "cancelled"})
+            elif terminal == "speech_started":
+                wire.emit("input_audio_buffer.speech_started")
+                assert (await messages.get())["type"] == "input_audio_buffer.speech_started"
+            else:
+                wire.emit("error", error={"message": "no response to cancel"})
+            wire.emit("session.updated")
+            assert (await messages.get())["type"] == "session.updated"
+            assert session.idle.is_set() and not session.cancel_id
+
+            await session.create_response(text="请再核对下一项约束")
+            reservation = session.create_id
+            wire.emit("error", error={"code": "no_active_response"})
+            wire.emit("session.updated")
+            assert (await messages.get())["type"] == "session.updated"
+            assert session.create_id == reservation and not session.idle.is_set()
+            wire.emit("response.created", response={"id": "second"})
+            await messages.get()
+            # 浏览器迟到的首轮 40ms 回执，不能取消还没输出音频的新轮。
+            await session.interrupt(playback=ack)
+            assert session.response == "second" and not session.cancel_id
+            wire.emit("error", error={"response_id": "second", "message": "request rejected"})
+            assert (await messages.get())["code"] == 50203 and session.idle.is_set()
+        finally:
+            session.release_response()
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(check(), 3))
 
 
 def test_create_reservation_orders_text_audio_and_tool_reply(config):

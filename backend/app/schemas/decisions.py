@@ -4,7 +4,7 @@ from typing import Literal
 
 from app.schemas.api import CreatedOut, Input, Out, Timed, Title, UtcTime
 from app.schemas.projects import Reason, RequestId
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 Kind = Literal["minutes_snapshot", "requirement", "schedule", "document", "other"]
 Format = Literal["paste", "minutes", "txt", "md", "docx", "xlsx", "pdf"]
@@ -118,7 +118,8 @@ class Snapshot(Out):
     kind: Kind
 
 
-class DecisionRef(Input):
+# 模型答复只读取声明的字段。BaseModel 默认忽略扩展键，HTTP 入参另由 Input 严格校验。
+class DecisionRef(BaseModel):
     material_id: int
     material_revision_id: int
     char_start: int
@@ -127,7 +128,7 @@ class DecisionRef(Input):
     location: str = ""
 
 
-class Evidence(Input):
+class Evidence(BaseModel):
     text: Reason
     source_refs: list[DecisionRef]
 
@@ -136,7 +137,7 @@ class Fact(Evidence):
     label: Literal["fact"]
 
 
-class Conflict(Input):
+class Conflict(BaseModel):
     topic: Reason
     summary: Reason
     side_a: Reason
@@ -145,18 +146,18 @@ class Conflict(Input):
     side_b_refs: list[DecisionRef]
 
 
-class Judgment(Input):
+class Judgment(BaseModel):
     summary: Reason
     stance: Reason
     label: Literal["inference"]
 
 
-class NextAction(Input):
+class NextAction(BaseModel):
     text: Reason
     label: Literal["recommendation"]
 
 
-class DecisionResult(Input):
+class DecisionResult(BaseModel):
     core_facts: list[Fact]
     supporting_evidence: list[Evidence]
     conflicts: list[Conflict]

@@ -52,6 +52,7 @@ const pauses = [600, 800, 1200, 1500, 2000].map((value) => ({ value, label: valu
 const { protocol, port } = window.location
 const localAddress = (protocol === 'https:' ? 'https' : 'http') + '://localhost' + (port ? ':' + port : '')
 const fallback = '请在本机 ' + localAddress + ' 允许麦克风权限使用实时语音，或改用打字 / 上传音频提问。'
+const disconnectedDraftHint = '实时连接已断开，输入内容已保留，请重连后再发送。'
 const micAvailable = computed(() => typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia)
 let socket: WebSocket | undefined, context: AudioContext | undefined, playback: VoicePlayback | undefined
 let interval: ReturnType<typeof setInterval> | undefined,
@@ -292,6 +293,7 @@ function connect() {
     ws.onclose = () => {
       if (ws === socket) {
         disconnect()
+        if (typed.value.trim() && !error.value) error.value = disconnectedDraftHint
         log('会话已结束')
       }
     }
@@ -307,7 +309,7 @@ function sendText() {
   if (speaking.value || activeTool) interrupt()
   if (!ready.value || !send({ type: 'text', text })) {
     disconnect()
-    error.value = '实时连接已断开，输入内容已保留，请重连后再发送。'
+    error.value = disconnectedDraftHint
     return
   }
   caption('我', text)
@@ -352,10 +354,10 @@ onBeforeUnmount(disconnect)
       <p v-if="!connected && !canAnalyze(count)" class="meta">添加至少 3 份材料即可开启实时语音分析。</p>
       <p v-else-if="!caps?.realtime_voice.available" class="meta">实时语音服务暂不可用，可使用其他提问方式。</p>
       <p v-if="!error && (micHint || !micAvailable)" class="notice amber">{{ micHint || fallback }}</p>
-      <form v-if="ready" class="voice-message" @submit.prevent="sendText">
+      <form v-if="ready || typed.trim()" class="voice-message" @submit.prevent="sendText">
         <label for="voice-text">在实时会话中打字</label>
         <input id="voice-text" v-model="typed" />
-        <button type="submit" :disabled="!typed.trim()">发送文字</button>
+        <button type="submit" :disabled="!connected || !ready || !typed.trim()">发送文字</button>
       </form>
       <div class="topic-scroll voice-captions" role="log" aria-live="polite" aria-relevant="additions" aria-label="实时字幕">
         <p v-for="c in captions" :key="c.id">

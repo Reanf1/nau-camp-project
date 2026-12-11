@@ -54,6 +54,11 @@ class MockConnection:
             )
         self.emit("response.done", response={"id": rid, "status": "completed"})
 
+    def cancel_playing(self):
+        if self.playing and not self.playing.done():
+            self.playing.cancel()
+            self.emit("response.done", response={"id": self.response_id, "status": "cancelled"})
+
     async def send(self, packet):
         e = json.loads(packet)
         kind = e["type"]
@@ -76,14 +81,14 @@ class MockConnection:
                 self.silence.cancel()
             else:
                 self.emit("input_audio_buffer.speech_started")
+                self.cancel_playing()
             self.silence = asyncio.create_task(self.automatic_turn())
         elif kind == "input_audio_buffer.commit":
             self.commit()
         elif kind == "response.create":
             self.playing = asyncio.create_task(self.respond())
-        elif kind == "response.cancel" and self.playing:
-            self.playing.cancel()
-            self.emit("response.done", response={"id": self.response_id, "status": "cancelled"})
+        elif kind == "response.cancel":
+            self.cancel_playing()
 
     async def close(self):
         tasks = [t for t in (self.silence, self.playing) if t]

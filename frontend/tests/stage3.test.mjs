@@ -1164,6 +1164,31 @@ test('实时连接发送失败保留文字及已存草稿，重连发送成功�
   assert.deepEqual(frames.at(-1), { type: 'text', text: '检查下一班安排' })
   assert.equal(state.captions.at(-1).text, '检查下一班安排')
   assert.deepEqual([state.typed, state.savedText, sessionStorage.getItem(state.textKey)], ['', '', null])
+  state.typed = '还有哪些设备需要交接？'
   socket().onclose()
   assert.equal(state.ready, false)
+  assert.match(state.error, /输入内容已保留/)
+})
+
+test('断线后输入框仍可编辑，重连后发送的是修改过的草稿', async t => {
+  const { frames, packet, socket } = voiceSocket(t)
+  const { html, state } = await render('RealtimeVoice', { topicId: 1, count: 3 }, s => {
+    t.after(() => s.disconnect())
+    s.connect()
+    packet({ type: 'session.ready' })
+    s.typed = '夜班由谁交接？'
+    socket().readyState = 3
+    s.sendText()
+  })
+  assert.match(html, /<input id="voice-text" value="夜班由谁交接？"><button type="submit" disabled>发送文字<\/button>/)
+  assert.match(html, /实时连接已断开，输入内容已保留，请重连后再发送/)
+  assert.equal(state.captions.length, 0)
+
+  state.typed = '夜班设备由谁交接？'
+  state.connect()
+  packet({ type: 'session.ready' })
+  state.sendText()
+  assert.deepEqual(frames.filter(f => f.type === 'text'), [{ type: 'text', text: '夜班设备由谁交接？' }])
+  assert.deepEqual(state.captions.map(c => c.text), ['夜班设备由谁交接？'])
+  assert.equal(state.typed, '')
 })

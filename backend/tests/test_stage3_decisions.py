@@ -158,6 +158,7 @@ def test_historical_answer_without_ref_locations(client, decision_topic):
 def test_published_evidence_is_immutable_and_replayable(client, decision_topic):
     url = decision_topic + "/decisions"
     body = question()
+    err(client.post(url, json={**body, "reasoning": "额外请求字段"}), 422, 42200)
     answer = data(client.post(url, json=body))
     result = answer["result_json"]
     assert answer["judgment_status"] == "insufficient_evidence"
@@ -248,8 +249,12 @@ def test_length_guard_and_no_relevant_facts(client, config, decision_topic):
     [
         (False, ("success",)),
         (False, ("fenced_defaults",)),
+        (False, ("extra_keys",)),
         (False, ("invalid", "invalid")),
         (False, ("wrong_structure", "wrong_structure")),
+        (False, ("missing_stance", "missing_stance")),
+        (True, ("bad_label", "bad_label")),
+        (False, ("bad_type", "success")),
         (True, ("length_empty", "success")),
         (True, ("length_with_json", "success")),
         (True, ("empty", "success")),
@@ -278,6 +283,20 @@ def test_decision_stream_recovery_usage_and_replay(
         calls.append(options)
         payload = json.loads(options["messages"][1]["content"])
         raw = model.mock(payload["question"], payload["materials"])
+        result = raw["result_json"]
+        if reply == "extra_keys":
+            result["reasoning"] = "尚未核对的附注"
+            result["supporting_evidence"][0].update(source_refs_note="尚未核对的附注", label="依据")
+            result["core_facts"][0]["extra_note"] = "尚未核对的附注"
+            result["core_facts"][0]["source_refs"][0]["comment"] = "尚未核对的附注"
+            for section in (result["judgment"], result["conflicts"][0], result["next_actions"][0]):
+                section["comment"] = "尚未核对的附注"
+        if reply == "missing_stance":
+            del result["judgment"]["stance"]
+        if reply == "bad_label":
+            result["judgment"]["label"] = "内部草稿值"
+        if reply == "bad_type":
+            result["core_facts"][0]["text"] = {"原始值": "内部草稿值"}
         if reply == "wrong_structure":
             raw["result_json"]["conflicts"] = {}
         if reply == "fenced_defaults":
@@ -317,11 +336,18 @@ def test_decision_stream_recovery_usage_and_replay(
     )
     monkeypatch.setattr(llm_client, "build_client", lambda _: stub)
     url, body = decision_topic + "/decisions", question()
-    success = ("success", "fenced_defaults")
+    success = ("success", "fenced_defaults", "extra_keys")
     for _ in range(2):
         response = client.post(url, json=body)
         if replies[-1] in success:
-            assert data(response)["model_name"] == "decision-test"
+            answer = data(response)
+            assert answer["model_name"] == "decision-test"
+            if replies[-1] == "extra_keys":
+                with client.app.state.db.read() as s:
+                    saved = s.get(DecisionAnswer, answer["id"]).result_json
+                assert saved == answer["result_json"] and "尚未核对的附注" not in str(saved)
+                assert "label" not in saved["supporting_evidence"][0]
+                assert saved["core_facts"][0]["source_refs"] and saved["conflicts"][0]["side_b_refs"]
         else:
             err(response, 502, 50201)
             progress = data(client.get(url + "/requests/" + body["request_id"]))
@@ -336,6 +362,15 @@ def test_decision_stream_recovery_usage_and_replay(
     )
     assert all(c["stream"] for c in calls) and config.llm_decision_enable_thinking == thinking
     assert len(data(client.get(url))) == int(replies[-1] in success)
+    if len(calls) == 2:
+        prompt = calls[1]["messages"][0]["content"]
+        hint = prompt.removeprefix(calls[0]["messages"][0]["content"])
+        assert "结构校验" in hint and len(hint) < 500 and "内部草稿值" not in hint
+        field = {"wrong_structure": "result_json.conflicts", "missing_stance": "result_json.judgment.stance",
+                 "bad_label": "result_json.judgment.label", "bad_type": "result_json.core_facts.0.text",
+                 "invalid": "JSON 在第"}.get(replies[0])
+        if field:
+            assert field in hint
     with client.app.state.db.read() as s:
         logs = s.scalars(select(LLMCallLog).order_by(LLMCallLog.attempt_no)).all()
         assert len(logs) == len(calls) and len({log.trace_id for log in logs}) == 1

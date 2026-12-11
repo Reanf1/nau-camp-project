@@ -175,6 +175,16 @@ def speech_summary(result):
     return "".join(lead + brief(text, limit).rstrip(SPEECH_END) + "。" for (lead, text), limit in zip(sections, budgets))
 
 
+def repair_hint(error):
+    """只反馈结构位置与校验要求，不把模型草稿或错误字段值送回模型。"""
+    if isinstance(error, ValidationError):
+        fields = error.errors(include_input=False, include_context=False, include_url=False)
+        return "；".join("result_json." + ".".join(map(str, e["loc"])) + "：" + e["msg"] for e in fields[:4])
+    if isinstance(error, json.JSONDecodeError):
+        return f"JSON 在第 {error.lineno} 行第 {error.colno} 列无法解析"
+    return "请检查 JSON 是否完整，judgment_status 须取规定值，result_json 须为规定结构的对象"
+
+
 def call(db, cfg, topic_id, question, docs, content, timeout):
     settings = cfg.model_copy(
         update={
@@ -184,17 +194,19 @@ def call(db, cfg, topic_id, question, docs, content, timeout):
         }
     )
     deadline = time.monotonic() + timeout
+    hint = ""
     for attempt in (1, 2):
         try:
-            return _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt)
+            return _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt, hint)
         except AppError as exc:
             # 仅恢复模型正文格式；给下一次云端请求至少留一秒，沿用原租约与同一份材料。
             if attempt == 2 or cfg.llm_mode == "mock" or exc.code != 50201 or deadline - time.monotonic() < 1:
                 raise
             settings.llm_enable_thinking = False
+            hint = repair_hint(exc.__cause__)
 
 
-def _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt):
+def _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt, hint):
     started = time.monotonic()
     attempt_deadline = min(deadline, started + settings.llm_timeout_seconds)
     stats = dict(
@@ -216,7 +228,10 @@ def _call_attempt(db, settings, topic_id, question, docs, content, deadline, att
         else:
             llm_client.require_available(settings)
             client = llm_client.build_client(settings)
-            messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]
+            prompt = PROMPT
+            if hint:
+                prompt += "\n上次答复未通过结构校验：" + hint + "。请修正并只返回完整 JSON。"
+            messages = [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
             if time.monotonic() >= attempt_deadline:
                 raise TimeoutError
             text = llm_client._read_completion(client, settings, messages, attempt_deadline, stats)
@@ -246,16 +261,16 @@ def _call_attempt(db, settings, topic_id, question, docs, content, deadline, att
         shape = {**body}
         for section in ("core_facts", "supporting_evidence", "conflicts"):
             if not isinstance(body.get(section), list):
-                raise ValueError("研判字段应为数组")
+                continue  # 留给下方模型校验，以便反馈准确的字段路径和类型。
             shape[section] = []
             for item in body[section]:
-                if not isinstance(item, dict):
-                    raise ValueError("研判条目应为对象")
-                entry = dict(item)
-                for key in ("side_a_refs", "side_b_refs") if section == "conflicts" else ("source_refs",):
-                    if not isinstance(entry.get(key), list):
-                        raise ValueError("出处应为数组")
-                    entry[key] = []
+                entry = item
+                if isinstance(item, dict):
+                    entry = dict(item)
+                    ref_keys = ("side_a_refs", "side_b_refs") if section == "conflicts" else ("source_refs",)
+                    for key in ref_keys:
+                        if isinstance(entry.get(key), list):
+                            entry[key] = []
                 shape[section].append(entry)
         DecisionResult.model_validate(shape)
         stats["status"] = "success"
