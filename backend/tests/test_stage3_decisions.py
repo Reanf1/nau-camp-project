@@ -622,6 +622,20 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
     assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
 
 
+def test_tts_upstream_rate_limit_leaves_no_cached_audio(client, config, decision_topic, monkeypatch):
+    answer = data(client.post(decision_topic + "/decisions", json=question()))
+    config.tts_mode = "cloud"
+    config.tts_api_key = SecretStr("isolated")
+    transport = httpx.MockTransport(lambda req: httpx.Response(429))
+    http_client = httpx.Client
+    monkeypatch.setattr(answer_speech.httpx, "Client", lambda **kw: http_client(transport=transport, **kw))
+
+    response = client.post(API + "/speech/tts", json={"decision_answer_id": answer["id"]})
+    err(response, 429, 42901)
+    assert not any((config.storage_dir / "tts_cache").iterdir())
+    assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
+
+
 def test_mock_zero_pending_counts_preserve_sources_and_real_gaps(client):
     tid = data(client.post(API + "/topics", json={"title": "校验交接"}))["id"]
     topic = f"{API}/topics/{tid}"

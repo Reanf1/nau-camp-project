@@ -32,7 +32,11 @@ const mayClose = useDraftGuard(computed(() => !!activeForm.value?.dirty), comput
   () => activeForm.value?.save() ?? Promise.resolve(true))
 async function closeEditor() {
   if (!await mayClose()) return
-  editingProject.value = false; editingItem.value = undefined
+  clearEditor()
+}
+function clearEditor() {
+  editingProject.value = false
+  editingItem.value = undefined
 }
 const opened = ref<{ kind: ItemKind; id: number }>()
 const linking = ref(false), meetings = ref<Meeting[]>([]), selectedMeeting = ref<number>(), linkError = ref(''), linkBusy = ref(false)
@@ -43,23 +47,36 @@ const groups = computed(() => statusOptions.map(s => ({ ...s, tasks: tasks.value
 async function load() {
   error.value = ''
   try {
-    const [p, t, c, all] = await Promise.all([getProject(id), getTasks(id), getConclusions(id), listProjects()])
-    project.value = p; tasks.value = t; conclusions.value = c; projects.value = all
-  } catch (cause) { error.value = errorText(cause) }
-  finally { loading.value = false }
+    const [detail, projectTasks, projectConclusions, allProjects] = await Promise.all([getProject(id), getTasks(id), getConclusions(id), listProjects()])
+    project.value = detail
+    tasks.value = projectTasks
+    conclusions.value = projectConclusions
+    projects.value = allProjects
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    loading.value = false
+  }
 }
 onMounted(load)
 async function refreshStale(updated?: ProjectDetail) {
   if (updated) project.value = updated
   await load()
 }
-async function saved() { editingProject.value = false; editingItem.value = undefined; await load() }
+async function saved() {
+  clearEditor()
+  await load()
+}
 async function removeProject() {
   if (!project.value || busy.value) return
   busy.value = true
-  try { if (await confirmDeleteProject(project.value)) await router.push('/projects') }
-  catch (cause) { error.value = errorText(cause) }
-  finally { busy.value = false }
+  try {
+    if (await confirmDeleteProject(project.value)) await router.push('/projects')
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    busy.value = false
+  }
 }
 function isOpened(row: TaskOut | ConclusionOut) {
   return opened.value?.id === row.id && opened.value.kind === ('task_code' in row ? 'task' : 'conclusion')
@@ -67,38 +84,62 @@ function isOpened(row: TaskOut | ConclusionOut) {
 function show(kind: ItemKind, entryId: number) {
   const next = kind === 'task' ? 'tasks' : 'conclusions'
   const same = tab.value === next && opened.value?.kind === kind && opened.value.id === entryId
-  tab.value = next; opened.value = same ? undefined : { kind, id: entryId }
+  tab.value = next
+  opened.value = same ? undefined : { kind, id: entryId }
 }
 async function removeItem(kind: ItemKind, item: TaskOut | ConclusionOut) {
   const name = 'task_code' in item ? item.task_code + ' · ' + item.title : item.conclusion_code + ' · ' + item.content
   if (await ask({ title: kind === 'task' ? '删除任务？' : '删除结论？', message: '「' + name + '」将从项目清单移除。修改历史会保留。', accept: '确认删除', danger: true }) !== 'accept') return
-  busy.value = true; error.value = ''
+  busy.value = true
+  error.value = ''
   try {
     if (kind === 'task') await deleteTask(id, item.id)
     else await deleteConclusion(id, item.id)
     await load()
-  } catch (cause) { error.value = errorText(cause) }
-  finally { busy.value = false }
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    busy.value = false
+  }
 }
 async function openLink() {
-  linking.value = true; linkBusy.value = true; linkError.value = ''; selectedMeeting.value = undefined
-  try { meetings.value = await listMeetings() }
-  catch (cause) { linkError.value = errorText(cause) }
-  finally { linkBusy.value = false }
+  linking.value = true
+  linkBusy.value = true
+  linkError.value = ''
+  selectedMeeting.value = undefined
+  try {
+    meetings.value = await listMeetings()
+  } catch (cause) {
+    linkError.value = errorText(cause)
+  } finally {
+    linkBusy.value = false
+  }
 }
 async function addMeeting() {
   if (!selectedMeeting.value || linkBusy.value) return
-  linkBusy.value = true; linkError.value = ''
-  try { project.value = await linkMeeting(id, selectedMeeting.value); linking.value = false }
-  catch (cause) { linkError.value = errorText(cause) }
-  finally { linkBusy.value = false }
+  linkBusy.value = true
+  linkError.value = ''
+  try {
+    project.value = await linkMeeting(id, selectedMeeting.value)
+    linking.value = false
+  } catch (cause) {
+    linkError.value = errorText(cause)
+  } finally {
+    linkBusy.value = false
+  }
 }
 async function removeMeeting(meeting: ProjectMeeting) {
   if (await ask({ title: '移除「' + meeting.title + '」的关联？', message: '移除后将撤回该会议对本项目产生的任务和结论。原会议与本项目均保留。', accept: '移除关联', danger: true }) !== 'accept') return
-  busy.value = true; error.value = ''
-  try { project.value = await unlinkMeeting(id, meeting.id); await load() }
-  catch (cause) { error.value = errorText(cause) }
-  finally { busy.value = false }
+  busy.value = true
+  error.value = ''
+  try {
+    project.value = await unlinkMeeting(id, meeting.id)
+    await load()
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    busy.value = false
+  }
 }
 </script>
 <template>

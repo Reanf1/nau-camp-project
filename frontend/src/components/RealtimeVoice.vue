@@ -85,13 +85,24 @@ function caption(role: string, text: string) {
 }
 function send(event: ClientVoiceEvent) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false
-  try { socket.send(JSON.stringify(event)); return true } catch { return false }
+  try {
+    socket.send(JSON.stringify(event))
+    return true
+  } catch {
+    return false
+  }
 }
 function configure() {
   if (!ready.value || settingsLocked.value) return
   // 确认前暂停旧采集，避免尚在途中的旧帧抢先锁定云端设置。
   microphone.close()
   configuring.value = send({ type: 'session.configure', mode: mode.value, threshold: 0.5, silence_duration_ms: silence.value })
+}
+function clearPlayback() {
+  playback?.clear()
+  speaking.value = false
+  response = ''
+  assistantCaption = undefined
 }
 function interrupt(notify = true) {
   // 下一轮可能恰好早于定时回执。先按设备时钟结算已播完的回答。
@@ -102,16 +113,13 @@ function interrupt(notify = true) {
   if (interrupted || (!response && !playback?.item && !activeTool)) return
   const pos = playback?.position() ?? { played_ms: 0, played_text: '' }
   if (playback?.item) cutItems.add(playback.item)
-  playback?.clear()
-  speaking.value = false
   interrupted = true
   activeTool = undefined
-  response = ''
   if (assistantCaption)
     assistantCaption.text =
       pos.played_text ||
       (pos.played_ms ? '已播放约 ' + (pos.played_ms / 1000).toFixed(1) + ' 秒，随后被打断。' : '已打断')
-  assistantCaption = undefined
+  clearPlayback()
   if (notify) send({ type: 'interrupt', ...pos })
   status.value = '已打断'
   log('插话打断')
@@ -121,10 +129,7 @@ function tick() {
   const finished = playback.complete && playback.drained
   send({ type: 'playback', ...playback.position() })
   if (finished) {
-    playback.clear()
-    response = ''
-    assistantCaption = undefined
-    speaking.value = false
+    clearPlayback()
     if (status.value === '语音播报中') status.value = '正在倾听'
   }
 }
@@ -161,11 +166,9 @@ function receive(e: ServerVoiceEvent) {
       break
     case 'response.created':
       error.value = ''
-      playback?.clear()
+      clearPlayback()
       response = e.response_id
       interrupted = false
-      assistantCaption = undefined
-      speaking.value = false
       break
     case 'response.audio.delta':
     case 'response.audio_transcript.delta':
@@ -184,12 +187,11 @@ function receive(e: ServerVoiceEvent) {
       }
       break
     case 'response.done':
-      if (e.response_id === response && !interrupted) {
-        if (playback) playback.complete = true
-        if (!playback?.item) response = ''
-        if (!speaking.value && status.value !== '正在分析材料') status.value = '正在倾听'
-        tick()
-      }
+      if (e.response_id !== response || interrupted) break
+      if (playback) playback.complete = true
+      if (!playback?.item) response = ''
+      if (!speaking.value && status.value !== '正在分析材料') status.value = '正在倾听'
+      tick()
       break
     case 'tool_call_started':
       error.value = ''
@@ -199,15 +201,14 @@ function receive(e: ServerVoiceEvent) {
       log('调用多源分析')
       break
     case 'decision_answer_ready':
-      if (e.answer.topic_id === props.topicId) {
-        emit('answer', e.answer)
-        log('分析结果已发布')
-        if (activeTool && e.call_id === activeTool.call_id && e.answer.request_id === activeTool.request_id) {
-          error.value = ''
-          activeTool = undefined
-          if (status.value === '正在分析材料') status.value = '正在倾听'
-        }
-      }
+      if (e.answer.topic_id !== props.topicId) break
+      emit('answer', e.answer)
+      log('分析结果已发布')
+      // 被打断的分析仍归入历史，只有当前轮次可以改变会话状态。
+      if (!activeTool || e.call_id !== activeTool.call_id || e.answer.request_id !== activeTool.request_id) break
+      error.value = ''
+      activeTool = undefined
+      if (status.value === '正在分析材料') status.value = '正在倾听'
       break
     case 'error':
       if ((e.call_id && e.call_id !== activeTool?.call_id) || (e.request_id && e.request_id !== activeTool?.request_id)) break
@@ -247,16 +248,25 @@ function disconnect() {
   configuring.value = audioStarted.value = false
   activeTool = undefined
   clearInterval(interval)
-  playback?.clear()
+  clearPlayback()
   playback = undefined
   if (context) void context.close().catch(() => {})
   context = undefined
   interrupted = false
-  response = ''
-  assistantCaption = undefined
   cutItems.clear()
-  speaking.value = false
   status.value = '未连接'
+}
+function openPlayback() {
+  // 用户点击时唤醒输出设备，即使麦克风权限被拒，文字仍可发起实时对话。
+  try {
+    context = new AudioContext()
+    void context.resume().catch(() => {
+      micHint.value = '音频设备暂不可用，可继续查看实时字幕。'
+    })
+    playback = new VoicePlayback(context)
+  } catch {
+    micHint.value = fallback
+  }
 }
 function connect() {
   if (connected.value || !canConnect.value) return
@@ -265,27 +275,18 @@ function connect() {
   captions.value = []
   events.value = []
   try {
-    // 用户点击时唤醒输出设备，即使麦克风权限被拒，文字仍可发起实时对话。
-    try {
-      context = new AudioContext()
-      void context.resume().catch(() => {
-        micHint.value = '音频设备暂不可用，可继续查看实时字幕。'
-      })
-      playback = new VoicePlayback(context)
-    } catch {
-      micHint.value = fallback
-    }
+    openPlayback()
     const ws = (socket = new WebSocket(realtimeUrl(props.topicId)))
     connected.value = true
     status.value = '连接中'
     ws.onmessage = (event) => {
-      if (ws === socket)
-        try {
-          receive(JSON.parse(event.data))
-        } catch {
-          error.value = '实时消息无法读取，请重新连接。'
-          disconnect()
-        }
+      if (ws !== socket) return
+      try {
+        receive(JSON.parse(event.data))
+      } catch {
+        error.value = '实时消息无法读取，请重新连接。'
+        disconnect()
+      }
     }
     ws.onerror = () => {
       error.value = '实时语音连接失败，请重新连接。'
@@ -312,6 +313,7 @@ function sendText() {
     error.value = disconnectedDraftHint
     return
   }
+  // 发送与断线通知可能交错，成功送出后才能记字幕并清空草稿。
   caption('我', text)
   typed.value = savedText.value = ''
   safeSessionRemove(textKey)
@@ -321,49 +323,49 @@ onBeforeUnmount(disconnect)
 </script>
 <template>
   <div class="voice-body">
-      <ProgressBar v-if="status === '正在分析材料'" :label="status" />
-      <p v-else class="meta" role="status">{{ status }}</p>
-      <div class="form-grid voice-settings">
-        <label
-          >轮次判断<AppSelect
-            v-model="mode"
-            label="轮次判断"
-            :disabled="settingsLocked"
-            :options="modes"
-            @change="configure"
-        /></label>
-        <label v-if="mode === 'server_vad'"
-          >静音时长<AppSelect v-model="silence" label="静音时长" :disabled="settingsLocked" :options="pauses" @change="configure"
-        /></label>
-      </div>
-      <p v-if="audioStarted" class="meta">已开始传送录音。如需更改判停方式或静音时长，请结束会话后重新连接。</p>
-      <div class="toolbar-actions voice-actions">
-        <button v-if="!connected" class="primary" :disabled="!canConnect" @click="connect">
-          连接实时语音
-        </button>
-        <button v-else @click="disconnect">结束会话</button
-        ><button v-if="ready" @click="interrupt()">立即打断</button>
-        <button v-if="ready && !micReady && micAvailable" :disabled="acquiring || configuring" @click="enableMic">
-          启用麦克风
-        </button>
-        <button v-if="ready && mode === 'manual'" :disabled="!micReady || committing || configuring" @click="toggleMic">
-          {{ recording ? '结束并发送录音' : '开始录音' }}
-        </button>
-      </div>
-      <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-      <p v-if="!connected && !canAnalyze(count)" class="meta">添加至少 3 份材料即可开启实时语音分析。</p>
-      <p v-else-if="!caps?.realtime_voice.available" class="meta">实时语音服务暂不可用，可使用其他提问方式。</p>
-      <p v-if="!error && (micHint || !micAvailable)" class="notice amber">{{ micHint || fallback }}</p>
-      <form v-if="ready || typed.trim()" class="voice-message" @submit.prevent="sendText">
-        <label for="voice-text">在实时会话中打字</label>
-        <input id="voice-text" v-model="typed" />
-        <button type="submit" :disabled="!connected || !ready || !typed.trim()">发送文字</button>
-      </form>
-      <div class="topic-scroll voice-captions" role="log" aria-live="polite" aria-relevant="additions" aria-label="实时字幕">
-        <p v-for="c in captions" :key="c.id">
-          <strong>{{ c.role }}：</strong>{{ c.text }}
-        </p>
-      </div>
-      <p v-if="events.length" class="meta">{{ events.join(' · ') }}</p>
+    <ProgressBar v-if="status === '正在分析材料'" :label="status" />
+    <p v-else class="meta" role="status">{{ status }}</p>
+    <div class="form-grid voice-settings">
+      <label
+        >轮次判断<AppSelect
+          v-model="mode"
+          label="轮次判断"
+          :disabled="settingsLocked"
+          :options="modes"
+          @change="configure"
+      /></label>
+      <label v-if="mode === 'server_vad'"
+        >静音时长<AppSelect v-model="silence" label="静音时长" :disabled="settingsLocked" :options="pauses" @change="configure"
+      /></label>
+    </div>
+    <p v-if="audioStarted" class="meta">已开始传送录音。如需更改判停方式或静音时长，请结束会话后重新连接。</p>
+    <div class="toolbar-actions voice-actions">
+      <button v-if="!connected" class="primary" :disabled="!canConnect" @click="connect">
+        连接实时语音
+      </button>
+      <button v-else @click="disconnect">结束会话</button
+      ><button v-if="ready" @click="interrupt()">立即打断</button>
+      <button v-if="ready && !micReady && micAvailable" :disabled="acquiring || configuring" @click="enableMic">
+        启用麦克风
+      </button>
+      <button v-if="ready && mode === 'manual'" :disabled="!micReady || committing || configuring" @click="toggleMic">
+        {{ recording ? '结束并发送录音' : '开始录音' }}
+      </button>
+    </div>
+    <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+    <p v-if="!connected && !canAnalyze(count)" class="meta">添加至少 3 份材料即可开启实时语音分析。</p>
+    <p v-else-if="!caps?.realtime_voice.available" class="meta">实时语音服务暂不可用，可使用其他提问方式。</p>
+    <p v-if="!error && (micHint || !micAvailable)" class="notice amber">{{ micHint || fallback }}</p>
+    <form v-if="ready || typed.trim()" class="voice-message" @submit.prevent="sendText">
+      <label for="voice-text">在实时会话中打字</label>
+      <input id="voice-text" v-model="typed" />
+      <button type="submit" :disabled="!connected || !ready || !typed.trim()">发送文字</button>
+    </form>
+    <div class="topic-scroll voice-captions" role="log" aria-live="polite" aria-relevant="additions" aria-label="实时字幕">
+      <p v-for="c in captions" :key="c.id">
+        <strong>{{ c.role }}：</strong>{{ c.text }}
+      </p>
+    </div>
+    <p v-if="events.length" class="meta">{{ events.join(' · ') }}</p>
   </div>
 </template>

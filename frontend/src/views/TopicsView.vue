@@ -53,7 +53,10 @@ async function close() {
 }
 async function save() {
   if (busy.value) return false
-  if (editing.value && !dirty.value) { open.value = false; return true }
+  if (editing.value && !dirty.value) {
+    open.value = false
+    return true
+  }
   if (!title.value.trim()) {
     issue.value = '请填写主题名称。'
     return false

@@ -83,6 +83,24 @@ def task_patch(payload, base):
     return patch
 
 
+def item_source(session, item):
+    """台账写入和归属撤回使用同一份会议事项出处。"""
+    return dict(
+        source_minutes_item_id=item.id if item else None,
+        source_content=item.content if item else None,
+        source_item_type=item.item_type if item else None,
+        source_refs=refs_with_meetings(session, item.source_refs) if item else [],
+    )
+
+
+def _new_entity(project, kind):
+    if kind == "task":
+        project.task_sequence += 1
+        return ProjectTask(project_id=project.id, task_code=f"T-{project.task_sequence:03d}")
+    project.fact_sequence += 1
+    return ProjectFact(project_id=project.id, fact_code=f"C-{project.fact_sequence:03d}", fact_type="arrangement")
+
+
 def write(session, project, kind, entity, payload, *, meeting=None, item=None, deleting=False, origin=False):
     new = entity is None
     previous = None if new else values(kind, entity)
@@ -99,41 +117,31 @@ def write(session, project, kind, entity, payload, *, meeting=None, item=None, d
         if not label:
             raise invalid("请填写任务标题或结论内容")
         patch = {**empty_state(kind, label), **patch}
-        if kind == "task":
-            project.task_sequence += 1
-            entity = ProjectTask(project_id=project.id, task_code=f"T-{project.task_sequence:03d}")
-        else:
-            project.fact_sequence += 1
-            entity = ProjectFact(
-                project_id=project.id, fact_code=f"C-{project.fact_sequence:03d}", fact_type="arrangement"
-            )
-        if item:
-            entity.origin_minutes_item_id = item.id
+        entity = _new_entity(project, kind)
         session.add(entity)
     else:
         # 会议可再次确认同一条目，仅记录本场事项与出处。
         if not patch and (meeting is None or item is None):
             raise invalid("请填写要修改的字段")
         entity.revision_no += 1
-        if origin and item:
-            entity.origin_minutes_item_id = item.id
+    if item and (new or origin):
+        entity.origin_minutes_item_id = item.id
     assign_fields(kind, entity, patch)
     if meeting:
         entity.last_source_meeting_id = meeting.id
     session.flush()
     after = values(kind, entity)
-    action = ("delete" if deleting else "create" if new or origin else "update") + "_" + kind
+    action = "create" if new or origin else "update"
+    if deleting:
+        action = "delete"
     event = ProjectEvent(
         project_id=project.id,
-        action=action,
+        action=f"{action}_{kind}",
         source_kind="meeting" if meeting else "manual",
         meeting_id=meeting.id if meeting else None,
-        source_minutes_item_id=item.id if item else None,
-        source_content=item.content if item else None,
-        source_item_type=item.item_type if item else None,
+        **item_source(session, item),
         target_code=code(kind, entity),
         target_title=after.get("title", after.get("content")),
-        source_refs=refs_with_meetings(session, item.source_refs) if item else [],
         before_snapshot=previous,
         after_snapshot=after,
         patch=patch,
@@ -252,25 +260,20 @@ def history(session, pid, kind=None, eid=None):
         q = q.where(ProjectEvent.active.is_(True))
     result = []
     for event in session.scalars(q.order_by(ProjectEvent.created_at.desc(), ProjectEvent.id.desc())):
-        if kind and event.action in ("remove_meeting", "delete_meeting"):
-            detail = next(
-                (i for i in event.affected_items if i["id"] == eid and i["entity_type"] == kind), None
-            )
-            if detail:
-                result.append(
-                    event_out(session, event).model_copy(
-                        update=dict(
-                            target_type=kind,
-                            target_id=eid,
-                            target_title=detail["title"],
-                            target_code=detail["code"],
-                            before_snapshot=detail["before_snapshot"],
-                            after_snapshot=detail["after_snapshot"],
-                        )
-                    )
-                )
-        else:
+        if not kind or event.action not in ("remove_meeting", "delete_meeting"):
             result.append(event_out(session, event))
+            continue
+        # 单条任务或结论的历史只展开本次撤回中属于它的明细。
+        for detail in event.affected_items:
+            if detail["id"] != eid or detail["entity_type"] != kind:
+                continue
+            target = dict(
+                target_type=kind, target_id=eid,
+                target_title=detail["title"], target_code=detail["code"],
+                before_snapshot=detail["before_snapshot"], after_snapshot=detail["after_snapshot"],
+            )
+            result.append(event_out(session, event).model_copy(update=target))
+            break
     return result
 
 
@@ -314,7 +317,9 @@ def contribution_query(pid):
 
 def fold(state, event, kind):
     # 创建事件被撤回后，首个存活更新沿用当时的目标名称。来源事项可能只描述进展。
-    return {**(state or empty_state(kind, event.target_title or event.source_content)), **event.patch}
+    if not state:
+        state = empty_state(kind, event.target_title or event.source_content)
+    return {**state, **event.patch}
 
 
 def withdraw(session, project, events):

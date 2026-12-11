@@ -32,9 +32,15 @@ async function refresh(withProjects = false) {
       if (projectId.value && !rows.some(row => row.id === projectId.value)) projectId.value = undefined
     }
     const result = await listMeetings(query.value.trim(), projectId.value, projectId.value ? candidates.value : undefined)
-    if (turn === sequence) { meetings.value = result; listError.value = '' }
-  } catch (cause) { if (turn === sequence) listError.value = errorText(cause) }
-  finally { if (turn === sequence) loading.value = false }
+    if (turn === sequence) {
+      meetings.value = result
+      listError.value = ''
+    }
+  } catch (cause) {
+    if (turn === sequence) listError.value = errorText(cause)
+  } finally {
+    if (turn === sequence) loading.value = false
+  }
 }
 watch([query, projectId, candidates], () => {
   ++sequence
@@ -49,9 +55,18 @@ onMounted(() => {
     void router.replace({ name: 'meetings' })
   }
 })
-onBeforeUnmount(() => { ++sequence; window.clearTimeout(debounce) })
-function openCreate() { editing.value = undefined; creating.value = true }
-function closeDialog() { creating.value = false; editing.value = undefined }
+onBeforeUnmount(() => {
+  ++sequence
+  window.clearTimeout(debounce)
+})
+function openCreate() {
+  editing.value = undefined
+  creating.value = true
+}
+function closeDialog() {
+  creating.value = false
+  editing.value = undefined
+}
 async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate', taskId?: number) {
   closeDialog()
   if (next === 'close') await refresh()
@@ -62,9 +77,14 @@ useDraftGuard(computed(() => Boolean((creating.value || editing.value) && dialog
 async function remove(meeting: Meeting) {
   if (await ask({ title: '删除会议？', message: '「' + (meeting.title || '未命名会议') + '」将从会议列表移除。' + (meeting.projects.length ? '删除后将撤回本场会议对关联项目的任务和结论所作的更改。项目保留，其他会议和项目内的修改继续生效。' : ''), accept: '确认删除', danger: true }) !== 'accept') return
   busy.value = true
-  try { await deleteMeeting(meeting.id); await refresh(true) }
-  catch (cause) { listError.value = errorText(cause) }
-  finally { busy.value = false }
+  try {
+    await deleteMeeting(meeting.id)
+    await refresh(true)
+  } catch (cause) {
+    listError.value = errorText(cause)
+  } finally {
+    busy.value = false
+  }
 }
 </script>
 

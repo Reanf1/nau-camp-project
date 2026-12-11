@@ -140,39 +140,53 @@ def brief(text, limit):
     return prefix.rstrip(SPEECH_END + "：") + "…"
 
 
+def _conflict_speech(conflict):
+    sides = conflict.side_a.rstrip(SPEECH_END) + "；" + conflict.side_b
+    if not any(ch.isnumeric() for ch in conflict.summary) and any(ch.isnumeric() for ch in sides):
+        return sides
+    return conflict.summary
+
+
+def _fit_conflict(text, budget):
+    # 冗长的背景可略，优先完整保留陈述数值的子句及其单位。
+    if len(text) > budget:
+        clauses = re.split(r"(?<=[。；;，！？])", text)
+        quantities = "".join(clause for clause in clauses if any(ch.isnumeric() for ch in clause))
+        if quantities and len(quantities) <= budget:
+            return quantities
+    return text
+
+
 def speech_summary(result):
     sections = [("", result.judgment.summary)]
     if result.core_facts:
         sections.append(("关键事实是，", result.core_facts[0].text))
     if result.conflicts:
-        c = result.conflicts[0]
         conflict_index = len(sections)
-        conflict = c.summary
-        sides = c.side_a.rstrip(SPEECH_END) + "；" + c.side_b
-        if not any(ch.isnumeric() for ch in conflict) and any(ch.isnumeric() for ch in sides):
-            conflict = sides
+        conflict = _conflict_speech(result.conflicts[0])
         sections.append(("材料存在分歧，", conflict))
     if result.missing_info_gaps:
         sections.append(("仍需核实，", result.missing_info_gaps[0]))
     if result.next_actions:
         sections.append(("下一步建议，", result.next_actions[0].text))
-    # 优先讲完整个冲突。为判断、事实、缺口和建议各留一段篇幅。
+
     available = 350 - sum(len(lead) + 1 for lead, _ in sections)
     budget = available // len(sections)
-    budgets = [budget] * len(sections)
     if result.conflicts:
-        reserve = sum(min(len(text), budget // 2) for i, (_, text) in enumerate(sections) if i != conflict_index)
+        # 优先讲完整个冲突，同时给判断、事实、缺口和建议各留一段篇幅。
+        reserve = sum(
+            min(len(text), budget // 2) for i, (_, text) in enumerate(sections) if i != conflict_index
+        )
         conflict_budget = min(len(conflict), available - reserve)
-        if len(conflict) > conflict_budget:
-            # 冗长的背景可略，优先完整保留陈述数值的子句及其单位。
-            clauses = re.split(r"(?<=[。；;，！？])", conflict)
-            quantities = "".join(p for p in clauses if any(ch.isnumeric() for ch in p))
-            if quantities and len(quantities) <= conflict_budget:
-                conflict = quantities
-        sections[conflict_index] = ("材料存在分歧，", conflict)
+        sections[conflict_index] = ("材料存在分歧，", _fit_conflict(conflict, conflict_budget))
         budgets = [(available - conflict_budget) // (len(sections) - 1)] * len(sections)
         budgets[conflict_index] = conflict_budget
-    return "".join(lead + brief(text, limit).rstrip(SPEECH_END) + "。" for (lead, text), limit in zip(sections, budgets))
+    else:
+        budgets = [budget] * len(sections)
+    return "".join(
+        lead + brief(text, limit) + "。"
+        for (lead, text), limit in zip(sections, budgets)
+    )
 
 
 def repair_hint(error):
@@ -204,6 +218,45 @@ def call(db, cfg, topic_id, question, docs, content, timeout):
                 raise
             settings.llm_enable_thinking = False
             hint = repair_hint(exc.__cause__)
+
+
+def _without_ref_entries(item, ref_keys):
+    if not isinstance(item, dict):
+        return item
+    shape = item.copy()
+    for key in ref_keys:
+        if isinstance(shape.get(key), list):
+            shape[key] = []
+    return shape
+
+
+def _validate_reply(raw):
+    if (
+        not isinstance(raw, dict)
+        or raw.get("judgment_status") not in ("sufficient", "insufficient_evidence")
+        or not isinstance(raw.get("result_json"), dict)
+    ):
+        raise ValueError("缺少研判结果")
+    body = raw["result_json"]
+    body.setdefault("unverified_warnings", [])
+    body.setdefault("speech_script", "")
+    for section, label in (("core_facts", "fact"), ("next_actions", "recommendation")):
+        items = body.get(section)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    item.setdefault("label", label)
+    if isinstance(body.get("judgment"), dict):
+        body["judgment"].setdefault("label", "inference")
+    # 先检查业务结构，但允许不完整的出处进入下一阶段逐条核对。
+    shape = body.copy()
+    for section in ("core_facts", "supporting_evidence", "conflicts"):
+        items = body.get(section)
+        if not isinstance(items, list):
+            continue  # 留给模型校验反馈准确的字段路径和类型。
+        ref_keys = ("side_a_refs", "side_b_refs") if section == "conflicts" else ("source_refs",)
+        shape[section] = [_without_ref_entries(item, ref_keys) for item in items]
+    DecisionResult.model_validate(shape)
 
 
 def _call_attempt(db, settings, topic_id, question, docs, content, deadline, attempt, hint):
@@ -240,39 +293,7 @@ def _call_attempt(db, settings, topic_id, question, docs, content, deadline, att
             if settings.llm_enable_thinking and stats.get("finish_reason") == "length":
                 raise ValueError("思考模式已耗尽输出额度")
             raw = parse_reply(text)
-        if (
-            not isinstance(raw, dict)
-            or raw.get("judgment_status") not in ("sufficient", "insufficient_evidence")
-            or not isinstance(raw.get("result_json"), dict)
-        ):
-            raise ValueError("缺少研判结果")
-        body = raw["result_json"]
-        body.setdefault("unverified_warnings", [])
-        body.setdefault("speech_script", "")
-        for section, label in (("core_facts", "fact"), ("next_actions", "recommendation")):
-            items = body.get(section)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict):
-                        item.setdefault("label", label)
-        if isinstance(body.get("judgment"), dict):
-            body["judgment"].setdefault("label", "inference")
-        # 先检查业务结构，但允许不完整的出处进入下一阶段逐条核对。
-        shape = {**body}
-        for section in ("core_facts", "supporting_evidence", "conflicts"):
-            if not isinstance(body.get(section), list):
-                continue  # 留给下方模型校验，以便反馈准确的字段路径和类型。
-            shape[section] = []
-            for item in body[section]:
-                entry = item
-                if isinstance(item, dict):
-                    entry = dict(item)
-                    ref_keys = ("side_a_refs", "side_b_refs") if section == "conflicts" else ("source_refs",)
-                    for key in ref_keys:
-                        if isinstance(entry.get(key), list):
-                            entry[key] = []
-                shape[section].append(entry)
-        DecisionResult.model_validate(shape)
+        _validate_reply(raw)
         stats["status"] = "success"
         return raw
     except (ValueError, TypeError) as exc:
@@ -331,8 +352,8 @@ def merge_verified_ref(valid, mid, rid, text, segments, start, end):
     valid.insert(insert_at, merged)
 
 
-def verify(raw, texts):
-    warnings = []
+def _quote_checker(texts, warnings):
+    """一次研判共享锁定版本的空白索引，核对完即释放。"""
 
     @cache
     def nonspace_text(rid):
@@ -341,9 +362,9 @@ def verify(raw, texts):
         return "".join(text[i] for i in offsets), offsets
 
     def locate(rid, text, quote, start, end):
-        if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
-            if text[start:end] == quote:
-                return start, end
+        valid_range = type(start) is int and type(end) is int and 0 <= start < end <= len(text)
+        if valid_range and text[start:end] == quote:
+            return start, end
 
         # 引文可同时出现在摘要和正文。比较提示坐标两侧最近的精确匹配，等距时取前者。
         hint = max(0, start) if type(start) is int else 0
@@ -381,33 +402,37 @@ def verify(raw, texts):
                 warnings.append(f"{label}的第 {index} 条出处与锁定的材料、版本或原文区间不符，已撤出。")
         return [ref.model_dump() for ref in valid]
 
+    return checked
+
+
+def _supported_items(items, label, checked, warnings):
+    for i, item in enumerate(items, 1):
+        item["source_refs"] = checked(item["source_refs"], f"{label} {i}")
+        if item["source_refs"]:
+            yield item
+        else:
+            warnings.append(f"第 {i} 条{label}缺少合法出处，已撤出。")
+
+
+def _supported_conflicts(conflicts, checked, warnings):
+    for i, conflict in enumerate(conflicts, 1):
+        a = conflict["side_a_refs"] = checked(conflict["side_a_refs"], f"冲突 {i} 的甲方")
+        b = conflict["side_b_refs"] = checked(conflict["side_b_refs"], f"冲突 {i} 的乙方")
+        # 两侧各自有据，且合计来自至少两份材料，才作为正式冲突发布。
+        if a and b and len({ref["material_id"] for ref in a + b}) >= 2:
+            yield conflict
+        else:
+            warnings.append(f"冲突 {i} 缺少来自两份材料的双边证据，已撤出。")
+
+
+def verify(raw, texts):
+    warnings = []
+    checked = _quote_checker(texts, warnings)
     try:
         body = raw["result_json"]
-        for section in ("core_facts", "supporting_evidence"):
-            kept = []
-            for i, item in enumerate(body[section], 1):
-                item["source_refs"] = checked(
-                    item["source_refs"], f"{'事实' if section == 'core_facts' else '依据'} {i}"
-                )
-                if item["source_refs"]:
-                    kept.append(item)
-                else:
-                    warnings.append(
-                        f"第 {i} 条{'事实' if section == 'core_facts' else '依据'}缺少合法出处，已撤出。"
-                    )
-            body[section] = kept
-        conflicts = []
-        for i, c in enumerate(body["conflicts"], 1):
-            for side in ("side_a", "side_b"):
-                c[side + "_refs"] = checked(
-                    c[side + "_refs"], f"冲突 {i} 的{('甲方' if side == 'side_a' else '乙方')}"
-                )
-            a, b = c["side_a_refs"], c["side_b_refs"]
-            if a and b and len({r["material_id"] for r in a + b}) >= 2:
-                conflicts.append(c)
-            else:
-                warnings.append(f"冲突 {i} 缺少来自两份材料的双边证据，已撤出。")
-        body["conflicts"] = conflicts
+        for section, label in (("core_facts", "事实"), ("supporting_evidence", "依据")):
+            body[section] = list(_supported_items(body[section], label, checked, warnings))
+        body["conflicts"] = list(_supported_conflicts(body["conflicts"], checked, warnings))
         body["unverified_warnings"] = warnings
         result = DecisionResult.model_validate(body)
         status = raw["judgment_status"]

@@ -26,7 +26,11 @@ const error = ref(''), message = ref(''), busy = ref(false), loading = ref(!draf
 const audioInput = ref<InstanceType<typeof AudioFileInput>>()
 const file = ref<File | null>(null), duration = ref<number>(), requestId = ref(''), reading = ref(false)
 let timer: number | undefined, alive = true
-onBeforeUnmount(() => { alive = false; window.clearTimeout(timer); clearSegment() })
+onBeforeUnmount(() => {
+  alive = false
+  window.clearTimeout(timer)
+  clearSegment()
+})
 const retryId = ref<number>()
 const count = computed(() => Array.from(finalText.value).length)
 const baseline = ref('')
@@ -41,12 +45,32 @@ function sync(value: SpeechOut, document?: Document) {
   finalText.value = state.text
   detected.value = speakerLabels(value.raw_text ?? '', value.raw_segments_json.map(turn => turn.speaker))
   names.value = { ...Object.fromEntries(detected.value.map(label => [label, ''])), ...state.map }
-  applied.value = state.map; savedUncertain.value = state.uncertain; manual.value = false
+  applied.value = state.map
+  savedUncertain.value = state.uncertain
+  manual.value = false
   baseline.value = signature.value
   if (!historical.value) emit('status', value.status)
   window.clearTimeout(timer)
   if (waiting.value) timer = window.setTimeout(load, 4000)
 }
+function confirmedDocument(job: SpeechOut) {
+  const id = job.confirmed_document_id
+  return id && props.meetingId && id !== props.latest?.id ? getDocument(props.meetingId, id) : props.latest
+}
+
+async function recoverJob(id: number) {
+  try {
+    sync(await getJob(id))
+  } catch {
+    // 保留最初的转写错误和录音编号，用户仍可重试。
+  }
+}
+
+function clearFeedback() {
+  error.value = ''
+  message.value = ''
+}
+
 async function followTask(task: number | BackgroundTaskOut) {
   tracking.value = true
   try {
@@ -55,20 +79,19 @@ async function followTask(task: number | BackgroundTaskOut) {
     retryId.value = result.id
     // 任务快照不会随人工校对改变，重开时以当前录音及其已确认的文档为准。
     const fresh = await getJob(result.id)
-    const did = fresh.confirmed_document_id
-    const doc = did && props.meetingId && did !== props.latest?.id ? await getDocument(props.meetingId, did) : props.latest
-    sync(fresh, doc)
+    sync(fresh, await confirmedDocument(fresh))
     tracker.forget(typeof task === 'number' ? task : task.id)
   } catch (cause) {
-    if (alive && retryId.value) {
-      try { sync(await getJob(retryId.value)) } catch { /* 保留原任务错误及可重试的录音编号。 */ }
-    }
+    if (alive && retryId.value) await recoverJob(retryId.value)
     throw cause
-  } finally { tracking.value = false }
+  } finally {
+    tracking.value = false
+  }
 }
 async function load() {
   const jid = retryId.value
-  loading.value = true; error.value = ''
+  loading.value = true
+  error.value = ''
   try {
     const latestJob = props.meetingId !== undefined ? (await listJobs(props.meetingId))[0] : jid ? await getJob(jid) : undefined
     let latest = latestJob
@@ -83,20 +106,21 @@ async function load() {
       if (receipt.status === 'failed') error.value = taskFailure(receipt)
     }
     historical.value = !!latestJob && !!latest && latestJob.id !== latest.id
-    if (latest && (!draftMode || retryId.value === jid)) {
-      const did = latest.confirmed_document_id
-      const doc = did && props.meetingId && did !== props.latest?.id ? await getDocument(props.meetingId, did) : props.latest
-      if (taskId && (latest.status === 'uploaded' || latest.status === 'transcribing')) {
-        retryId.value = latest.id
-        loading.value = false
-        await followTask(taskId)
-      } else {
-        sync(latest, doc)
-        if (taskId) tracker.forget(taskId)
-      }
+    if (!latest || (draftMode && retryId.value !== jid)) return
+    const doc = await confirmedDocument(latest)
+    if (taskId && (latest.status === 'uploaded' || latest.status === 'transcribing')) {
+      retryId.value = latest.id
+      loading.value = false
+      await followTask(taskId)
+      return
     }
-  } catch (cause) { error.value = errorText(cause) }
-  finally { loading.value = false }
+    sync(latest, doc)
+    if (taskId) tracker.forget(taskId)
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    loading.value = false
+  }
 }
 onMounted(() => { if (!draftMode) void load() })
 watch([() => props.taskId || tracker.pending(), loading, tracking, busy], ([id, reading, following, submitting]) => {
@@ -108,30 +132,38 @@ watch([() => props.taskId || tracker.pending(), loading, tracking, busy], ([id, 
 async function select(value: File | null, seconds?: number) {
   window.clearTimeout(timer)
   clearSegment()
-  file.value = value; duration.value = seconds; requestId.value = newRequestId()
-  job.value = undefined; retryId.value = undefined; finalText.value = ''; error.value = ''; message.value = ''
+  file.value = value
+  duration.value = seconds
+  requestId.value = newRequestId()
+  job.value = undefined
+  retryId.value = undefined
+  finalText.value = ''
+  clearFeedback()
   if (draftMode && value) await transcribe()
 }
 async function transcribe() {
   if (busy.value || tracking.value) return
-  busy.value = true; uploading.value = true; tracker.currentTask.value = undefined; tracker.progress.value = ''; error.value = ''; message.value = ''
+  busy.value = true
+  uploading.value = true
+  tracker.resetProgress()
+  clearFeedback()
   try {
     const jid = retryId.value ?? job.value?.id
     const result = jid ? await retryJob(jid) : file.value && await uploadAudio(props.meetingId, file.value, requestId.value, duration.value)
-    if (result) {
-      openedTask = props.taskId || result.id
-      retryId.value = result.speech_job_id ?? undefined
-      uploading.value = false; busy.value = false
-      emit('status', 'transcribing')
-      await followTask(result)
-    }
+    if (!result) return
+    openedTask = props.taskId || result.id
+    retryId.value = result.speech_job_id ?? undefined
+    uploading.value = false
+    busy.value = false
+    emit('status', 'transcribing')
+    await followTask(result)
   } catch (cause) {
     audioInput.value?.resetFileInput()
     const data = cause instanceof ApiError ? cause.data : null
     if (data && typeof data === 'object' && 'job_id' in data && typeof data.job_id === 'number') {
       // 即使读取任务详情失败，重试仍沿用已上传的录音。
       retryId.value = data.job_id
-      try { sync(await getJob(data.job_id)) } catch { /* 保留原转写错误供重试。 */ }
+      await recoverJob(data.job_id)
     }
     if (cause instanceof ApiError && cause.code === 42200) {
       file.value = null
@@ -140,7 +172,10 @@ async function transcribe() {
     }
     error.value = draftMode && cause instanceof ApiError && cause.code === 50202 && retryId.value
       ? '转写未完成，已保留录音，可重试转写。' : errorText(cause)
-  } finally { uploading.value = false; busy.value = false }
+  } finally {
+    uploading.value = false
+    busy.value = false
+  }
 }
 let segmentStopAt: number | null = null
 let segmentTimer: ReturnType<typeof setInterval> | undefined
@@ -160,13 +195,14 @@ async function playAt(turn: SpeechTurn) {
   startingSegment = audio.paused
   try {
     audio.currentTime = expectedSeek
+    // 播放器的 timeupdate 间隔较长，单句核听另行计时，并在句末校准播放位置。
     if (segmentStopAt !== null) segmentTimer = setInterval(timeupdate, 15)
     await audio.play()
-  }
-  catch (cause) {
+  } catch (cause) {
     // 用户切换片段或主动暂停会中断旧 play()，保留新片段的截止位置。
     if (cause instanceof DOMException && cause.name === 'AbortError') return
-    clearSegment(); error.value = '暂时无法播放录音，请使用播放器重试。'
+    clearSegment()
+    error.value = '暂时无法播放录音，请使用播放器重试。'
   }
 }
 function seeking() {
@@ -211,7 +247,11 @@ function replaceNames() {
   applied.value = map
   return map
 }
-async function paste() { manual.value = true; await nextTick(); editor.value?.focus() }
+async function paste() {
+  manual.value = true
+  await nextTick()
+  editor.value?.focus()
+}
 function proof() {
   if (!job.value || !finalText.value.trim()) return
   error.value = ''
@@ -231,13 +271,15 @@ function draftProof() {
 }
 async function confirm() {
   if (historical.value || !props.meetingId || !job.value || busy.value || !finalText.value.trim()) return false
-  busy.value = true; error.value = ''; message.value = ''
+  busy.value = true
+  clearFeedback()
   try {
     const body = proof()
     if (!body) return false
     let doc: Document
-    try { doc = await confirmJob(props.meetingId, job.value.id, body) }
-    catch (cause) {
+    try {
+      doc = await confirmJob(props.meetingId, job.value.id, body)
+    } catch (cause) {
       if (!(cause instanceof ApiError && cause.code === 40908)) throw cause
       if (await ask({ title: '保存新版录音校对稿？', message: '当前原文已更新或已有纪要。确认后将使用这版校对稿作为新原文，旧版仍可按出处回查。', accept: '确认保存新版' }) !== 'accept') return false
       doc = await confirmJob(props.meetingId, job.value.id, { ...body, confirm_overwrite: true })
@@ -254,8 +296,12 @@ async function confirm() {
       error.value = saved + '，但暂时无法刷新最新状态，请稍后重新查看。'
     }
     return true
-  } catch (cause) { error.value = errorText(cause); return false }
-  finally { busy.value = false }
+  } catch (cause) {
+    error.value = errorText(cause)
+    return false
+  } finally {
+    busy.value = false
+  }
 }
 const ready = computed(() => !tracking.value && job.value?.status === 'pending_review' && !!finalText.value.trim())
 const processing = computed(() => busy.value || reading.value || loading.value)

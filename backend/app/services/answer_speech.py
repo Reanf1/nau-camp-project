@@ -64,9 +64,12 @@ def synthesize(cfg, text, voice, fmt, destination):
     except httpx.TimeoutException as exc:
         raise AppError(504, 50401, "朗读服务超时") from exc
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (408, 504):
+        status = exc.response.status_code
+        if status == 429:
+            raise AppError(429, 42901, "朗读服务限流，请稍后重试") from exc
+        if status in (408, 504):
             raise AppError(504, 50401, "朗读服务超时") from exc
-        if exc.response.status_code in (401, 403):
+        if status in (401, 403):
             raise AppError(503, 50301, "朗读服务授权不可用") from exc
         raise AppError(502, 50203, "朗读服务未能生成音频") from exc
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
@@ -86,7 +89,8 @@ def valid_trailing_chunks(stream, pos, end):
     return pos == end
 
 
-def repair_wav(path, *, published=False):
+def _wav_length_patches(path):
+    """扫描 RIFF 块，只给与实际字节数不符的长度字段生成修补值。"""
     end = path.stat().st_size
     with path.open("rb") as stream:
         header = stream.read(12)
@@ -100,19 +104,23 @@ def repair_wav(path, *, published=False):
         while pos + 8 <= end:
             stream.seek(pos)
             tag, size = unpack("<4sI", stream.read(8))
+            next_pos = pos + 8 + size + (size % 2)
             if tag == b"fmt " and size >= 16 and pos + 24 <= end:
                 stream.seek(pos + 20)
                 block_align = int.from_bytes(stream.read(2), "little") or 1
             if tag == b"data":
                 remaining = end - pos - 8
                 if size != remaining and (
-                    size % block_align or not valid_trailing_chunks(stream, pos + 8 + size + (size % 2), end)
+                    size % block_align or not valid_trailing_chunks(stream, next_pos, end)
                 ):
                     patches[pos + 4] = remaining
-                break
-            pos += 8 + size + (size % 2)
-        else:
-            raise AppError(502, 50203, "朗读响应缺少 WAV 音频数据")
+                return patches
+            pos = next_pos
+    raise AppError(502, 50203, "朗读响应缺少 WAV 音频数据")
+
+
+def repair_wav(path, *, published=False):
+    patches = _wav_length_patches(path)
     if not patches:
         return
     # 老缓存也可能含占位长度。复制、修复、替换，正在下载的客户端不会读到半写文件。

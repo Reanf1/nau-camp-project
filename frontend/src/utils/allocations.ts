@@ -1,6 +1,6 @@
-import type { AllocationConfirm, AllocationOut, AllocationsOut, Assignment, ConclusionOut, NewProject, SuggestedTarget, TaskOut } from '../types/stage2'
+import type { AllocationConfirm, AllocationOut, AllocationsOut, Assignment, ConclusionOut, NewProject, ProjectOut, SuggestedTarget, TaskOut } from '../types/stage2'
 import { itemFields, itemPatch, type ItemFields, type ItemKind, type ItemPayload } from './projectFields.ts'
-import { taskStatuses, type TaskStatus } from './project.ts'
+import { projectNameKey, taskStatuses, type TaskStatus } from './project.ts'
 
 export type ProjectItems = { tasks: TaskOut[]; conclusions: ConclusionOut[] }
 export type WriteAction = NonNullable<Assignment['target_action']>
@@ -17,6 +17,46 @@ export interface AllocationDraft {
 export const itemKind = (action: WriteAction): ItemKind => action.endsWith('_task') ? 'task' : 'conclusion'
 export const isUpdate = (action: WriteAction) => action === 'update_task' || action === 'update_conclusion'
 export const defaultAction = (row: AllocationOut) => row.item_type === 'action_item' ? 'create_task' : 'create_conclusion'
+
+const actionNames: Record<WriteAction, string> = { create_task: '新建任务', create_conclusion: '新建结论',
+  update_task: '更新已有任务', update_conclusion: '更新已有结论' }
+export function writeOptions(row: AllocationOut, draft: AllocationDraft) {
+  const actions: WriteAction[] = [defaultAction(row)]
+  if (draft.projectId) {
+    if (row.item_type === 'conclusion') actions.push('update_conclusion')
+    actions.push('update_task')
+  }
+  return actions.map(value => ({ value, label: actionNames[value] }))
+}
+
+export function allocationProjectIssue(
+  rows: AllocationOut[], choices: Record<number, AllocationDraft>, projects: ProjectOut[],
+  drafts: Iterable<NewProject>, attempted: boolean, editingName?: number,
+) {
+  const used = new Set(projects.map(p => projectNameKey(p.name)))
+  const duplicates = new Set<string>()
+  for (const p of drafts) {
+    const name = projectNameKey(p.name)
+    if (used.has(name)) duplicates.add(name)
+    used.add(name)
+  }
+  let first: { id: number; text: string } | undefined
+  for (const row of rows) {
+    const id = row.minutes_item_id
+    const draft = choices[id]
+    let text = ''
+    if (draft.decision === 'assign_new' && draft.newProject) {
+      const name = projectNameKey(draft.newProject.name)
+      if (name && duplicates.has(name)) text = '项目名称重复，请改选「归入已有项目」或修改名称。'
+      else if (!name && attempted) text = '请填写新项目名称。'
+    } else if (attempted && draft.decision === 'assign_existing' && !draft.projectId && !draft.newProject) text = '请为这条事项选择目标项目。'
+    if (text) {
+      if (editingName === id) return { id, text }
+      first ??= { id, text }
+    }
+  }
+  return first
+}
 
 function initialValues(row: AllocationOut): ItemPayload {
   return row.item_type === 'action_item'

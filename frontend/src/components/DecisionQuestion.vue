@@ -122,7 +122,9 @@ function cancelRecording() {
   microphone.close()
   if (capture.value) void capture.value.close().catch(() => {})
   capture.value = undefined
-  frames = []; recordedBytes = 0; recordedSeconds.value = 0
+  frames = []
+  recordedBytes = 0
+  recordedSeconds.value = 0
 }
 function microphoneUnavailable() {
   cancelRecording()
@@ -177,8 +179,58 @@ function forgetRequest() {
   safeSessionRemove(scope + ':request')
   pending.value = undefined
 }
+async function startOrResume(body: AskDecision, existing: boolean) {
+  if (existing) {
+    try {
+      return await getDecisionProgress(props.topicId, body.request_id)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.code === 40401)) throw e
+    }
+  }
+  try {
+    return await askDecision(props.topicId, body)
+  } catch (e) {
+    // 同一请求已在处理，继续查询进度。
+    if (!(e instanceof ApiError && e.code === 40902)) throw e
+  }
+}
+
+function finishDecision(answer: DecisionAnswerOut, submittedDraft?: string) {
+  phase.value = 'succeeded'
+  emit('answer', answer)
+  forgetRequest()
+  // 只清除本次提交的副本，保留等待期间另行编辑或保存的问题。
+  if (safeSessionGet(scope) === submittedDraft) {
+    safeSessionRemove(scope)
+    draftSaved.value = emptyDraft
+  }
+  if (signature.value === submittedDraft) {
+    clearAudio()
+    question.value = ''
+  }
+}
+
+async function followDecision(id: string, progress: DecisionProgress | undefined, submittedDraft?: string) {
+  while (alive) {
+    progress ??= await getDecisionProgress(props.topicId, id)
+    if (!alive) return
+    phase.value = progress.stage === 'succeeded' ? 'verifying' : progress.stage
+    if (progress.status === 'failed') {
+      throw new ApiError(400, progress.error_code ?? 0, progress.error_message || '分析未完成。')
+    }
+    if (progress.status === 'succeeded' && progress.answer_id) {
+      const answer = await getDecision(progress.answer_id)
+      if (alive) finishDecision(answer, submittedDraft)
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    progress = undefined
+  }
+}
+
 async function run(resume = false, restoredDraft?: string) {
-  if (busy.value || audioInUse.value || (!resume && ((!stale.value && !canAnalyze(props.count)) || !question.value.trim()))) return
+  if (busy.value || audioInUse.value) return
+  if (!resume && (!question.value.trim() || (!stale.value && !canAnalyze(props.count)))) return
   if (alternate.value) cancelUpload()
   busy.value = true
   error.value = ''
@@ -201,58 +253,16 @@ async function run(resume = false, restoredDraft?: string) {
     }
     stale.value = false
     safeSessionSet(scope + ':request', JSON.stringify({ ...body, submittedDraft }))
-    let progress: DecisionProgress | undefined
-    if (resume || old?.request_id === body.request_id) {
-      try {
-        progress = await getDecisionProgress(props.topicId, body.request_id)
-      } catch (e) {
-        if (!(e instanceof ApiError && e.code === 40401)) throw e
-      }
-    }
-    if (!progress) {
-      try {
-        progress = await askDecision(props.topicId, body)
-      } catch (e) {
-        if (!(e instanceof ApiError && e.code === 40902)) throw e
-      }
-    }
-    while (alive) {
-      progress ??= await getDecisionProgress(props.topicId, body.request_id)
-      if (!alive) return
-      phase.value = progress.stage === 'succeeded' ? 'verifying' : progress.stage
-      if (progress.status === 'failed')
-        throw new ApiError(400, progress.error_code ?? 0, progress.error_message || '分析未完成。')
-      if (progress.status === 'succeeded' && progress.answer_id) {
-        const answer = await getDecision(progress.answer_id)
-        if (!alive) return
-        phase.value = 'succeeded'
-        emit('answer', answer)
-        forgetRequest()
-        // 只移除本次提交的副本；核对期间可以编辑或另存下一条问题。
-        if (safeSessionGet(scope) === submittedDraft) {
-          safeSessionRemove(scope)
-          draftSaved.value = emptyDraft
-        }
-        if (signature.value === submittedDraft) {
-          clearAudio()
-          question.value = ''
-        }
-        return
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1100))
-      progress = undefined
-    }
+    const progress = await startOrResume(body, resume || old?.request_id === body.request_id)
+    await followDecision(body.request_id, progress, submittedDraft)
   } catch (e) {
     if (!alive) return
     const outdated = e instanceof ApiError && e.code === 40904
     stale.value = refreshingMaterials || outdated
     // 传输中断保留编号，重试同一问题不会重复发起分析；终态失败重新编号。
-    if (
-      !(e instanceof ApiError) ||
-      (e.httpStatus > 0 && e.httpStatus < 500) ||
-      (e instanceof ApiError && e.code === 50401)
-    )
+    if (!(e instanceof ApiError) || (e.httpStatus > 0 && e.httpStatus < 500) || e.code === 50401) {
       forgetRequest()
+    }
     error.value = outdated ? '分析期间材料已更新，请读取新版本后重新分析。' : topicError(e)
   } finally {
     if (alive) busy.value = false

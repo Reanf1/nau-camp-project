@@ -15,15 +15,26 @@ const mayClose = useDraftGuard(computed(() => !!form.value?.dirty), computed(() 
 async function closeEditor() { if (await mayClose()) dialog.value = false }
 const results = computed(() => projects.value.filter(p => (p.name + ' ' + p.description).toLowerCase().includes(query.value.trim().toLowerCase())))
 async function load() {
-  loading.value = true; error.value = ''
-  try { projects.value = await listProjects() } catch (cause) { error.value = errorText(cause) } finally { loading.value = false }
+  loading.value = true
+  error.value = ''
+  try {
+    projects.value = await listProjects() } catch (cause) { error.value = errorText(cause) } finally { loading.value = false
+  }
 }
 onMounted(load)
-function open(project?: ProjectOut) { editing.value = project; dialog.value = true }
-async function saved() { dialog.value = false; await load() }
+function open(project?: ProjectOut) {
+  editing.value = project
+  dialog.value = true
+}
+async function saved() {
+  dialog.value = false
+  await load()
+}
 async function remove(project: ProjectOut) {
   removing.value = true
-  try { if (await confirmDeleteProject(project)) await load() } catch (cause) { error.value = errorText(cause) } finally { removing.value = false }
+  try {
+    if (await confirmDeleteProject(project)) await load() } catch (cause) { error.value = errorText(cause) } finally { removing.value = false
+  }
 }
 </script>
 <template>

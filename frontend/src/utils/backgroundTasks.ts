@@ -26,6 +26,10 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
   const progress = ref(''), currentTask = shallowRef<BackgroundTaskOut>()
   let disposed = false
   onScopeDispose(() => { disposed = true })
+  function resetProgress() {
+    currentTask.value = undefined
+    progress.value = ''
+  }
   function pending() {
     const stored = meetingId && Number(safeSessionGet(storageKey))
     return stored || queue.value.tasks.find(t => t.meeting_id === meetingId && t.task_type === kind && taskActive(t))?.id
@@ -51,7 +55,10 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
         progress.value = taskProgress(task)
         if (!taskActive(task)) {
           ++queueChange.value
-          if (task.status === 'failed') { forget(id); throw new Error(taskFailure(task)) }
+          if (task.status === 'failed') {
+            forget(id)
+            throw new Error(taskFailure(task))
+          }
           if (!task.result) throw new Error('任务结果尚未读取，请重新打开任务。')
           return task.result
         }
@@ -67,5 +74,5 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
       await new Promise(resolve => setTimeout(resolve, delay))
     }
   }
-  return { progress, currentTask, pending, follow, forget }
+  return { progress, currentTask, resetProgress, pending, follow, forget }
 }

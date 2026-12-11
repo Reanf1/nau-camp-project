@@ -34,19 +34,20 @@ const loading = ref(true),
 const materialsStale = ref(false)
 let readingMaterials: Promise<void> | undefined
 function refreshMaterials() {
-  if (!readingMaterials) {
-    const previous = materials.value
-    readingMaterials = listMaterials(id).then(list => {
-      // 读取期间可能刚保存或归档了材料，保留较新的本地结果。
-      if (materials.value === previous) materials.value = list
-      materialsStale.value = false
-    }).finally(() => { readingMaterials = undefined })
-  }
+  if (readingMaterials) return readingMaterials
+  const previous = materials.value
+  readingMaterials = listMaterials(id).then(list => {
+    // 读取期间可能刚保存或归档了材料，保留较新的本地结果。
+    if (materials.value === previous) materials.value = list
+    materialsStale.value = false
+  }).finally(() => {
+    readingMaterials = undefined
+  })
   return readingMaterials
 }
 async function refresh() {
-  const [t] = await Promise.all([getTopic(id), refreshMaterials()])
-  topic.value = t
+  const [latestTopic] = await Promise.all([getTopic(id), refreshMaterials()])
+  topic.value = latestTopic
 }
 async function load() {
   loading.value = true
@@ -63,10 +64,15 @@ async function load() {
 }
 let mounted = false
 async function refreshQuietly() {
-  try { await refreshMaterials() }
-  catch { if (mounted) materialsStale.value = true }
+  try {
+    await refreshMaterials()
+  } catch {
+    if (mounted) materialsStale.value = true
+  }
 }
-function refreshWhenVisible() { if (document.visibilityState === 'visible') refreshQuietly() }
+function refreshWhenVisible() {
+  if (document.visibilityState === 'visible') void refreshQuietly()
+}
 async function storageChanged(event: StorageEvent) {
   if (event.key !== minutesSyncKey) return
   // 变更通知可能晚于已发出的读取请求，此时应再取一次最新版本。
@@ -99,6 +105,7 @@ function showAnswer(a: DecisionAnswerOut) {
   selected.value = a.id
   void nextTick(() => resultPanel.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
 }
+// 引文始终打开分析时的材料版本，列表中的「查看原文」打开当前版本。
 function view(s: Snapshot, r: DecisionRef) {
   source.value = {
     materialId: s.material_id,

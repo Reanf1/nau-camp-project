@@ -1,5 +1,6 @@
 """确认归属与写入台账共享一个事务。每个正式事项最多保留一个当前目标。"""
 
+from collections import defaultdict
 from uuid import uuid4
 
 from sqlalchemy import delete, select
@@ -40,9 +41,8 @@ def current(session, meeting):
 
 
 def entries(session, mid):
-    return {
-        a.minutes_item_id: a for a in session.scalars(select(MeetingItemAllocation).filter_by(meeting_id=mid))
-    }
+    query = select(MeetingItemAllocation).filter_by(meeting_id=mid)
+    return {row.minutes_item_id: row for row in session.scalars(query)}
 
 
 def task_defaults(item):
@@ -75,40 +75,78 @@ def output(session, meeting, *, fresh_suggestions=None):
         )
         if applied and applied.deleted:
             applied = None
-        rows.append(
-            dict(
-                **{k: v for k, v in task_defaults(item).items() if k != "status"},
-                minutes_item_id=iid,
-                item_type=item.item_type,
-                content=item.content,
-                item_status=item.status,
-                status=status,
-                suggestion=row.suggestion if status == "suggested" else None,
-                applied_project_id=row.project_id if applied else None,
-                allocation_status=status,
-                confirmed_at=row.confirmed_at if row else None,
-                source_refs=refs_with_meetings(session, item.source_refs),
-                project_id=row.project_id if row else None,
-                proposed_new_project_name=row.proposed_new_project_name if row else None,
-                draft_key=row.draft_key if row else None,
-                target_action=row.target_action if row else None,
-                target_task_id=tid,
-                target_conclusion_id=cid,
-                proposed_payload=(row.proposed_payload or {}) if row else {},
-                applied_task_id=tid if applied else None,
-                applied_conclusion_id=cid if applied else None,
-                applied_payload=ledger.values(kind, applied) if applied else None,
-            )
+        fields = task_defaults(item)
+        fields.update(
+            minutes_item_id=iid,
+            item_type=item.item_type,
+            content=item.content,
+            item_status=item.status,
+            status=status,
+            allocation_status=status,
+            source_refs=refs_with_meetings(session, item.source_refs),
+            suggestion=row.suggestion if status == "suggested" else None,
+            confirmed_at=row.confirmed_at if row else None,
+            project_id=row.project_id if row else None,
+            proposed_new_project_name=row.proposed_new_project_name if row else None,
+            draft_key=row.draft_key if row else None,
+            target_action=row.target_action if row else None,
+            target_task_id=tid,
+            target_conclusion_id=cid,
+            proposed_payload=(row.proposed_payload or {}) if row else {},
+            applied_project_id=row.project_id if applied else None,
+            applied_task_id=tid if applied else None,
+            applied_conclusion_id=cid if applied else None,
+            applied_payload=ledger.values(kind, applied) if applied else None,
         )
         if fresh_suggestions is not None:
             # 只有主动请求建议的响应才可覆盖本次展示。GET 始终回显用户的确认结果。
             fresh = fresh_suggestions[iid]
-            rows[-1].update(fresh, suggestion=fresh)
+            fields.update(fresh, suggestion=fresh)
+        rows.append(fields)
     return AllocationsOut(
         meeting_id=meeting.id,
         allocation_revision=meeting.allocation_revision,
         minutes_revision=minutes.revision_no,
         allocations=rows, stale_items=stale_items.list_for(session, mid=meeting.id),
+    )
+
+
+def _suggestion_context(session, meeting, items):
+    mid = meeting.id
+    projects = []
+    for project in session.scalars(select(Project).filter_by(deleted=False).order_by(Project.id)):
+        brief = dict(id=project.id, name=project.name, description=project.description)
+        for kind, model in ledger.MODELS.items():
+            query = select(model).filter_by(project_id=project.id, deleted=False).order_by(model.id)
+            brief[kind + "s"] = [
+                dict(id=row.id, code=ledger.code(kind, row), **ledger.values(kind, row))
+                for row in session.scalars(query)
+            ]
+        projects.append(brief)
+    document = select(MeetingDocument.normalized_text).filter_by(active_meeting_id=mid)
+    return dict(
+        title=meeting.title,
+        transcript=session.scalar(document) or "",
+        items=[
+            dict(
+                id=i.id,
+                content=i.content,
+                item_type=i.item_type,
+                quotes=[r["quote"] for r in i.source_refs],
+                task_defaults=task_defaults(i),
+            )
+            for i in items.values()
+        ],
+        projects=projects,
+        linked_project_ids=session.scalars(
+            select(MeetingProject.project_id)
+            .join(Project)
+            .where(
+                MeetingProject.meeting_id == mid,
+                Project.deleted.is_(False),
+                MeetingProject.relation_source == "confirmed",
+            )
+        ).all(),
     )
 
 
@@ -125,41 +163,7 @@ def suggest(db, config, mid, queue=None):
         if queue:
             llm_client.require_available(config)
         token, rid = (minutes.revision_no, meeting.allocation_revision), minutes.id
-        projects = []
-        for p in session.scalars(select(Project).filter_by(deleted=False).order_by(Project.id)):
-            brief = dict(id=p.id, name=p.name, description=p.description)
-            for kind, model in ledger.MODELS.items():
-                brief[kind + "s"] = [
-                    dict(id=e.id, code=ledger.code(kind, e), **ledger.values(kind, e))
-                    for e in session.scalars(
-                        select(model).filter_by(project_id=p.id, deleted=False).order_by(model.id)
-                    )
-                ]
-            projects.append(brief)
-        context = dict(
-            title=meeting.title,
-            transcript=session.scalar(select(MeetingDocument.normalized_text).filter_by(active_meeting_id=mid)) or "",
-            items=[
-                dict(
-                    id=i.id,
-                    content=i.content,
-                    item_type=i.item_type,
-                    quotes=[r["quote"] for r in i.source_refs],
-                    task_defaults=task_defaults(i),
-                )
-                for i in items.values()
-            ],
-            projects=projects,
-            linked_project_ids=session.scalars(
-                select(MeetingProject.project_id)
-                .join(Project)
-                .where(
-                    MeetingProject.meeting_id == mid,
-                    Project.deleted.is_(False),
-                    MeetingProject.relation_source == "confirmed",
-                )
-            ).all(),
-        )
+        context = _suggestion_context(session, meeting, items)
         attempt = uuid4().hex
         session.add(MeetingSuggestionLease(meeting_id=mid, attempt_id=attempt))
         task = new_task(session, "allocation_suggest", title, mid=mid, attempt=attempt) if queue else None
@@ -217,8 +221,10 @@ def finish_suggestion(db, config, mid, rid, token, context, attempt):
 
 
 def live_draft_project(session, mid, key):
-    match = session.execute(select(MeetingDraftProject, Project.deleted).outerjoin(Project).where(
-        MeetingDraftProject.meeting_id == mid, MeetingDraftProject.draft_key == key)).one_or_none()
+    query = select(MeetingDraftProject, Project.deleted).outerjoin(Project).where(
+        MeetingDraftProject.meeting_id == mid, MeetingDraftProject.draft_key == key
+    )
+    match = session.execute(query).one_or_none()
     if match:
         mapping, deleted = match
         if deleted is False:
@@ -249,110 +255,111 @@ def destinations(session, mid, choices, drafts):
     return [resolved[c.draft_key] if c.decision == "assign_new" else c.project_id for c in choices]
 
 
-def apply_choice(session, meeting, item, row, choice, project, previous, projects):
+def _target_action(item, choice, project):
     action = choice.target_action
     if project is None:
-        if any(
-            (
-                action,
-                choice.target_task_id,
-                choice.target_conclusion_id,
-                choice.task_payload,
-                choice.conclusion_payload,
-            )
-        ):
+        targets = (action, choice.target_task_id, choice.target_conclusion_id)
+        if any(targets) or choice.task_payload or choice.conclusion_payload:
             raise invalid("暂不归属时请清空目标与修改字段")
-    else:
-        action = action or ("create_task" if item.item_type == "action_item" else "create_conclusion")
-        try:
-            project_llm.check_target(item.item_type, action, choice.target_task_id, choice.target_conclusion_id)
-        except ValueError as exc:
-            raise invalid(str(exc)) from exc
-    kind = action.split("_")[1] if action else None
-    target_id = choice.target_task_id or choice.target_conclusion_id
-    old = None
-    if project:
-        for event in reversed(previous):
-            eid = getattr(event, kind + "_id")
-            if event.project_id != project.id or not eid:
-                continue
-            same_creation = action.startswith("create_") and event.action == action
-            if eid == target_id or (same_creation and not session.get(ledger.MODELS[kind], eid).deleted):
-                old = event
-                break
+        return None
+    action = action or ("create_task" if item.item_type == "action_item" else "create_conclusion")
+    try:
+        project_llm.check_target(item.item_type, action, choice.target_task_id, choice.target_conclusion_id)
+    except ValueError as exc:
+        raise invalid(str(exc)) from exc
+    return action
+
+
+def _retained_event(session, previous, project_id, kind, action, target_id):
+    for event in reversed(previous):
+        entity_id = getattr(event, kind + "_id")
+        if event.project_id != project_id or not entity_id:
+            continue
+        if entity_id == target_id:
+            return event
+        if action.startswith("create_") and event.action == action:
+            if not session.get(ledger.MODELS[kind], entity_id).deleted:
+                return event
+    return None
+
+
+def _withdraw_other_events(session, meeting, item, previous, retained, projects):
     # 升级前一个事项可能产生多个旧审批记录；仅保留本次选择的目标，其余贡献全部撤回。
-    for pid in sorted({e.project_id for e in previous if e is not old}):
-        p = projects[pid]
-        removed = [e for e in previous if e.project_id == pid and e is not old]
-        for detail in ledger.withdraw(session, p, removed):
-            k, eid = detail["entity_type"], detail["id"]
-            session.add(
-                ProjectEvent(
-                    project_id=pid,
-                    action=("delete_" if detail["disposition"] == "deleted" else "update_") + k,
-                    source_kind="meeting",
-                    meeting_id=meeting.id,
-                    source_minutes_item_id=item.id,
-                    source_item_type=item.item_type,
-                    source_content=item.content,
-                    source_refs=refs_with_meetings(session, item.source_refs),
-                    target_code=detail["code"],
-                    target_title=detail["title"],
-                    before_snapshot=detail["before_snapshot"],
-                    after_snapshot=detail["after_snapshot"],
-                    **{k + "_id": eid},
-                )
+    by_project = defaultdict(list)
+    for event in previous:
+        if event is not retained:
+            by_project[event.project_id].append(event)
+    for pid in sorted(by_project):
+        for detail in ledger.withdraw(session, projects[pid], by_project[pid]):
+            kind = detail["entity_type"]
+            action = "delete" if detail["disposition"] == "deleted" else "update"
+            event = ProjectEvent(
+                project_id=pid, action=f"{action}_{kind}", source_kind="meeting", meeting_id=meeting.id,
+                target_code=detail["code"], target_title=detail["title"],
+                before_snapshot=detail["before_snapshot"],
+                after_snapshot=detail["after_snapshot"],
+                **ledger.item_source(session, item),
+                **{kind + "_id": detail["id"]},
             )
-    row.project_id, row.draft_key, row.status = (
-        (project.id if project else None),
-        choice.draft_key,
-        ("confirmed" if project else "unassigned"),
-    )
-    row.suggestion = row.proposed_new_project_name = None
-    row.confirmed_at, row.target_action, row.target_task_id, row.target_conclusion_id = (
-        utcnow(),
-        action,
-        None,
-        None,
-    )
-    if not project:
-        row.proposed_payload = {}
-        return
-    ledger.link(session, project, meeting, "meeting")
+            session.add(event)
+
+
+def _submitted_fields(kind, choice):
     if (kind == "task" and choice.conclusion_payload is not None) or (
         kind == "conclusion" and choice.task_payload is not None
     ):
         raise invalid("修改字段与目标类型不符")
     body = choice.task_payload if kind == "task" else choice.conclusion_payload
-    payload = body.model_dump(mode="json", exclude_unset=True) if body is not None else {}
+    return body.model_dump(mode="json", exclude_unset=True) if body is not None else {}
+
+
+def _choice_payload(kind, payload, item, target, old, creating):
+    if kind == "task" and payload:
+        # 用户只更正负责人或日期时，先推导其明确程度，再与原卡片默认值合并。
+        payload = ledger.task_patch(payload, ledger.values(kind, target) if target else task_defaults(item))
+    # 同一目标再次确认：用户本次指定的字段优先，其次是原有贡献，最后才是新建默认值。
+    if old:
+        payload = {**old.patch, **payload}
+    if creating:
+        defaults = {"content": item.content}
+        if kind == "task":
+            defaults = {"title": item.content[:255], **task_defaults(item)}
+        payload = {**defaults, **payload}
+    payload.pop("deleted", None)
+    payload.pop("legacy_status", None)
+    return payload
+
+
+def apply_choice(session, meeting, item, row, choice, project, previous, projects):
+    action = _target_action(item, choice, project)
+    kind = action.split("_")[1] if action else None
+    target_id = choice.target_task_id or choice.target_conclusion_id
+    old = _retained_event(session, previous, project.id, kind, action, target_id) if project else None
+    _withdraw_other_events(session, meeting, item, previous, old, projects)
+
+    row.project_id = project.id if project else None
+    row.draft_key = choice.draft_key
+    row.status = "confirmed" if project else "unassigned"
+    row.suggestion = row.proposed_new_project_name = None
+    row.confirmed_at = utcnow()
+    row.target_action = action
+    row.target_task_id = row.target_conclusion_id = None
+    if not project:
+        row.proposed_payload = {}
+        return
+
+    ledger.link(session, project, meeting, "meeting")
+    payload = _submitted_fields(kind, choice)
     target_id = getattr(old, kind + "_id") if old else target_id
     # 更新目标已在批次开始时核验；同批较早的选择可能刚好撤回了它的最后一份贡献。
     target = ledger.get_entity(session, project, kind, target_id, allow_deleted=True) if target_id else None
     needs_rebuild = bool(target and target.deleted)
 
-    if kind == "task" and payload:
-        # 用户只更正负责人或日期时，先推导其明确程度，再与原卡片默认值合并。
-        payload = ledger.task_patch(payload, ledger.values(kind, target) if target else task_defaults(item))
-    if action.startswith("create_"):
-        defaults = (
-            {"title": item.content[:255], **task_defaults(item)}
-            if kind == "task"
-            else {"content": item.content}
-        )
-        payload = {**defaults, **(old.patch if old else {}), **payload}
+    payload = _choice_payload(kind, payload, item, target, old, action.startswith("create_"))
     if old:
         old.active = False
-        payload = {**old.patch, **payload}
-    payload.pop("deleted", None)
-    payload.pop("legacy_status", None)
     target, event = ledger.write(
-        session,
-        project,
-        kind,
-        target,
-        payload,
-        meeting=meeting,
-        item=item,
+        session, project, kind, target, payload, meeting=meeting, item=item,
         origin=bool(old and old.action.startswith("create_")),
     )
     if old:
@@ -393,6 +400,7 @@ def confirm(db, mid, body):
             .order_by(ProjectEvent.id)
         ).all()
         needed = set(target_ids) - {None}
+        # meeting_row 已锁住本场会议，再按项目 ID 升序获取全部受影响的项目锁。
         projects = {
             pid: session.get(Project, pid, with_for_update=True, populate_existing=True)
             for pid in sorted(needed | {e.project_id for e in events})
@@ -400,17 +408,20 @@ def confirm(db, mid, body):
         if any(not projects[pid] or projects[pid].deleted for pid in needed):
             raise invalid("所选项目不存在或已删除")
         for choice, pid in zip(body.allocations, target_ids):
-            if pid is not None:
-                if choice.target_task_id is not None:
-                    ledger.get_entity(session, projects[pid], "task", choice.target_task_id)
-                if choice.target_conclusion_id is not None:
-                    ledger.get_entity(session, projects[pid], "conclusion", choice.target_conclusion_id)
+            if pid is None:
+                continue
+            if choice.target_task_id is not None:
+                ledger.get_entity(session, projects[pid], "task", choice.target_task_id)
+            if choice.target_conclusion_id is not None:
+                ledger.get_entity(session, projects[pid], "conclusion", choice.target_conclusion_id)
+        by_item = defaultdict(list)
+        for event in events:
+            by_item[event.source_minutes_item_id].append(event)
         allocation = entries(session, mid)
         for choice, pid in zip(body.allocations, target_ids):
             iid = choice.minutes_item_id
             row = allocation.get(iid) or MeetingItemAllocation(meeting_id=mid, minutes_item_id=iid)
-            previous = [e for e in events if e.source_minutes_item_id == iid]
-            apply_choice(session, meeting, items[iid], row, choice, projects.get(pid), previous, projects)
+            apply_choice(session, meeting, items[iid], row, choice, projects.get(pid), by_item[iid], projects)
             row.minutes_revision = minutes.revision_no
             session.add(row)
         meeting.allocation_revision += 1
