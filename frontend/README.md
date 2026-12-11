@@ -42,7 +42,7 @@ node --test tests/*.test.mjs   # 运行三个阶段的前端回归测试
 
 ## 会议工作台代码
 
-`MeetingWorkbenchView.vue` 负责读取会议、保存纪要和协调离开页面时的草稿检查。`MeetingWorkbenchHeader.vue` 展示会议信息并发出操作事件。`utils/meetingSources.ts` 负责纪要与项目出处的版本定位、高亮和返回事项，`utils/meetingDocumentEditor.ts` 负责编辑原文、校验输入及确认覆盖。
+`MeetingWorkbenchView.vue` 负责读取会议、保存纪要和协调离开页面时的草稿检查。`MeetingWorkbenchHeader.vue` 展示会议信息并发出操作事件。`utils/meetingSources.ts` 负责纪要与项目出处的版本定位、高亮和返回事项，`utils/meetingDocumentEditor.ts` 负责编辑原文、校验输入及确认覆盖，`utils/storage.ts` 统一封装受限环境下的安全 `sessionStorage` 读写。
 
 ## 保存与导出
 

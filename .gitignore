@@ -29,6 +29,8 @@ backend/storage/
 exports/
 *.docx
 *.xlsx
+!samples/*.docx
+!samples/*.xlsx
 
 # ---- 运行时 ----
 .run/

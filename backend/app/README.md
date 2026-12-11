@@ -25,6 +25,6 @@
 | 一步归属 | `project_llm.py` 推荐归属并核验项目名称和目标条目。单纯再次确认时，模型应建议空修改。`allocation_service.py` 在用户确认后记录本场出处和历史，按同一会议的 `draft_key` 复用待建项目。 |
 | 项目跟进与撤回 | `project_store.py` 读取项目详情、卡片关联及幂等记录。`project_ledger.py` 写入任务、结论和变更事件。`meeting_progress.py` 按会议日期、分钟和 ID 重放会议贡献。`project_cleanup.py` 撤回已解除关联或已删除会议的贡献，`stale_items.py` 处理重生成后失去当前来源的条目。 |
 | 多源决策 | `material_files.py` 解析多格式材料，`materials.py` 保存版本与纪要快照。`decisions.py` 占用请求编号并核对发布版本。`decision_model.py` 指引模型按材料记录日期判断状态、分别引用冲突双方的约束，校验引文坐标及双边材料归属，再生成最长 350 字的播报稿。 |
-| 语音问答 | `realtime.py` 双向转发 PCM、处理打断并调用正式研判，`mock_realtime.py` 提供离线协议模拟。`answer_speech.py` 合成并缓存已发布答案的朗读音频。 |
+| 语音问答 | `realtime.py` 双向转发 PCM、处理打断并调用正式研判，`mock_realtime.py` 提供离线协议模拟。`answer_speech.py` 合成并缓存已发布答案的朗读音频，支持损坏 WAV 缓存自动重合成，上游限流返回 `429/42901`。 |
 
 会议卡片保留该场会议记录的状态、负责人和期限。项目的后续进展通过只读关联展示。接口字段、状态与错误码见[阶段一契约](../../docs/stage1-api.md)、[阶段二契约](../../docs/stage2-api.md)和[阶段三契约](../../docs/stage3-api.md)。
