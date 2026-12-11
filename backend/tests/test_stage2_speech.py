@@ -10,6 +10,7 @@ from docx import Document
 import httpx
 from pydantic import SecretStr
 import pytest
+from sqlalchemy import select
 
 from app.core.errors import AppError
 from app.db.base import utcnow
@@ -74,6 +75,36 @@ def upload(client, mid, rid=None, name="现场.mp3", blob=MP3, **fields):
 
 def shell(client):
     return data(client.post(BASE, json={**METADATA, "input_mode": "audio"}))["id"]
+
+
+def test_upload_without_asr_configuration_creates_no_job_or_file(client, config):
+    config.asr_mode = "cloud"
+    tid = data(client.post("/api/v1/topics", json={"title": "本次评估"}))["id"]
+    for endpoint in ("/api/v1/speech/transcribe", f"{BASE}/{shell(client)}/audio", f"/api/v1/topics/{tid}/question-audio"):
+        response = client.post(endpoint, data={"request_id": str(uuid4())}, files={"file": ("问题.mp3", MP3)})
+        err(response, 503, 50301)
+        assert response.json()["data"] is None
+    with client.app.state.db.read() as s:
+        assert s.scalar(select(SpeechJob.id)) is None
+    assert not (config.storage_dir / "audio").exists()
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, 50301), (403, 50301), (429, 42901), (500, 50202)])
+def test_asr_upstream_status_preserves_retryable_job(client, config, monkeypatch, status, code):
+    original = httpx.Client
+    def upstream(req):
+        if req.url.path.endswith("/uploads"):
+            return httpx.Response(200, json={"data": dict(upload_dir="tmp", upload_host="https://files.test",
+                policy="p", signature="s", oss_access_key_id="id", x_oss_forbid_overwrite="true", x_oss_object_acl="private")})
+        if req.url.host == "files.test":
+            return httpx.Response(204)
+        return httpx.Response(status, content=b"upstream error")
+    config.asr_mode, config.asr_api_key = "cloud", SecretStr("fake")
+    monkeypatch.setattr(asr_client.httpx, "Client", lambda: original(transport=httpx.MockTransport(upstream)))
+    response = upload(client, None)
+    err(response, code // 100, code)
+    job = data(client.get(f"/api/v1/speech/jobs/{response.json()['data']['job_id']}"))
+    assert job["status"] == "failed" and job["error_code"] == code
 
 
 def test_parse_text_before_meeting(client, config):

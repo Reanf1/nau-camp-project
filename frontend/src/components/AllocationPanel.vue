@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ProgressBar from './ProgressBar.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, errorText } from '../api/client'
+import { ApiError, errorText, projectNameErrorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
 import { allocationDraft, applySuggestion, buildAllocations, chooseTarget, defaultAction, isUpdate, itemKind, type WriteAction, type AllocationDraft, type ProjectItems } from '../utils/allocations'
@@ -291,7 +291,7 @@ async function confirm(leaving = false) {
     if (!leaving) await refreshing
     return true
   } catch (cause) {
-    error.value = errorText(cause); reloadNeeded.value = isConflict(cause)
+    error.value = projectNameErrorText(cause); reloadNeeded.value = isConflict(cause)
     await revealError(false)
     return false
   }

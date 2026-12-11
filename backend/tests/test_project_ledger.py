@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 import pytest
 
 from sqlalchemy import select
-from app.models.projects import MeetingItemAllocation
+from app.models.projects import MeetingDraftProject, MeetingItemAllocation
 from app.schemas.api import utc_iso
 from conftest import API, BASE, FIRST, PROJECTS, apply, choice, cloud, confirm_body, create, data, err, gen, project, round_of, uid
 
@@ -21,6 +21,57 @@ def progress(c, mid, pid=None):
 
 def card(minutes, kind):
     return minutes["action_items" if kind == "task" else "conclusions"][0]["id"]
+
+
+def test_delete_origin_meeting_preserves_target_names_and_progress(client):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}"
+    first, m1 = round_of(client)
+    apply(client, first, choice(card(m1, "task"), pid, "create_task", title="编制交付清单"),
+          choice(card(m1, "conclusion"), pid, "create_conclusion", content="采用分批验收"))
+    task, = data(client.get(base + "/tasks"))
+    conclusion, = data(client.get(base + "/conclusions"))
+    second, m2 = round_of(client, "林安：我负责提交签收回执。\n赵宁：会议决定按原计划执行。")
+    apply(client, second, choice(card(m2, "task"), pid, "update_task", target=task["id"], status="done"),
+          choice(card(m2, "conclusion"), pid, "update_conclusion", target=conclusion["id"], note="已收到回执"))
+    data(client.delete(f"{BASE}/{first}"))
+    changes = progress(client, second, pid)["current_meeting_changes"]
+    for kind, field, label, key, value in [
+        ("task", "title", "编制交付清单", "status", "done"),
+        ("conclusion", "content", "采用分批验收", "note", "已收到回执"),
+    ]:
+        row, = data(client.get(f"{base}/{kind}s"))
+        step, = changes[kind + "_changes"]
+        assert step["source_minutes_item_id"] == card(m2, kind)
+        assert row[field] == step["after_snapshot"][field] == label
+        assert row[key] == step["after_snapshot"][key] == value
+
+
+def test_deleted_project_releases_draft_and_repairs_legacy_mapping(client):
+    mid, minutes = round_of(client)
+    assign = dict(minutes_item_id=card(minutes, "task"), decision="assign_new", draft_key="group")
+
+    def submit():
+        body = confirm_body(client, mid, assign)
+        body["new_projects"] = [dict(draft_key="group", name="归档计划")]
+        result = data(client.post(f"{BASE}/{mid}/allocations:confirm", json=body))
+        return next(r["applied_project_id"] for r in result["allocations"] if r["minutes_item_id"] == assign["minutes_item_id"])
+
+    first = submit()
+    assert submit() == first
+    data(client.delete(f"{PROJECTS}/{first}"))
+    db = client.app.state.db
+    with db.read() as s:
+        assert not s.scalar(select(MeetingDraftProject.id))
+    second = submit()
+    assert second != first
+    data(client.delete(f"{PROJECTS}/{second}"))
+    # 模拟升级前留下的失效映射，重建应与干净库一致。
+    with db.write() as s:
+        s.add(MeetingDraftProject(meeting_id=mid, draft_key="group", project_id=second))
+    third = submit()
+    assert third not in (first, second) and submit() == third
+    assert [p["id"] for p in data(client.get(PROJECTS))] == [third]
 
 
 @pytest.mark.parametrize(("kind", "field"), [("task", "title"), ("conclusion", "content")])

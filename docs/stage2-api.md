@@ -48,6 +48,8 @@
 
 会议列表与详情的 `has_minutes` 在已有保存纪要或正在生成时为 true。首次建会且未发起生成时为 false，此时可直接展示生成入口。
 
+修改会议标题、日期或时间时，若已保存纪要的系统抬头随之改变，服务端同步递增 `revision_no` 并记录审计。旧版本保存返回 409/40901，自写摘要未发生变化时保留原版本。
+
 修改会议日期后，`MinutesOut.date_change_warnings` 返回需核对的相对期限。每条含行动项编号、正文、原时间表达式、卡片上保存的截止时间和按新会议日期计算的建议时间。同一周内改期时，按星期推算的建议时间可能与原值一致。绝对日期和未明确的期限跳过。卡片继续显示原截止时间。编辑并保存对应条目可消除该条提醒，成功重生成纪要或调用清除接口可消除全部提醒。
 
 ### 后台任务与长会议
@@ -75,7 +77,7 @@
 | POST /speech/jobs/{job_id}:transcribe | 无请求体，可选查询参数 background | BackgroundTaskOut 或 SpeechOut，重试失败或租约过期的任务 |
 | POST /meetings/{meeting_id}/audio/{job_id}:confirm | SpeechConfirm | DocumentOut，新生效版本 |
 
-默认限制为 100 MiB、3600 秒，整次录音转写默认最多等待 600 秒，界面读取 capabilities 的实际值。允许 mp3、wav、m4a、ogg、flac、aac、webm。上传端能取得时长时传秒数，可包含小数。服务端核对七种格式的容器文件头，对 WAV 还校验帧数、实际数据及采样率并计算时长。损坏或伪装的录音在转写前返回 422/42200。有效音频只需上传一次，上传后的云端错误带 `data.job_id`。播放时使用返回的 MIME 类型和 `Content-Range`。同编号、同会议、同文件名及内容重发可查询同一任务。
+默认限制为 100 MiB、3600 秒，整次录音转写默认最多等待 600 秒，界面读取 capabilities 的实际值。允许 mp3、wav、m4a、ogg、flac、aac、webm。上传端能取得时长时传秒数，可包含小数。服务端核对七种格式的容器文件头，对 WAV 还校验帧数、实际数据及采样率并计算时长。损坏或伪装的录音在转写前返回 422/42200。服务端在保存音频前检查转写配置，缺少配置返回 503/50301。音频已保存后的上游授权失败返回 503/50301，限流返回 429/42901，这些错误带 `data.job_id` 可用于重试。播放时使用返回的 MIME 类型和 `Content-Range`。同编号、同会议、同文件名及内容重发可查询同一任务。
 
 任务从 `uploaded` 进入 `transcribing`，成功进入 `pending_review`，失败进入 `failed`。轮次按毫秒给出起止时间，不能取得的时间或说话人为 null。声学 ID 0 对应“说话人 1”，相邻同人的句子合并成一个轮次。双声道等导致分离失败时自动关闭分离重试一次，共用原超时预算。同步百炼模型使用带 format 的请求，openai_compatible 使用 audio/transcriptions。默认 mock 可离线测试，云端模型默认为 qwen-audio-3.1-asr-flash-filetrans。[百炼临时上传](https://help.aliyun.com/zh/model-studio/get-temporary-file-url) · [录音转写协议](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)
 
@@ -131,7 +133,7 @@
 
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
-确认仅提交这次编辑的行，带上列表返回的两个版本。assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。人工确认允许同名项目，名称会去除首尾空格。不同键即使名称相同或仅大小写不同也分别建项，与已有项目重名时也按新项目处理。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
+确认仅提交这次编辑的行，带上列表返回的两个版本。assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。新建、重命名及归属确认均在同一写事务中校验项目名，按去除首尾空白后的 Unicode casefold 比较。与有效项目重名或同批不同草稿键重名时整批返回 409/40905。项目删除后释放名称和草稿键，使用新请求编号与最新版本，可沿用原键及名称重新建项。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
 
 ```json
 {
@@ -180,7 +182,7 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 | 409 / 40901 | 纪要、项目任务或项目结论编辑版本冲突，保留草稿并刷新 revision_no |
 | 409 / 40902 | 有效生成或转写租约占用，稍后查询 |
 | 409 / 40903 | 获取最新纪要与归属版本再提交；已直接入账的事项在归属页面修改 |
-| 409 / 40905 | 先确认最新录音校对稿 |
+| 409 / 40905 | 生成纪要前须确认最新录音校对稿。新建、重命名项目或确认归属时表示项目重名，请更换名称或归入已有项目 |
 | 409 / 40906 | 同一请求编号参数不同，新的操作使用新编号 |
 | 409 / 40908 | 已有纪要或原文已更改，提示用户决定是否覆盖 |
 | 413 / 41300 | 文件、时长、字符数或模型输入超过上限 |
@@ -189,7 +191,7 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 | 422 / 42210 | 原文、摘要或条目为空 |
 | 422 / 42212 | T1 手工出处校验失败 |
 | 422 / 42213 | 段号、条目、候选目标或具体变更字段无效 |
-| 429 / 42901 | 模型限流，稍后重试 |
+| 429 / 42901 | 分析模型或语音转写限流，稍后重试 |
 | 502 / 50201 | 模型输出经一次修复仍不合法 |
 | 502 / 50202 | 录音转写失败，使用返回的 job_id 查询或重试 |
 | 503 / 50301 | 服务或配置不可用 |

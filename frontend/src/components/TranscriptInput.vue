@@ -27,22 +27,27 @@ async function switchMode(mode: TranscriptForm['mode']) {
 const root = ref<HTMLElement>()
 const fileInput = ref<HTMLInputElement>()
 // 丢弃文档草稿后，同一个文件也可以再次触发选择。
-watch(() => form.value.file, file => { if (!file && fileInput.value) fileInput.value.value = '' })
+watch([() => form.value.file, () => props.error], ([file, error]) => {
+  if (fileInput.value && (!file || error)) fileInput.value.value = ''
+})
 async function focusInput() {
   await nextTick()
   root.value?.querySelector<HTMLElement>(form.value.mode === 'text' ? 'textarea' : 'input[type=file]')?.focus()
 }
 defineExpose({ focusInput })
 async function selectFile(event: Event) {
-  const file = (event.target as HTMLInputElement).files?.[0] ?? null
+  const input = event.target as HTMLInputElement, file = input.files?.[0] ?? null
   emit('clear')
   Object.assign(form.value, { file, fileText: '', fileError: '', reading: Boolean(file) })
   if (!file) return
   try {
     const text = await readTranscriptFile(file, parseDocument, limits?.value?.max_doc_upload_mb)
-    if (form.value.file === file) form.value.fileText = text
+    if (form.value.file !== file) return
+    form.value.fileText = text
+    if (overflow.value) input.value = ''
   } catch (cause) {
     if (form.value.file === file) {
+      input.value = ''
       form.value.fileError = cause instanceof ApiError && cause.code === 42200 ? cause.message : errorText(cause)
     }
   } finally {

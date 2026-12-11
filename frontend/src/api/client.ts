@@ -37,7 +37,7 @@ http.interceptors.response.use(response => response, async (cause: unknown) => {
 export async function request<T>(config: AxiosRequestConfig): Promise<T> {
   const response = await http.request<ApiResponse<T>>(config)
   const body = response.data
-  if (body.code !== 0) throw envelopeError(response.status, body, '接口响应异常')
+  if (body.code !== 0) throw envelopeError(response.status, body, '操作未完成，请稍后重试')
   return body.data
 }
 
@@ -60,6 +60,11 @@ export async function postAudio(url: string, data: unknown) {
 export async function download(url: string, format: string) {
   const response = await http.get<Blob>(url, { params: { format }, responseType: 'blob' })
   return { blob: response.data, disposition: String(response.headers['content-disposition'] ?? '') }
+}
+
+export function projectNameErrorText(cause: unknown) {
+  return cause instanceof ApiError && cause.code === 40905
+    ? '已有同名项目，请修改名称或归入已有项目。' : errorText(cause)
 }
 
 export function errorText(cause: unknown): string {

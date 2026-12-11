@@ -710,6 +710,32 @@ def test_speech_summary_keeps_conflict_quantities_and_clean_sentence_endings():
     assert all(side in model.speech_summary(result) for side in (conflict.side_a, conflict.side_b))
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_corrupt_tts_cache_is_evicted_and_synthesized_once(client, config, decision_topic, monkeypatch, recover):
+    answer = data(client.post(decision_topic + "/decisions", json=question()))
+    url, body = API + "/speech/tts", {"decision_answer_id": answer["id"]}
+    audio = client.post(url, json=body).content
+    path, = (config.storage_dir / "tts_cache").glob("*.wav")
+    broken = b"RIFF" + bytes(4) + b"WAVE"
+    path.write_bytes(broken if recover else b"bad header")
+    calls = []
+
+    def synthesize(cfg, text, voice, fmt, destination):
+        calls.append(destination)
+        assert not path.exists()
+        destination.write_bytes(audio if recover else broken)
+
+    monkeypatch.setattr(answer_speech, "synthesize", synthesize)
+    response = client.post(url, json=body)
+    if recover:
+        assert response.status_code == 200 and response.content == audio
+        assert client.post(url, json=body).content == path.read_bytes() == audio
+    else:
+        err(response, 502, 50203)
+        assert not path.exists()
+    assert len(calls) == 1 and not calls[0].exists()
+
+
 def test_wav_repair_handles_extra_chunks_and_valid_trailing_metadata(tmp_path):
     import struct
 

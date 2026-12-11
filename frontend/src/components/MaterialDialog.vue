@@ -116,15 +116,16 @@ async function switchMode(next: Mode) {
 }
 function pick(event: Event) {
   const input = event.target as HTMLInputElement
+  const f = input.files?.[0]
+  // 文件名由表单展示。清空选择器，上传失败后也能重选同一路径。
+  input.value = ''
   file.value = undefined
   error.value = ''
-  const f = input.files?.[0]
   if (!f) return
   try {
     validateDocument(f, limit.value)
     file.value = f
   } catch (e) {
-    input.value = ''
     error.value = topicError(e)
   }
 }

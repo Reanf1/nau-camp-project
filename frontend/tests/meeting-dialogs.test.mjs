@@ -969,3 +969,125 @@ test('归属提交已成功时，后续项目刷新失败仍可离开', async ()
     assert.match(s.error, /归属已保存，列表刷新失败/)
   }, { meetingId: 2 })
 })
+
+test('队列导航取消时保留抽屉，成功到达或已经位于目标页时关闭', async () => {
+  await render('TaskQueue', async (name, s) => {
+    if (name !== 'TaskQueue') return
+    s.open = true
+    const allow = s.router.beforeEach(() => false)
+    const task = ticket('minutes_generate')
+    await s.visit(task)
+    assert.equal(s.open, true)
+    allow()
+    await s.visit(task)
+    assert.equal(s.open, false); assert.equal(s.router.currentRoute.value.path, '/meetings/2')
+    s.open = true
+    await s.visit(task)
+    assert.equal(s.open, false)
+  })
+})
+
+test('逐字稿读取失败和录音校验失败均清空选择器，可重选同名文件', async () => {
+  const modelValue = { mode: 'file', file: null, text: '', fileError: '', fileText: '', reading: false }
+  await render('TranscriptInput', async (name, s) => {
+    if (name !== 'TranscriptInput') return
+    const input = { value: '巡检.txt', files: [new File([Uint8Array.of(255)], '巡检.txt')] }
+    await s.selectFile({ target: input }); assert.equal(input.value, ''); assert.match(s.form.fileError, /UTF-8/)
+    input.files = [new File(['完成检查'], '巡检.txt')]
+    await s.selectFile({ target: input }); assert.equal(s.form.fileText, '完成检查'); assert.equal(s.form.fileError, '')
+  }, { modelValue })
+  await render('AudioFileInput', async (name, s) => {
+    if (name !== 'AudioFileInput') return
+    const input = { value: '巡检.mp3', files: [new File([], '巡检.mp3')] }
+    await s.select({ target: input }); assert.equal(input.value, ''); assert.match(s.error, /文件为空/)
+    input.value = '巡检.mp3'; s.fileInput = input
+    s.resetFileInput(); assert.equal(input.value, '')
+  })
+})
+
+test('录音校对保存后回读失败，保留新版正文，只显示一次确认结果', async () => {
+  globalThis.window = { clearTimeout }
+  const job = { id: 9, raw_text: '设备交付。', raw_segments_json: [], status: 'pending_review' }
+  respond = ({ url }) => url.endsWith(':confirm') ? { code: 0, data: { ...originalDoc, raw_text: job.raw_text } } : { code: 50301 }
+  try {
+    const html = await render('AudioProofreadPanel', async (name, s) => {
+      if (name !== 'AudioProofreadPanel') return
+      s.sync(job); s.loading = false
+      assert.equal(await s.confirm(), true); assert.equal(s.message, '')
+      assert.equal(s.job.confirmed_document_id, originalDoc.id)
+    }, { meetingId: 2 })
+    assert.equal(html.match(/role="alert"/g)?.length, 1)
+    assert.equal(html.match(/校对稿已保存为原文第 1 版/g)?.length, 1)
+  } finally { delete globalThis.window }
+})
+
+test('编辑主题或分钟时间后按回读版本保存草稿，发现并发修改时保留原基准', async () => {
+  const base = { id: 4, status: 'saved', revision_no: 5, summary: '会议主题：例会\n会议时间：2026-12-03 09:00\n初稿',
+    summary_source_refs: [], conclusions: [], action_items: [], pending_items: [] }
+  for (const [change, concurrent, offline] of [[{ title: '交接会' }, false], [{ meeting_hour: '10:37' }, false],
+    [{ title: '交接会' }, true], [{ meeting_hour: '10:56' }, false, true]]) {
+    const meeting = { ...textMeeting, ...change }
+    const fresh = { ...base, revision_no: concurrent ? 7 : 6,
+      summary: '会议主题：' + meeting.title + '\n会议时间：' + meeting.meeting_date + ' ' + meeting.meeting_hour + '\n初稿' }
+    let patch, reads = 0
+    respond = ({ method, data }) => {
+      if (method === 'get' && ++reads === 1 && offline) return { code: 50301 }
+      if (method === 'patch') patch = JSON.parse(data)
+      return { code: 0, data: fresh }
+    }
+    await render('MeetingWorkbenchView', async (name, s) => {
+      if (name !== 'MeetingWorkbenchView') return
+      s.loading = false; s.meeting = textMeeting; s.acceptMinutes({ ...base })
+      s.draft.summary += '，保留这次编辑'
+      await s.meetingSaved(meeting)
+      assert.ok(s.draft.summary.endsWith('，保留这次编辑'))
+      if (offline) assert.match(s.error, /暂时无法刷新纪要/)
+      if (concurrent) { assert.equal(s.minutes.revision_no, 5); assert.equal(s.errorCode, 40901) }
+      else {
+        assert.equal(await s.save(), true)
+        assert.deepEqual(patch, { revision_no: 6, summary: fresh.summary + '，保留这次编辑' })
+      }
+    })
+  }
+})
+
+test('项目新建和改名在提交时遇到重名只提示一次，录音校对提示仍按会议场景显示', async () => {
+  const { errorText, projectNameErrorText, ApiError } = await vite.ssrLoadModule('/src/api/client.ts')
+  const conflict = new ApiError(409, 40905, '操作冲突')
+  assert.match(projectNameErrorText(conflict), /同名项目/)
+  assert.match(errorText(conflict), /录音校对/)
+  respond = () => ({ code: 40905, message: '项目重名' })
+  for (const project of [undefined, { id: 5, name: '原排期' }]) {
+    const html = await render('ProjectEditDialog', async (name, s) => {
+      if (name !== 'ProjectEditDialog') return
+      s.name = '夜班排期'
+      assert.equal(await s.save(), false)
+    }, { projects: [], project })
+    assert.equal(html.match(/role="alert"/g)?.length, 1)
+    assert.match(html, /已有同名项目/)
+    assert.doesNotMatch(html, /录音校对|40905/)
+  }
+})
+
+test('保存后离开遇到处理中会提示，连续定位失败仅响应最后一次后退恢复', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  await render('MeetingWorkbenchView', async (name, s) => {
+    if (name !== 'MeetingWorkbenchView') return
+    s.operation = 'save'; s.loading = false
+    const result = s.saveBeforeLeave()
+    assert.match(decision.value.title, /正在处理/); answer('accept')
+    assert.equal(await result, false)
+    s.operation = ''
+    const events = new EventTarget(), signals = []
+    window.history = { state: { current: '/projects/7' } }
+    window.addEventListener = (type, fn, options) => {
+      signals.push(options.signal)
+      events.addEventListener(type, fn, options)
+    }
+    s.revealFailedTab('projects')
+    s.revealFailedTab('minutes')
+    assert.equal(signals[0].aborted, true); assert.equal(signals[1].aborted, false)
+    events.dispatchEvent(new Event('popstate')); await nextTick()
+    assert.equal(s.tab, 'minutes')
+  }, {}, '/meetings/2')
+})

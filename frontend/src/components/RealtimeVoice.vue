@@ -6,6 +6,7 @@ import type { ClientVoiceEvent, DecisionAnswerOut, ServerVoiceEvent, TurnMode } 
 import { canAnalyze, capabilitiesKey, topicError } from '../utils/topic'
 import { useDraftGuard } from '../utils/draftGuard'
 import { pcmBase64, quietFrame, VoicePlayback } from '../utils/voiceAudio'
+import { safeSessionGet, safeSessionSet, safeSessionRemove } from '../utils/storage'
 import { useVoiceInput } from '../utils/voiceInput'
 import AppSelect from './AppSelect.vue'
 
@@ -20,20 +21,24 @@ const mode = ref<TurnMode>('server_vad'),
   typed = ref(''),
   error = ref(''),
   micHint = ref('')
-const captions = ref<{ role: string; text: string }[]>([]),
+type Caption = { id: number; role: string; text: string }
+const captions = ref<Caption[]>([]),
   events = ref<string[]>([]),
   speaking = ref(false)
 const configuring = ref(false), audioStarted = ref(false)
 const textKey = 'realtime-draft:' + props.topicId,
   savedText = ref('')
 onMounted(() => {
-  savedText.value = typed.value = sessionStorage.getItem(textKey) ?? ''
+  savedText.value = typed.value = safeSessionGet(textKey) ?? ''
 })
 useDraftGuard(
   computed(() => typed.value !== savedText.value),
   computed(() => false),
   async () => {
-    sessionStorage.setItem(textKey, typed.value)
+    if (!safeSessionSet(textKey, typed.value)) {
+      error.value = '浏览器未能保存文字草稿，请复制文字或继续编辑。'
+      return false
+    }
     savedText.value = typed.value
     return true
   }
@@ -51,8 +56,9 @@ const micAvailable = computed(() => typeof navigator !== 'undefined' && !!naviga
 let socket: WebSocket | undefined, context: AudioContext | undefined, playback: VoicePlayback | undefined
 let interval: ReturnType<typeof setInterval> | undefined,
   response = '',
-  captionIndex = -1,
+  nextCaptionId = 0,
   interrupted = false
+let assistantCaption: Caption | undefined
 const cutItems = new Set<string>()
 let activeTool: { call_id: string; request_id: string } | undefined
 const microphone = useVoiceInput({
@@ -73,13 +79,12 @@ function log(text: string) {
   if (events.value.at(-1) !== text) events.value = [...events.value.slice(-7), text]
 }
 function caption(role: string, text: string) {
-  captions.value = [...captions.value.slice(-15), { role, text }]
-  return captions.value.length - 1
+  captions.value = [...captions.value.slice(-15), { id: ++nextCaptionId, role, text }]
+  return captions.value[captions.value.length - 1]
 }
 function send(event: ClientVoiceEvent) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false
-  socket.send(JSON.stringify(event))
-  return true
+  try { socket.send(JSON.stringify(event)); return true } catch { return false }
 }
 function configure() {
   if (!ready.value || settingsLocked.value) return
@@ -101,11 +106,11 @@ function interrupt(notify = true) {
   interrupted = true
   activeTool = undefined
   response = ''
-  if (captionIndex >= 0)
-    captions.value[captionIndex].text =
+  if (assistantCaption)
+    assistantCaption.text =
       pos.played_text ||
       (pos.played_ms ? '已播放约 ' + (pos.played_ms / 1000).toFixed(1) + ' 秒，随后被打断。' : '已打断')
-  captionIndex = -1
+  assistantCaption = undefined
   if (notify) send({ type: 'interrupt', ...pos })
   status.value = '已打断'
   log('插话打断')
@@ -117,7 +122,7 @@ function tick() {
   if (finished) {
     playback.clear()
     response = ''
-    captionIndex = -1
+    assistantCaption = undefined
     speaking.value = false
     if (status.value === '语音播报中') status.value = '正在倾听'
   }
@@ -158,7 +163,7 @@ function receive(e: ServerVoiceEvent) {
       playback?.clear()
       response = e.response_id
       interrupted = false
-      captionIndex = -1
+      assistantCaption = undefined
       speaking.value = false
       break
     case 'response.audio.delta':
@@ -172,8 +177,8 @@ function receive(e: ServerVoiceEvent) {
         status.value = '语音播报中'
         log('播报回答')
       } else {
-        if (captionIndex < 0) captionIndex = caption('语音助手', '')
-        captions.value[captionIndex].text += e.delta
+        assistantCaption ??= caption('语音助手', '')
+        assistantCaption.text += e.delta
         if (playback) playback.text += e.delta
       }
       break
@@ -229,6 +234,7 @@ function toggleMic() {
   microphone.toggle()
 }
 function disconnect() {
+  ready.value = connected.value = false
   const ws = socket
   if (ws) {
     send({ type: 'close' })
@@ -236,7 +242,6 @@ function disconnect() {
     socket = undefined
     ws.close()
   }
-  ready.value = connected.value = false
   microphone.close()
   configuring.value = audioStarted.value = false
   activeTool = undefined
@@ -247,7 +252,7 @@ function disconnect() {
   context = undefined
   interrupted = false
   response = ''
-  captionIndex = -1
+  assistantCaption = undefined
   cutItems.clear()
   speaking.value = false
   status.value = '未连接'
@@ -298,14 +303,18 @@ function connect() {
 }
 function sendText() {
   const text = typed.value.trim()
-  if (!ready.value || !text) return
+  if (!text) return
   if (speaking.value || activeTool) interrupt()
+  if (!ready.value || !send({ type: 'text', text })) {
+    disconnect()
+    error.value = '实时连接已断开，输入内容已保留，请重连后再发送。'
+    return
+  }
   caption('我', text)
-  send({ type: 'text', text })
   typed.value = savedText.value = ''
-  sessionStorage.removeItem(textKey)
+  safeSessionRemove(textKey)
 }
-defineExpose({ connected, status })
+defineExpose({ connected, status, disconnect })
 onBeforeUnmount(disconnect)
 </script>
 <template>
@@ -348,8 +357,8 @@ onBeforeUnmount(disconnect)
         <input id="voice-text" v-model="typed" />
         <button type="submit" :disabled="!typed.trim()">发送文字</button>
       </form>
-      <div v-if="captions.length" class="topic-scroll voice-captions" aria-label="实时字幕">
-        <p v-for="(c, i) in captions" :key="i">
+      <div class="topic-scroll voice-captions" role="log" aria-live="polite" aria-relevant="additions" aria-label="实时字幕">
+        <p v-for="c in captions" :key="c.id">
           <strong>{{ c.role }}：</strong>{{ c.text }}
         </p>
       </div>

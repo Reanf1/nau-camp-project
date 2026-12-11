@@ -1,13 +1,18 @@
 import { onBeforeUnmount, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
-import { askDraft } from './decisions'
+import { ask, askDraft } from './decisions'
+
+export async function explainBusy() {
+  await ask({ title: '正在处理中', message: '请稍候，处理完成后再试。', accept: '知道了', noticeOnly: true })
+  return false
+}
 
 export function useDraftGuard(dirty: Readonly<Ref<boolean>>, busy: Readonly<Ref<boolean>>, save: () => Promise<boolean>) {
   async function mayLeave() {
     if (!dirty.value) return true
-    if (busy.value) return false
+    if (busy.value) return explainBusy()
     const choice = await askDraft()
-    if (choice === 'accept') return save()
+    if (choice === 'accept') return busy.value ? explainBusy() : save()
     return choice === 'discard'
   }
   onBeforeRouteLeave(mayLeave)

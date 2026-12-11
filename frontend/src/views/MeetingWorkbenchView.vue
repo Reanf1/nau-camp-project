@@ -29,7 +29,7 @@ import { applyRegeneratedSection, draftStatus, regenerateOptions } from '../util
 import { draftChanges } from '../utils/auditChanges'
 import { userErrorText } from '../utils/errorText'
 import { queue, useBackgroundTask } from '../utils/backgroundTasks'
-import { useDraftGuard } from '../utils/draftGuard'
+import { explainBusy, useDraftGuard } from '../utils/draftGuard'
 import { citedMinute, buildSubmission, draftFrom, emptyMessage, firstEmpty, meetingSummary, savedSource, serverTarget, sourceKey, syncSummaryHeaders, toggleSource, type ActiveSource, type MinutesDraft, type Target } from '../utils/minutesDraft'
 import { limitsKey, newTranscript, validatedSource, type TranscriptForm } from '../utils/transcript'
 
@@ -53,7 +53,9 @@ function switchTab(value: keyof typeof tabs) {
 }
 // 浏览器后退会先移动历史指针。校验未通过时，等路由恢复当前记录再更新页签，
 // 避免 replace 把来源项目页的历史记录改写成会议页。
+let pendingReveal: AbortController | undefined
 function revealFailedTab(value: keyof typeof tabs) {
+  pendingReveal?.abort()
   async function reveal() {
     if (!alive) return
     if (tab.value !== value) await switchTab(value)
@@ -62,8 +64,9 @@ function revealFailedTab(value: keyof typeof tabs) {
     else await revealSaveError()
   }
   const current = window.history?.state?.current
-  if (current && current !== route.fullPath) window.addEventListener('popstate', reveal, { once: true })
-  else return reveal()
+  if (!current || current === route.fullPath) return reveal()
+  pendingReveal = new AbortController()
+  window.addEventListener('popstate', reveal, { once: true, signal: pendingReveal.signal })
 }
 const audioOpened = ref(false), audioPanel = ref<InstanceType<typeof AudioProofreadPanel>>()
 async function closeAudio() {
@@ -123,7 +126,7 @@ const docInput = ref<InstanceType<typeof TranscriptInput>>()
 const docAudio = ref<InstanceType<typeof AudioProofreadPanel>>()
 const docEditor = ref(false), docSource = ref(newTranscript()), docError = ref(''), requireConfirm = ref(false)
 let alive = true
-onBeforeUnmount(() => { alive = false })
+onBeforeUnmount(() => { alive = false; pendingReveal?.abort() })
 
 const auditDrawer = ref<InstanceType<typeof AuditDrawer>>()
 const regenerateOpen = ref(false), guidance = ref('')
@@ -281,6 +284,11 @@ function corrected(key: Target) {
 async function save() {
   if (!dirty.value) return true
   if (busy.value || !minutes.value || !draft.value || !submission.value) return false
+  // 上一次改期已落库但回读中断时，先补读版本，再提交当前草稿。
+  if (retryHeaderFor === minutes.value && meeting.value && !(await syncMinutesHeader(minutes.value, meeting.value))) {
+    await revealSaveError()
+    return false
+  }
   const missing = firstEmpty(draft.value)
   if (missing !== undefined) { flagEmpty(missing); await revealSaveError(); return false }
   const { patch, itemKeys } = submission.value
@@ -316,7 +324,7 @@ async function revealSaveError() {
 
 async function reload() {
   if (busy.value || loading.value) return
-  if (hasDraft.value && await ask({ title: '重新载入已保存版本？', message: '载入成功后，将放弃本页草稿并显示服务器版本。', accept: '放弃草稿并重新载入', danger: true }) !== 'accept') return
+  if (hasDraft.value && await ask({ title: '重新载入已保存版本？', message: '载入成功后，将放弃本页草稿并显示最新保存的纪要。', accept: '放弃草稿并重新载入', danger: true }) !== 'accept') return
   if (await load()) docEditor.value = false
 }
 function closeRegenerate() {
@@ -343,7 +351,7 @@ function acceptGenerated(result: Minutes, scope?: RegenerateScope) {
       : patch?.summary !== undefined || patch?.summary_source_refs
     if (keepEdits) {
       errorCode.value = 40901
-      error.value = '生成已完成，服务器另有修改。当前草稿已保留，请核对后重新载入已保存版本。'
+      error.value = '已有其他人保存了新版本。当前草稿已保留，请核对后重新载入已保存版本。'
     } else acceptMinutes(result)
     return
   }
@@ -373,10 +381,12 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
       else { error.value = '纪要已更新，当前编辑已保留，请核对后重新载入。'; errorCode.value = 40901 }
     } else acceptGenerated(result, scope)
     generation.forget(taskId)
-    message.value = scope ? regenerateOptions[scope].success : '纪要已就绪'
     // 生成可能回填参会人，另一个窗口也可能更换原文，分别应用成功的回读结果。
     const failures = await refreshMeetingDocument()
-    if (failures) error.value += '纪要已保存。' + failures
+    if (!error.value) {
+      if (failures) error.value = '纪要已生成，' + failures
+      else message.value = scope ? regenerateOptions[scope].success : '纪要已就绪'
+    }
   } catch (cause) { feedback(cause); if (cause instanceof ApiError && cause.code === 40905 && meeting.value?.latest_speech_job_status) audioOpened.value = true }
   finally { operation.value = '' }
 }
@@ -385,10 +395,10 @@ async function refreshMeetingDocument() {
   const [info, doc] = await Promise.allSettled([getMeeting(id), getLatestDocument(id)])
   const failures = []
   if (info.status === 'fulfilled') meeting.value = info.value
-  else failures.push('会议信息读取失败。' + errorText(info.reason))
+  else failures.push('会议信息')
   if (doc.status === 'fulfilled') latest.value = doc.value
-  else failures.push('最新原文读取失败。' + errorText(doc.reason))
-  return failures.join(' ')
+  else failures.push('最新原文')
+  return failures.length ? '暂时无法刷新' + failures.join('和') + '，请稍后重新载入。' : ''
 }
 
 function editDocument() {
@@ -423,11 +433,11 @@ async function saveDocument() {
     if (minutes.value && saved.value) minutes.value.needs_regenerate = true
     if (meeting.value?.has_minutes && !dirty.value) {
       try { acceptMinutes(await fetchMinutes()) }
-      catch (cause) { error.value = '原文已保存，纪要状态读取失败。' + errorText(cause) }
+      catch { error.value = '原文已保存，暂时无法刷新纪要状态，请稍后重新载入。' }
     }
     if ('speech_job_id' in source) {
       const failures = await refreshMeetingDocument()
-      if (failures) error.value += '原文已保存。' + failures
+      if (failures && !error.value) error.value = '原文已保存，' + failures
     }
     return true
   } catch (cause) {
@@ -451,8 +461,13 @@ async function closeDocument() {
   }
   docEditor.value = false
 }
+const leaveBusy = computed(() => (docBusy.value && (operation.value !== 'generate' || dirty.value)) ||
+  !!allocation.value?.busy || !!infoDialog.value?.busy || !!audioPanel.value?.busy || (loading.value && !!meeting.value))
 async function saveBeforeLeave() {
+  if (leaveBusy.value) return explainBusy()
   if (editInfo.value && infoDialog.value?.dirty && !(await infoDialog.value.save())) return false
+  // 编辑弹窗发出保存事件后，先等新抬头和版本号到达，再提交纪要草稿。
+  if (headerRefresh && !(await headerRefresh)) return false
   if (audioPanel.value?.dirty && !(await audioPanel.value.save())) return false
   if (allocation.value?.dirty && !(await allocation.value.save())) {
     await revealFailedTab('projects')
@@ -465,7 +480,7 @@ async function saveBeforeLeave() {
   }
   return true
 }
-useDraftGuard(hasDraft, computed(() => (docBusy.value && operation.value !== 'generate') || !!allocation.value?.busy || !!infoDialog.value?.busy || !!audioPanel.value?.busy || loading.value && !!meeting.value), saveBeforeLeave)
+useDraftGuard(hasDraft, leaveBusy, saveBeforeLeave)
 
 function resetLink(key?: Target) {
   if (key !== undefined && key !== target.value && key !== pendingKey && key !== active.value?.target) return
@@ -496,24 +511,44 @@ function pick(source: Source) {
   if (index < 0) index = refs.push(source) - 1
   void show({ target: key, index, source: refs[index] })
 }
-async function meetingSaved(value: Meeting) {
-  const previous = meeting.value
-  if (previous && minutes.value?.status === 'saved' && (previous.title !== value.title || meetingTime(previous) !== meetingTime(value))) {
-    const before = minutes.value.summary
-    minutes.value.summary = meetingSummary(before, value)
-    if (draft.value) draft.value.summary = syncSummaryHeaders(draft.value.summary, before, minutes.value.summary)
-  }
+let headerRefresh: Promise<boolean> | undefined, retryHeaderFor: Minutes | undefined
+function meetingSaved(value: Meeting) {
+  const previous = meeting.value, base = minutes.value
   meeting.value = value
   editInfo.value = false
-  if (previous?.meeting_date !== value.meeting_date && value.has_minutes && minutes.value) {
-    const copy = minutes.value
-    try {
-      const fresh = await getMinutes(id)
-      if (alive && minutes.value === copy) {
-        if (dirty.value) minutes.value.date_change_warnings = fresh.date_change_warnings
-        else acceptMinutes(fresh)
-      }
-    } catch (cause) { feedback(cause) }
+  if (!previous || !value.has_minutes || !base || (previous.title === value.title && meetingTime(previous) === meetingTime(value))) return
+  return syncMinutesHeader(base, value)
+}
+function syncMinutesHeader(base: Minutes, value: Meeting) {
+  clearFeedback()
+  retryHeaderFor = undefined
+  operation.value = 'meetingInfo'
+  headerRefresh = refreshMinutesHeader(base, value).finally(() => {
+    headerRefresh = undefined
+    operation.value = ''
+  })
+  return headerRefresh
+}
+async function refreshMinutesHeader(base: Minutes, value: Meeting) {
+  try {
+    const fresh = await getMinutes(id)
+    if (!alive || minutes.value !== base) return true
+    if (!dirty.value || !draft.value) { acceptMinutes(fresh, true); return true }
+    // 只有服务端恰好更新了本次会议抬头，才能把仍在编辑的草稿移到新版本。
+    const expected = meetingSummary(base.summary, value)
+    if (fresh.id !== base.id || fresh.summary !== expected ||
+        fresh.revision_no !== base.revision_no + Number(expected !== base.summary)) {
+      feedback(new ApiError(409, 40901, '已有其他人保存了新版本'))
+      return false
+    }
+    draft.value.summary = syncSummaryHeaders(draft.value.summary, base.summary, fresh.summary)
+    Object.assign(base, { revision_no: fresh.revision_no, summary: fresh.summary, updated_at: fresh.updated_at,
+      date_change_warnings: fresh.date_change_warnings })
+    return true
+  } catch {
+    retryHeaderFor = base
+    error.value = '会议信息已保存，暂时无法刷新纪要。请稍后重试。'
+    return false
   }
 }
 async function dismissWarnings() {
@@ -626,8 +661,8 @@ async function exportFile(format: ExportFormat) {
     </div>
     <p v-if="minutes?.needs_regenerate" class="notice amber">原文已改，待重新生成。当前纪要的出处仍指向生成时的原文。</p>
     <p v-if="minutes?.summary_needs_regenerate" class="notice amber">事项已更新，会议摘要尚未同步，可点击「重新生成 ▾ → 重新生成摘要」按需刷新。</p>
-    <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
-    <p v-if="message" class="notice success" role="status">{{ message }}</p>
+    <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error && !message" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
+    <p v-if="message && !error" class="notice success" role="status">{{ message }}</p>
     <div class="work-grid" :class="{ 'with-save-bar': dirty }">
       <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :saved-summary="minutes.summary" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :cited-item="citedItem" :invalid="invalid"
         @show="show" @bind="bind" @reset-link="resetLink" @corrected="corrected" @invalid="flagEmpty" />

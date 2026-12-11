@@ -1,4 +1,5 @@
 import { onScopeDispose, ref, shallowRef } from 'vue'
+import { safeSessionGet, safeSessionSet, safeSessionRemove } from './storage'
 import { ApiError } from '../api/client'
 import { getBackgroundTask } from '../api/stage2'
 import type { BackgroundTaskOut, BackgroundTasksOut, TaskResults } from '../types/stage2'
@@ -26,17 +27,17 @@ export function useBackgroundTask<K extends keyof TaskResults>(kind: K, meetingI
   let disposed = false
   onScopeDispose(() => { disposed = true })
   function pending() {
-    const stored = meetingId && Number(globalThis.sessionStorage?.getItem(storageKey))
+    const stored = meetingId && Number(safeSessionGet(storageKey))
     return stored || queue.value.tasks.find(t => t.meeting_id === meetingId && t.task_type === kind && taskActive(t))?.id
   }
   function forget(id: number) {
-    if (meetingId && globalThis.sessionStorage?.getItem(storageKey) === String(id)) globalThis.sessionStorage.removeItem(storageKey)
+    if (meetingId && safeSessionGet(storageKey) === String(id)) safeSessionRemove(storageKey)
   }
   async function follow(input: number | BackgroundTaskOut): Promise<TaskResults[K] | undefined> {
     const id = typeof input === 'number' ? input : input.id
     currentTask.value = typeof input === 'number' ? undefined : input
     if (typeof input !== 'number') {
-      if (meetingId) globalThis.sessionStorage?.setItem(storageKey, String(id))
+      if (meetingId) safeSessionSet(storageKey, String(id))
       ++queueChange.value
       progress.value = taskProgress(input)
     }

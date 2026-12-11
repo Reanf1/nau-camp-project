@@ -19,7 +19,7 @@ from app.schemas.projects import AllocationsOut
 from . import llm_client, project_ledger as ledger, project_llm, stale_items
 from .background import new_task
 from .meeting_service import audit, meeting_row, minutes_row
-from .project_store import invalid, project_row, refs_with_meetings, remember, replay, stale
+from .project_store import check_project_names, invalid, project_row, refs_with_meetings, remember, replay, stale
 
 
 def current(session, meeting):
@@ -216,20 +216,37 @@ def finish_suggestion(db, config, mid, rid, token, context, attempt):
         return output(session, meeting, fresh_suggestions=fresh)
 
 
-def destination(session, mid, choice, drafts):
-    if choice.decision != "assign_new":
-        return choice.project_id
-    mapping = session.scalar(select(MeetingDraftProject).filter_by(meeting_id=mid, draft_key=choice.draft_key))
-    if mapping:
-        return mapping.project_id
-    draft = drafts.get(choice.draft_key)
-    if not draft:
-        raise invalid("请提供新建项目的名称及建议编号")
-    project = Project(name=draft.name, description=draft.description)
-    session.add(project)
-    session.flush()
-    session.add(MeetingDraftProject(meeting_id=mid, draft_key=choice.draft_key, project_id=project.id))
-    return project.id
+def live_draft_project(session, mid, key):
+    match = session.execute(select(MeetingDraftProject, Project.deleted).outerjoin(Project).where(
+        MeetingDraftProject.meeting_id == mid, MeetingDraftProject.draft_key == key)).one_or_none()
+    if match:
+        mapping, deleted = match
+        if deleted is False:
+            return mapping.project_id
+        # 兼容旧库中失效的映射。新项目取得 ID 时会一并释放草稿唯一键。
+        session.delete(mapping)
+    return None
+
+
+def destinations(session, mid, choices, drafts):
+    if drafts:
+        reused = [d.name for key, d in drafts.items() if live_draft_project(session, mid, key) is not None]
+        check_project_names(session, [d.name for d in drafts.values()], reused=reused)
+
+    resolved = {}
+    for key in dict.fromkeys(c.draft_key for c in choices if c.decision == "assign_new"):
+        pid = live_draft_project(session, mid, key)
+        if pid is None:
+            draft = drafts.get(key)
+            if not draft:
+                raise invalid("请提供新建项目的名称及建议编号")
+            project = Project(name=draft.name, description=draft.description)
+            session.add(project)
+            session.flush()
+            pid = project.id
+            session.add(MeetingDraftProject(meeting_id=mid, draft_key=key, project_id=pid))
+        resolved[key] = pid
+    return [resolved[c.draft_key] if c.decision == "assign_new" else c.project_id for c in choices]
 
 
 def apply_choice(session, meeting, item, row, choice, project, previous, projects):
@@ -364,7 +381,7 @@ def confirm(db, mid, body):
         drafts = {d.draft_key: d for d in body.new_projects}
         if len(set(ids)) != len(ids) or set(ids) - items.keys() or len(drafts) != len(body.new_projects):
             raise invalid("条目越界或编号重复")
-        destinations = [destination(session, mid, c, drafts) for c in body.allocations]
+        target_ids = destinations(session, mid, body.allocations, drafts)
         events = session.scalars(
             select(ProjectEvent)
             .where(
@@ -375,21 +392,21 @@ def confirm(db, mid, body):
             )
             .order_by(ProjectEvent.id)
         ).all()
-        needed = set(destinations) - {None}
+        needed = set(target_ids) - {None}
         projects = {
             pid: session.get(Project, pid, with_for_update=True, populate_existing=True)
             for pid in sorted(needed | {e.project_id for e in events})
         }
         if any(not projects[pid] or projects[pid].deleted for pid in needed):
             raise invalid("所选项目不存在或已删除")
-        for choice, pid in zip(body.allocations, destinations):
+        for choice, pid in zip(body.allocations, target_ids):
             if pid is not None:
                 if choice.target_task_id is not None:
                     ledger.get_entity(session, projects[pid], "task", choice.target_task_id)
                 if choice.target_conclusion_id is not None:
                     ledger.get_entity(session, projects[pid], "conclusion", choice.target_conclusion_id)
         allocation = entries(session, mid)
-        for choice, pid in zip(body.allocations, destinations):
+        for choice, pid in zip(body.allocations, target_ids):
             iid = choice.minutes_item_id
             row = allocation.get(iid) or MeetingItemAllocation(meeting_id=mid, minutes_item_id=iid)
             previous = [e for e in events if e.source_minutes_item_id == iid]

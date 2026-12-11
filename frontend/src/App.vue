@@ -48,7 +48,7 @@ onMounted(refresh)
   <AppDialog v-if="decision" :title="decision.title" compact @cancel="answer('cancel')">
     <p class="dialog-message">{{ decision.message }}</p>
     <template #actions>
-      <button @click="answer('cancel')">{{ decision.cancel || '取消' }}</button>
+      <button v-if="!decision.noticeOnly" @click="answer('cancel')">{{ decision.cancel || '取消' }}</button>
       <button v-if="decision.discard" @click="answer('discard')">{{ decision.discard }}</button>
       <button :class="decision.danger ? 'danger' : 'primary'" @click="answer('accept')">{{ decision.accept }}</button>
     </template>

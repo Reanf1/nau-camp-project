@@ -23,6 +23,7 @@ const emit = defineEmits<{ confirmed: [document: Document]; status: [status: Spe
 const job = ref<SpeechOut>(), finalText = ref(''), savedUncertain = ref<number[]>([]), names = ref<Record<string, string>>({})
 const applied = ref<Record<string, string>>({}), detected = ref<string[]>([]), player = ref<HTMLAudioElement>(), editor = ref<HTMLTextAreaElement>()
 const error = ref(''), message = ref(''), busy = ref(false), loading = ref(!draftMode), manual = ref(false)
+const audioInput = ref<InstanceType<typeof AudioFileInput>>()
 const file = ref<File | null>(null), duration = ref<number>(), requestId = ref(''), reading = ref(false)
 let timer: number | undefined, alive = true
 onBeforeUnmount(() => { alive = false; window.clearTimeout(timer); clearSegment() })
@@ -125,6 +126,7 @@ async function transcribe() {
       await followTask(result)
     }
   } catch (cause) {
+    audioInput.value?.resetFileInput()
     const data = cause instanceof ApiError ? cause.data : null
     if (data && typeof data === 'object' && 'job_id' in data && typeof data.job_id === 'number') {
       // 即使读取任务详情失败，重试仍沿用已上传的录音。
@@ -201,7 +203,7 @@ function removeSpeaker(label: string) {
 function replaceNames() {
   const map = Object.fromEntries(Object.entries(names.value).filter(([, name]) => name.trim()).map(([label, name]) => [label, name.trim()]))
   if (Object.entries(map).some(([label, name]) => label !== name && Object.hasOwn(names.value, name))) {
-    error.value = '请填写真实姓名，避免与其他说话人标签混淆。'
+    error.value = '请填写真实姓名，避免与其他识别出的说话人混淆。'
     return
   }
   error.value = ''
@@ -243,9 +245,14 @@ async function confirm() {
     emit('confirmed', doc)
     // 父组件更新可能尚未传播；存疑标记必须从刚返回的原文恢复。
     const confirmed = { ...job.value, confirmed_document_id: doc.id, final_text: doc.raw_text, status: 'confirmed' as const, speaker_map_json: body.speaker_map }
-    try { sync(await getJob(job.value.id), doc) }
-    catch { sync(confirmed, doc); error.value = '校对稿已保存，暂时无法读取转写任务的最新状态。' }
-    message.value = '校对稿已保存为原文第 ' + doc.version + ' 版，可进入会议纪要生成摘要。'
+    const saved = '校对稿已保存为原文第 ' + doc.version + ' 版'
+    try {
+      sync(await getJob(job.value.id), doc)
+      message.value = saved + '，可进入会议纪要生成摘要。'
+    } catch {
+      sync(confirmed, doc)
+      error.value = saved + '，但暂时无法刷新最新状态，请稍后重新查看。'
+    }
     return true
   } catch (cause) { error.value = errorText(cause); return false }
   finally { busy.value = false }
@@ -258,10 +265,10 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
   <section :class="draftMode ? 'audio-draft' : 'editor-section'">
     <p v-if="historical" class="notice amber">这是该任务对应的历史录音，可在此回听及查看原文。</p>
     <p v-if="job && !draftMode" class="tag">{{ speechLabels[job.status] }}</p>
-    <p v-if="message" role="status" class="notice success">{{ message }}</p>
+    <p v-if="message && !error" role="status" class="notice success">{{ message }}</p>
     <p v-if="loading" class="meta">正在读取录音…</p>
     <fieldset :disabled="busy || loading || tracking">
-      <AudioFileInput v-if="draftMode || (!loading && !job)" @select="select" @reading="reading = $event" />
+      <AudioFileInput ref="audioInput" v-if="draftMode || (!loading && !job)" @select="select" @reading="reading = $event" />
       <ProgressBar v-if="uploading || tracking || waiting" :label="uploading ? (retryId ? '正在提交转写' : '正在上传录音') : '录音转写 · ' + (tracker.progress.value || '等待转写')" :task="tracker.currentTask.value" />
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>
       <button v-if="!tracking && !job && (retryId || file) && (!draftMode || error)" :disabled="reading" @click="transcribe">

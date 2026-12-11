@@ -146,7 +146,12 @@ def cached(db, cfg, body):
             path = root / f"{digest}.{ext}"
             if path.is_file():
                 if ext == "wav":
-                    repair_wav(path, published=True)
+                    try:
+                        repair_wav(path, published=True)
+                    except AppError:
+                        # 文件本身就是缓存记录。持锁清理损坏的文件，再走一次正常合成。
+                        path.unlink(missing_ok=True)
+                        continue
                 return path, mime
         root.mkdir(parents=True, exist_ok=True)
         tmp = root / f"{digest}.{uuid4().hex}.tmp"

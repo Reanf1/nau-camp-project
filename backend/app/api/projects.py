@@ -84,6 +84,7 @@ def confirm_audio(request: Request, meeting_id: int, job_id: int, body: SpeechCo
 @router.post("/projects", response_model=Envelope[ProjectOut])
 def create_project(request: Request, body: ProjectCreate):
     with request.app.state.db.write() as session:
+        project_store.check_project_names(session, [body.name])
         project = Project(**body.model_dump())
         session.add(project)
         session.flush()
@@ -106,6 +107,8 @@ def project(request: Request, project_id: int):
 @router.patch("/projects/{project_id}", response_model=Envelope[ProjectOut])
 def edit_project(request: Request, project_id: int, body: ProjectEdit):
     with request.app.state.db.write() as session:
+        if body.name is not None:
+            project_store.check_project_names(session, [body.name], exclude_id=project_id)
         project = project_store.project_row(session, project_id, lock=True)
         for k, v in body.model_dump(exclude_unset=True).items():
             setattr(project, k, v)
@@ -115,11 +118,7 @@ def edit_project(request: Request, project_id: int, body: ProjectEdit):
 
 @router.delete("/projects/{project_id}", response_model=Envelope[ProjectOut])
 def delete_project(request: Request, project_id: int):
-    with request.app.state.db.write() as session:
-        project = project_store.project_row(session, project_id, lock=True)
-        project_store.soft_delete(session, project)
-        session.flush()
-        return ok(ProjectOut.model_validate(project))
+    return ok(project_store.soft_delete(request.app.state.db, project_id))
 
 
 def entities(request, pid, kind):

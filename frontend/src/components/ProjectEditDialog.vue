@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue'
 import { createProject, editProject } from '../api/stage2'
-import { errorText } from '../api/client'
+import { projectNameErrorText } from '../api/client'
 import type { ProjectOut } from '../types/stage2'
 import { projectNameKey } from '../utils/project'
 import AppDialog from './AppDialog.vue'
@@ -28,7 +28,7 @@ async function save() {
       emit('saved', Object.keys(changes).length ? await editProject(props.project.id, changes) : props.project)
     } else emit('saved', await createProject(body))
     return true
-  } catch (cause) { error.value = errorText(cause); return false }
+  } catch (cause) { error.value = projectNameErrorText(cause); return false }
   finally { busy.value = false }
 }
 defineExpose({ dirty, busy, save })
@@ -39,7 +39,7 @@ defineExpose({ dirty, busy, save })
         :aria-invalid="!!nameError || undefined" :aria-describedby="nameError ? nameErrorId : undefined" @input="error = ''" /></label>
       <p v-if="nameError" :id="nameErrorId" class="field-error" role="alert">{{ nameError }}</p>
       <label>项目说明 <small>选填</small><textarea v-model="description" rows="3" /></label></fieldset>
-    <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+    <p v-if="error && !nameError" class="notice error" role="alert">{{ error }}</p>
     <template #actions><button :disabled="busy" @click="emit('close')">取消</button>
       <button class="primary" :disabled="busy || !name.trim() || !!nameError" @click="save">{{ project ? '保存修改' : '确认创建' }}</button></template>
   </AppDialog>

@@ -94,6 +94,8 @@ def transcribe(config, path, mime):
                 response = request("POST", base + "/services/audio/asr/transcription", headers=headers,
                                    json={"model": model, "input": {"file_urls": ["oss://" + resource]},
                                          "parameters": {"diarization_enabled": diarize, "language_hints": ["zh"]}})
+                if response.status_code in (401, 403, 429):
+                    response.raise_for_status()
                 result = response.json()
                 if response.is_success:
                     task_id = result["output"]["task_id"]
@@ -116,5 +118,11 @@ def transcribe(config, path, mime):
             raise AppError(502, 50202, "百炼录音转写失败")
     except httpx.TimeoutException as exc:
         raise AppError(504, 50401, "转写超时") from exc
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise AppError(503, 50301, "语音转写服务授权不可用") from exc
+        if exc.response.status_code == 429:
+            raise AppError(429, 42901, "语音转写服务限流，请稍后重试") from exc
+        raise AppError(502, 50202, "语音转写服务响应异常") from exc
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise AppError(502, 50202, "语音转写服务响应异常") from exc

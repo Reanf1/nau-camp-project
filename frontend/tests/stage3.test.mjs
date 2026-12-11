@@ -771,7 +771,7 @@ function voiceSocket(t) {
     send(raw) { frames.push(JSON.parse(raw)) }
     close() {}
   })
-  return { frames, packet: e => ws.onmessage({ data: JSON.stringify(e) }) }
+  return { frames, socket: () => ws, packet: e => ws.onmessage({ data: JSON.stringify(e) }) }
 }
 
 test('采集线程跨回调将 48kHz 两声道变为 16kHz 小端单声道，手动发送前冲出尾帧', async t => {
@@ -1097,6 +1097,7 @@ test('提问方式共享卡片并保留组件，发布结果后定位同卡内�
     s.mode = 'question'
   })
   assert.match(html, /向材料提问[\s\S]*文字 \/ 音频提问[\s\S]*实时语音对话[\s\S]*正在倾听/)
+  assert.match(html, /<button[^>]*>结束语音<\/button>/)
   assert.match(html, /class="voice-body"[^>]*display:none/)
   assert.match(html, /analysis-records[^>]*>[\s\S]*查看分析[\s\S]*<article class="decision-result topic-flow"/)
   let scroll
@@ -1118,4 +1119,51 @@ test('统一进度条使用分段实值，模型等待显示估算，核对及�
     assert.match(html, new RegExp('role="progressbar"[^>]*aria-valuenow="' + value + '"'))
     assert.match(html, /已耗时 180 秒/)
   }
+})
+
+test('会话存储拒绝访问时不抛错，损坏或过时草稿只清理自身', async t => {
+  const { safeSessionGet, safeSessionSet, safeSessionRemove, safeSessionJson } = await import('../src/utils/storage.ts')
+  const valid = value => Array.isArray(value)
+  sessionStorage.clear()
+  assert.ok(safeSessionSet('保留', '["夜班排期"]'))
+  for (const raw of ['未写完的草稿', '{"旧格式":true}']) {
+    safeSessionSet('问题', raw)
+    assert.equal(safeSessionJson('问题', valid), null)
+    assert.equal(safeSessionGet('问题'), null)
+  }
+  assert.deepEqual(safeSessionJson('保留', valid), ['夜班排期'])
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new DOMException('禁止访问', 'SecurityError') } })
+  t.after(() => Object.defineProperty(globalThis, 'sessionStorage', previous))
+  assert.equal(safeSessionSet('问题', '草稿'), false)
+  assert.equal(safeSessionJson('问题', valid), null)
+  safeSessionRemove('问题')
+  const { state } = await render('DecisionQuestion', { topicId: 1, count: 3, refresh: async () => {} })
+  state.question = '尚未保存的文字'
+  assert.equal(await state.storeDraft(), false)
+  assert.equal(state.dirty, true)
+})
+
+test('实时连接发送失败保留文字及已存草稿，重连发送成功才追加字幕和清空草稿', async t => {
+  const { frames, packet, socket } = voiceSocket(t)
+  const { state, html } = await render('RealtimeVoice', { topicId: 1, count: 3 })
+  assert.match(html, /role="log" aria-live="polite" aria-relevant="additions"/)
+  for (const failure of ['已关闭', '发送异常']) {
+    state.connect(); packet({ type: 'session.ready' })
+    state.typed = '检查下一班安排'; state.savedText = '检查下一班'
+    sessionStorage.setItem(state.textKey, state.savedText)
+    if (failure === '已关闭') socket().readyState = 3
+    else socket().send = () => { throw new Error('连接已断开') }
+    state.sendText()
+    assert.match(state.error, /输入内容已保留/)
+    assert.deepEqual([state.typed, state.savedText, sessionStorage.getItem(state.textKey), state.ready, state.connected],
+      ['检查下一班安排', '检查下一班', '检查下一班', false, false])
+    assert.equal(state.captions.length, 0)
+  }
+  state.connect(); packet({ type: 'session.ready' }); state.sendText()
+  assert.deepEqual(frames.at(-1), { type: 'text', text: '检查下一班安排' })
+  assert.equal(state.captions.at(-1).text, '检查下一班安排')
+  assert.deepEqual([state.typed, state.savedText, sessionStorage.getItem(state.textKey)], ['', '', null])
+  socket().onclose()
+  assert.equal(state.ready, false)
 })

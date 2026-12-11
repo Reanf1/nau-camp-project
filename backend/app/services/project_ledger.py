@@ -313,8 +313,8 @@ def contribution_query(pid):
 
 
 def fold(state, event, kind):
-    # 孤立的更新只携带本次证据与补丁。不能用当前台账或混有人工字段的整张 after_snapshot 补齐。
-    return {**(state or empty_state(kind, event.source_content or event.target_title)), **event.patch}
+    # 创建事件被撤回后，首个存活更新沿用当时的目标名称。来源事项可能只描述进展。
+    return {**(state or empty_state(kind, event.target_title or event.source_content)), **event.patch}
 
 
 def withdraw(session, project, events):

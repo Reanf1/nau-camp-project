@@ -317,8 +317,8 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
                 "模型返回的归并方案无效", biz_type="minutes_merge", overall_deadline=deadline, progress=False, retry_transport=False,
             )
         except AppError as exc:
-            # 各分窗的抽取已完成，可选归并的格式、容量、限流或超时失败仍能交付原分窗结果。
-            if exc.code not in (50201, 41300, 42901, 50301, 50401):
+            # 分窗已成功；即使上游拒绝可选归并的请求，也能交付各窗已核对的结果。
+            if exc.code not in (41300, 42200, 42901, 50201, 50301, 50401):
                 raise
     # 合并各段有出处的摘要，保留在后段才出现的结论和分工。
     if all(isinstance(result.summary, list) for result in results):

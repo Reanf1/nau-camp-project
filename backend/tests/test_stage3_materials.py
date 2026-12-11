@@ -86,6 +86,7 @@ def test_real_material_files(client, decision_topic, ext, blob, expected):
     ("filename", "blob", "code"),
     [
         ("x.exe", b"x", 41500),
+        *((f"empty.{ext}", b"", 42210) for ext in ("txt", "md", "docx", "xlsx", "pdf")),
         ("x.txt", b"  \n", 42210),
         ("x.md", b"\0", 42214),
         ("x.docx", b"PKpretend", 42214),
@@ -238,6 +239,7 @@ def test_minutes_confirmation_labels_and_metadata_only_sync(client, decision_top
     assert not data(client.patch(material, json={"text": "本地补记", "title": "人工材料标题"}))[
         "source_minutes_outdated"
     ]
+    source_revision = minutes["revision_no"]
     for update, expected, version in [
         ({"meeting_hour": "16:37"}, "2026-11-30 16:37", 3),
         ({"title": "电源复核🌒"}, "电源复核🌒", 4),
@@ -245,11 +247,11 @@ def test_minutes_confirmation_labels_and_metadata_only_sync(client, decision_top
     ]:
         data(client.patch(f"{API}/meetings/{mid}", json=update))
         current = next(m for m in data(client.get(url)) if m["id"] == item["id"])
-        assert (
-            current["source_minutes_outdated"]
-            and current["source_minutes_revision"] == minutes["revision_no"]
-        )
+        assert current["source_minutes_outdated"]
+        assert current["source_minutes_revision"] == source_revision
         synced = data(client.patch(material, json={"sync_from_minutes": True}))
+        source_revision += 1
+        assert synced["source_minutes_revision"] == source_revision
         assert not synced["source_minutes_outdated"] and synced["current_version"] == version
         content = data(client.get(f"{material}/revisions/{version}"))["normalized_text"]
         assert expected in content.splitlines()[:2] and "待确认结论：备用供电方案仍待表决" in content

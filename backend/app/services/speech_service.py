@@ -86,6 +86,7 @@ def upload(db, config, mid, rid, name, blob, duration, queue=None, *, topic_id=N
             if mid is not None:
                 require_unlocked(minutes_row(session, mid))
                 did = session.scalar(select(MeetingDocument.id).where(MeetingDocument.active_meeting_id == mid))
+            asr_client.require_available(config)
             job = SpeechJob(topic_id=topic_id, purpose="topic_question" if topic_id is not None else "meeting_audio", meeting_id=mid, base_document_id=did, request_id=rid, original_name=name,
                             audio_sha256=digest, mime_type=MIMES[ext], file_size=len(blob),
                             provider="mock" if config.asr_mode == "mock" else config.asr_provider)
@@ -141,8 +142,6 @@ def prepare_transcription(session, config, job, queue):
         result = view(job)
         return (new_task(session, "speech_transcribe", "录音转写 · " + job.original_name,
                          mid=job.meeting_id, jid=job.id, result=result) if queue else result), None
-    if queue:
-        asr_client.require_available(config)
     attempt = str(uuid4())
     job.attempt_id, job.status = attempt, "transcribing"
     job.lease_expires_at = datetime.max.replace(microsecond=0) if queue else utcnow() + timedelta(seconds=config.asr_timeout_seconds)
@@ -161,6 +160,7 @@ def transcribe(db, config, jid, queue=None):
                 raise AppError(404, 40401, "录音文件不存在")
             with path.open("rb") as stream:
                 check_audio(stream, path.suffix[1:], path.stat().st_size, config.max_audio_duration_seconds)
+            asr_client.require_available(config)
         prepared = prepare_transcription(session, config, job, queue)
     return execute_transcription(db, config, prepared, queue)
 

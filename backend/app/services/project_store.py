@@ -1,12 +1,12 @@
-"""项目读模型、版本失效、出处及防重。同一项目的写入先锁项目行。"""
+"""项目读模型、版本失效、出处及防重。涉及会议和项目时统一先锁会议。"""
 from hashlib import sha256
 import json
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.errors import AppError
-from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes, MinutesItem
-from app.models.projects import MeetingItemAllocation, MeetingProject, Project, ProjectEvent, ProjectFact, ProjectTask
+from app.models import IdempotencyRecord, Meeting, MeetingDocument, Minutes, MinutesItem, SchemaMigration
+from app.models.projects import MeetingDraftProject, MeetingItemAllocation, MeetingProject, Project, ProjectEvent, ProjectFact, ProjectTask
 from app.schemas.api import ProjectItemSync, ProjectRef
 from app.schemas.projects import ProjectDetail, ProjectOut
 
@@ -24,6 +24,23 @@ def project_row(session, pid, lock=False):
     if not row or row.deleted:
         raise AppError(404, 40401, "项目不存在或已删除")
     return row
+
+
+def check_project_names(session, names, *, exclude_id=None, reused=()):
+    """在同一写事务核对整批名称。已绑定的草稿只复用项目，不参与新建。"""
+    if not names:
+        return
+    # 项目表为空时也需要串行化命名。复用始终存在的迁移行，锁随事务结束释放。
+    if session.get_bind().dialect.name == "mysql":
+        session.execute(select(SchemaMigration.version).filter_by(version="002_phase2_projects")
+                        .with_for_update()).scalar_one()
+    keys = [name.strip().casefold() for name in names]
+    proposed = set(keys) - {name.strip().casefold() for name in reused}
+    query = select(Project.name).where(Project.deleted.is_(False), Project.id != exclude_id)
+    if len(set(keys)) != len(keys) or any(name.strip().casefold() in proposed for name in session.scalars(query)):
+        if exclude_id is not None:
+            project_row(session, exclude_id)  # 已删除或不存在的编辑目标优先返回 404。
+        raise AppError(409, 40905, "已存在同名项目，请更换名称或归入已有项目")
 
 
 def supersede(session, mid, item_ids=None):
@@ -106,15 +123,33 @@ def detail(session, project):
     return ProjectDetail(**ProjectOut.model_validate(project).model_dump(), meetings=meetings, stale_items=stale_items)
 
 
-def soft_delete(session, project):
-    project.deleted = True
-    linked = select(MeetingProject.meeting_id).where(MeetingProject.project_id == project.id)
-    direct = MeetingItemAllocation.project_id == project.id
-    suggested = MeetingItemAllocation.suggestion["project_id"].as_integer() == project.id
-    mids = linked.union(select(MeetingItemAllocation.meeting_id).where(direct | suggested))
-    affected = session.scalars(select(Meeting.id).where(Meeting.id.in_(mids), Meeting.deleted.is_(False))).all()
-    session.execute(update(MeetingItemAllocation).where(direct).values(status="superseded"))
-    session.execute(update(MeetingItemAllocation).where(suggested).values(suggestion=None),
-                    execution_options={"synchronize_session": False})
-    if affected:
-        session.execute(update(Meeting).where(Meeting.id.in_(affected)).values(allocation_revision=Meeting.allocation_revision+1))
+def soft_delete(db, pid):
+    direct = MeetingItemAllocation.project_id == pid
+    suggested = MeetingItemAllocation.suggestion["project_id"].as_integer() == pid
+    affected = select(MeetingProject.meeting_id).where(MeetingProject.project_id == pid).union(
+        select(MeetingItemAllocation.meeting_id).where(direct | suggested),
+        select(MeetingDraftProject.meeting_id).where(MeetingDraftProject.project_id == pid),
+    )
+    while True:
+        with db.write() as session:
+            mids = set(session.scalars(affected))
+            # 与归属确认、移除会议一致：先按主键升序锁会议，再锁项目。
+            if mids:
+                session.execute(select(Meeting.id).where(Meeting.id.in_(mids))
+                                .order_by(Meeting.id).with_for_update()).all()
+            project = project_row(session, pid, lock=True)
+            current = set(session.scalars(affected))
+            if not current <= mids:
+                # 等锁期间有新会议完成关联。释放本轮锁，从会议开始重新按序获取。
+                continue
+            project.deleted = True
+            if current:
+                session.execute(delete(MeetingDraftProject).where(MeetingDraftProject.project_id == pid))
+                allocations = update(MeetingItemAllocation).where(MeetingItemAllocation.meeting_id.in_(current))
+                session.execute(allocations.where(direct).values(status="superseded"))
+                session.execute(allocations.where(suggested).values(suggestion=None),
+                                execution_options={"synchronize_session": False})
+                session.execute(update(Meeting).where(Meeting.id.in_(current), Meeting.deleted.is_(False))
+                                .values(allocation_revision=Meeting.allocation_revision + 1))
+            session.flush()
+            return ProjectOut.model_validate(project)

@@ -134,7 +134,7 @@ def test_truncated_minutes_bisect_then_merge(client, config, monkeypatch, one_sp
     assert (final["content"], ref["segment_index"], ref["quote"]) == (quotes[-1], indices[-1], quotes[-1])
 
 
-@pytest.mark.parametrize("mode", ["merge", "invalid", "reversed", "deadline"])
+@pytest.mark.parametrize("mode", ["merge", "invalid", "reversed", "deadline", "bad_request"])
 def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, mode):
     from types import SimpleNamespace
 
@@ -185,6 +185,9 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
             groups[0] = dict(keep_id=previous["id"], superseded_ids=[final["id"]])
         if mode == "deadline":
             clock[0] += 3
+        if mode == "bad_request":
+            raise openai.BadRequestError("上游拒绝归并请求", response=httpx.Response(
+                400, request=httpx.Request("POST", "https://unit.test")), body={})
         return {"groups": groups}
 
     calls = cloud(monkeypatch, config, respond)
@@ -217,7 +220,7 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
         assert [r["quote"] for r in out["conclusions"][0]["source_refs"]] == decisions[1:]
     else:
         assert records[-1].status == "failed"
-        assert records[-1].error_category == ("50401" if mode == "deadline" else "invalid_output")
+        assert records[-1].error_category == {"deadline": "50401", "bad_request": "42200", "invalid": "invalid_output"}[mode]
         assert [i["content"] for i in out["conclusions"]] == decisions and len(out["action_items"]) == 2
 
 

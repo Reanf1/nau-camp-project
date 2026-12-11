@@ -31,6 +31,7 @@ const source = ref<{
 }>()
 const loading = ref(true),
   error = ref('')
+const materialsStale = ref(false)
 let readingMaterials: Promise<void> | undefined
 function refreshMaterials() {
   if (!readingMaterials) {
@@ -38,6 +39,7 @@ function refreshMaterials() {
     readingMaterials = listMaterials(id).then(list => {
       // 读取期间可能刚保存或归档了材料，保留较新的本地结果。
       if (materials.value === previous) materials.value = list
+      materialsStale.value = false
     }).finally(() => { readingMaterials = undefined })
   }
   return readingMaterials
@@ -60,7 +62,10 @@ async function load() {
   }
 }
 let mounted = false
-function refreshQuietly() { void refreshMaterials().catch(() => {}) }
+async function refreshQuietly() {
+  try { await refreshMaterials() }
+  catch { if (mounted) materialsStale.value = true }
+}
 function refreshWhenVisible() { if (document.visibilityState === 'visible') refreshQuietly() }
 async function storageChanged(event: StorageEvent) {
   if (event.key !== minutesSyncKey) return
@@ -124,14 +129,20 @@ function read(m: MaterialOut) {
       </div>
     </header>
     <div class="topic-grid">
-      <TopicMaterials :topic-id="id" :materials="materials" :refresh="refresh" @update="update" @view="read" />
+      <div>
+        <p v-if="materialsStale" class="notice amber" role="status">暂时无法刷新材料，当前显示上次读取的内容。 <button @click="refreshQuietly">重试</button></p>
+        <TopicMaterials :topic-id="id" :materials="materials" :refresh="refresh" @update="update" @view="read" />
+      </div>
       <div class="panel-stack">
         <section class="paper editor-section topic-flow">
           <h2>向材料提问</h2>
           <div class="work-tabs question-tabs" aria-label="提问方式">
             <button :aria-pressed="mode === 'question'" @click="mode = 'question'">文字 / 音频提问</button>
             <button :aria-pressed="mode === 'voice'" @click="mode = 'voice'">实时语音对话</button>
-            <span v-if="voice?.connected && mode === 'question'" class="tag" role="status">{{ voice.status }}</span>
+            <template v-if="voice?.connected && mode === 'question'">
+              <span class="tag" role="status">{{ voice.status }}</span>
+              <button type="button" @click="voice.disconnect()">结束语音</button>
+            </template>
             <span v-if="mode === 'voice' && questionPanel?.recording" class="tag" role="status">提问录音中</span>
           </div>
           <DecisionQuestion v-show="mode === 'question'" ref="questionPanel" :topic-id="id" :count="materials.length" :refresh="refresh" @answer="showAnswer" />

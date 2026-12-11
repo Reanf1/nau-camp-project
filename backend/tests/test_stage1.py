@@ -92,20 +92,25 @@ def test_metadata_edit_audit_and_participant_extraction(client):
     after = data(client.patch(url, json={"title":"  校内活动  ", "meeting_date":"2027-01-01",
                                          "meeting_hour":"00:00", "participants":["王悦", "王悦"]}))
     assert (after["title"], after["participants"]) == ("校内活动", ["王悦"])
-    log = data(client.get(url+"/audit-logs"))[0]
+    logs = data(client.get(url+"/audit-logs"))
+    log = logs[0]
     assert (log["biz_type"], log["biz_id"], log["action"]) == ("meeting", mid, "update_meeting")
     assert (log["before_json"], log["after_json"]) == (before, after)
-    assert len(data(client.get(url + "/audit-logs"))) == audit_count + 1
+    assert len(logs) == audit_count + 2 and logs[1]["action"] == "update_summary_header"
+    assert logs[1]["biz_type"] == "minutes" and logs[1]["biz_id"] == saved["id"]
     refreshed = data(client.get(url + "/minutes"))
     assert refreshed["summary"].split("\n", 2) == [
         "会议主题：校内活动", "会议时间：2027-01-01 00:00", saved["summary"].split("\n", 2)[2]]
     assert refreshed["summary_source_refs"] == saved["summary_source_refs"]
-    assert refreshed["revision_no"] == saved["revision_no"]
-    # 原本打开的草稿仍可按旧版本号保存。
+    assert refreshed["revision_no"] == saved["revision_no"] + 1 == logs[1]["after_json"]["revision_no"]
+    minutes_url = f"/api/v1/minutes/{saved['id']}"
+    err(client.patch(minutes_url, json={"revision_no": saved["revision_no"], "summary": saved["summary"]}), 409, 40901)
+    assert data(client.get(url + "/minutes")) == refreshed
     custom = "人工摘要\n会议时间：另行通知"
-    data(client.patch(f"/api/v1/minutes/{saved['id']}", json={"revision_no": saved["revision_no"], "summary": custom}))
+    edited = data(client.patch(minutes_url, json={"revision_no": refreshed["revision_no"], "summary": custom}))
     data(client.patch(url, json={"title": "新标题"}))
-    assert data(client.get(url + "/minutes"))["summary"] == custom
+    unchanged = data(client.get(url + "/minutes"))
+    assert unchanged["summary"] == custom and unchanged["revision_no"] == edited["revision_no"]
     for patch in ({"title":" "}, {"meeting_date":None}, {"meeting_hour":"4:00"}, {"participants":None}):
         err(client.patch(url, json=patch), 422, 42200)
     out = data(gen(client, mid, mode="regenerate", confirm_overwrite=True))

@@ -7,6 +7,7 @@ interface Decision {
   accept: string
   discard?: string
   cancel?: string
+  noticeOnly?: boolean
   danger?: boolean
 }
 

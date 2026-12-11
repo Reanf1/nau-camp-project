@@ -203,13 +203,14 @@ def test_scopes_keep_snapshots_flags_history_and_citations(client):
     assert saved["summary_needs_regenerate"]
     data(client.patch(base, json={"title": "预算核查"}))
     current = data(client.get(base + "/minutes"))
+    assert current["revision_no"] == saved["revision_no"] + 1
     assert current["summary_needs_regenerate"] and current["summary"].startswith("会议主题：预算核查\n")
     changed = data(client.post(base + "/documents", json={"raw_text": "议题已经调整。\n" + raw, "confirm_overwrite": True}))
     before = stored_rows(client, saved)
     allocation = data(client.get(base))["allocation_revision"]
 
     summary = data(regenerate(client, mid, "summary"))
-    assert (summary["revision_no"], summary["document_id"]) == (saved["revision_no"] + 1, first["document_id"])
+    assert (summary["revision_no"], summary["document_id"]) == (current["revision_no"] + 1, first["document_id"])
     assert summary["needs_regenerate"] and not summary["summary_needs_regenerate"]
     assert stored_rows(client, saved) == before and data(client.get(base))["allocation_revision"] == allocation
     assert "李航" not in summary["summary"] and "扩音器" not in summary["summary"]

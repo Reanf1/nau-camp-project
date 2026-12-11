@@ -9,6 +9,7 @@ import { newRequestId } from '../utils/requestId'
 import { validateAudio, audioDuration } from '../utils/audio'
 import { useDraftGuard } from '../utils/draftGuard'
 import { useVoiceInput } from '../utils/voiceInput'
+import { safeSessionGet, safeSessionSet, safeSessionRemove, safeSessionJson } from '../utils/storage'
 import { pcmBytesPerSecond, questionWav } from '../utils/wav'
 const props = defineProps<{ topicId: number; count: number; refresh: () => Promise<void> }>()
 const emit = defineEmits<{ answer: [value: DecisionAnswerOut] }>()
@@ -63,29 +64,38 @@ const audioInUse = computed(() => !!capture.value || uploading.value)
 const signature = computed(() => JSON.stringify([question.value, job.value ?? null, filename.value]))
 const dirty = computed(() => audioInUse.value || signature.value !== draftSaved.value)
 const uploadDisabled = computed(() => busy.value || audioInUse.value || !caps?.value?.asr.available)
-function storeDraft() {
-  sessionStorage.setItem(scope, signature.value)
+async function storeDraft() {
+  if (!safeSessionSet(scope, signature.value)) return false
   draftSaved.value = signature.value
-  return Promise.resolve(true)
+  return true
 }
-useDraftGuard(dirty, audioInUse, storeDraft)
+useDraftGuard(dirty, audioInUse, async () => {
+  if (await storeDraft()) return true
+  error.value = '浏览器未能保存问题草稿，请复制文字或继续编辑。'
+  return false
+})
 onBeforeUnmount(() => {
   alive = false
   selection++
   cancelRecording()
 })
 onMounted(() => {
-  const draft = sessionStorage.getItem(scope),
-    task = sessionStorage.getItem(scope + ':request')
+  const draft = safeSessionJson(scope, (v): v is [string, number | null, string] =>
+    Array.isArray(v) && typeof v[0] === 'string' && (v[1] === null || Number.isSafeInteger(v[1])) && typeof v[2] === 'string')
+  const task = safeSessionJson(scope + ':request', (v): v is AskDecision & { submittedDraft?: string } =>
+    !!v && typeof v === 'object' && 'request_id' in v && typeof v.request_id === 'string' && !!v.request_id &&
+    'question_text' in v && typeof v.question_text === 'string' &&
+    (!('speech_job_id' in v) || v.speech_job_id === null || Number.isSafeInteger(v.speech_job_id)) &&
+    (!('submittedDraft' in v) || typeof v.submittedDraft === 'string'))
   if (draft) {
-    const [savedQuestion, savedJob, savedName] = JSON.parse(draft)
+    const [savedQuestion, savedJob, savedName] = draft
     question.value = savedQuestion
     job.value = savedJob ?? undefined
     filename.value = savedName
     draftSaved.value = signature.value
   }
   if (task) {
-    const { submittedDraft, ...request } = JSON.parse(task) as AskDecision & { submittedDraft?: string }
+    const { submittedDraft, ...request } = task
     pending.value = request
     // 只恢复已提交的问题，另存的下一条草稿仍留在输入框。
     void run(true, submittedDraft)
@@ -164,7 +174,7 @@ async function transcribe(f: File, duration?: number) {
   }
 }
 function forgetRequest() {
-  sessionStorage.removeItem(scope + ':request')
+  safeSessionRemove(scope + ':request')
   pending.value = undefined
 }
 async function run(resume = false, restoredDraft?: string) {
@@ -190,7 +200,7 @@ async function run(resume = false, restoredDraft?: string) {
       refreshingMaterials = false
     }
     stale.value = false
-    sessionStorage.setItem(scope + ':request', JSON.stringify({ ...body, submittedDraft }))
+    safeSessionSet(scope + ':request', JSON.stringify({ ...body, submittedDraft }))
     let progress: DecisionProgress | undefined
     if (resume || old?.request_id === body.request_id) {
       try {
@@ -219,8 +229,8 @@ async function run(resume = false, restoredDraft?: string) {
         emit('answer', answer)
         forgetRequest()
         // 只移除本次提交的副本；核对期间可以编辑或另存下一条问题。
-        if (sessionStorage.getItem(scope) === submittedDraft) {
-          sessionStorage.removeItem(scope)
+        if (safeSessionGet(scope) === submittedDraft) {
+          safeSessionRemove(scope)
           draftSaved.value = emptyDraft
         }
         if (signature.value === submittedDraft) {

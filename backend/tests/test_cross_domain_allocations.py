@@ -2,7 +2,7 @@
 
 import pytest
 
-from conftest import BASE, PROJECTS, choice, cloud, data, gen, uid
+from conftest import BASE, PROJECTS, choice, cloud, data, err, gen, uid
 
 
 def minutes(c, title, clock, raw):
@@ -244,8 +244,12 @@ def test_opening_names_ground_separate_drafts_and_grouped_confirm(client, config
             assert sorted(e[field] for e in ledger) == sorted(r["content"] for r in expected if r["target_action"] == action)
 
 
-def test_confirm_distinguishes_draft_keys_even_when_names_match(client):
-    existing = data(client.post(PROJECTS, json={"name": "Atlas"}))["id"]
+def test_unique_names_for_projects_renames_and_drafts(client):
+    existing = data(client.post(PROJECTS, json={"name": " Straße "}))["id"]
+    other = data(client.post(PROJECTS, json={"name": "第二组"}))["id"]
+    err(client.post(PROJECTS, json={"name": " STRASSE "}), 409, 40905)
+    err(client.patch(f"{PROJECTS}/{other}", json={"name": "strasse"}), 409, 40905)
+    assert data(client.patch(f"{PROJECTS}/{existing}", json={"name": "straße"}))["name"] == "straße"
     mid, saved = minutes(client, "分组登记", "2027-05-05T09:00",
                          "任枫：我负责整理测量记录。\n顾朗：会议决定采用双探头记录。")
     task, = saved["action_items"]
@@ -254,10 +258,14 @@ def test_confirm_distinguishes_draft_keys_even_when_names_match(client):
                 allocations=[dict(minutes_item_id=task["id"], decision="assign_new", draft_key="first"),
                              dict(minutes_item_id=conclusion["id"], decision="assign_new", draft_key="second")],
                 new_projects=[dict(draft_key="first", name=" ATLAS "), dict(draft_key="second", name="atlas")])
-    result = data(client.post(f"{BASE}/{mid}/allocations:confirm", json=body))
-    assigned = {r["applied_project_id"] for r in result["allocations"]}
-    assert len(assigned) == 2 and existing not in assigned
-    assert {p["name"] for p in data(client.get(PROJECTS))} == {"Atlas", "ATLAS", "atlas"}
+    url = f"{BASE}/{mid}/allocations"
+    err(client.post(url + ":confirm", json=body), 409, 40905)
+    body["new_projects"][1]["name"] = "STRASSE"
+    err(client.post(url + ":confirm", json=body), 409, 40905)
+    assert data(client.get(url))["allocation_revision"] == 0 and len(data(client.get(PROJECTS))) == 2
+    data(client.delete(f"{PROJECTS}/{existing}"))
+    result = data(client.post(url + ":confirm", json=body))
+    assert len({r["applied_project_id"] for r in result["allocations"]}) == 2
 
 
 def test_measurements_and_negation_are_grounded_without_industry_vocabulary():

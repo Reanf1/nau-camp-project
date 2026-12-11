@@ -72,8 +72,6 @@ def file_text(filename, blob, limit):
     if len(blob) > limit:
         raise AppError(413, 41300, "材料文件超过上传上限")
     if not blob:
-        if fmt in ("docx", "xlsx", "pdf"):
-            raise unreadable()
         raise AppError(422, 42210, "材料没有正文")
     try:
         if fmt in ("txt", "md"):

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ProgressBar from './ProgressBar.vue'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, useRouter } from 'vue-router'
 import { listBackgroundTasks } from '../api/stage2'
 import { errorText } from '../api/client'
 import type { BackgroundTaskOut } from '../types/stage2'
@@ -24,9 +24,14 @@ async function refresh() {
 onMounted(refresh)
 watch([open, queueChange], refresh)
 onBeforeUnmount(() => { ++turn; clearTimeout(timer) })
-function visit(task: BackgroundTaskOut) {
+async function visit(task: BackgroundTaskOut) {
   const to = taskLocation(task)
-  if (to) { open.value = false; void router.push(to) }
+  if (!to) return
+  try {
+    const failure = await router.push(to)
+    // 已在目标页也算到达；用户取消或另一次导航抢先时保持抽屉打开。
+    if (!failure || isNavigationFailure(failure, NavigationFailureType.duplicated)) open.value = false
+  } catch { error.value = '暂时无法打开会议，请重试。' }
 }
 </script>
 <template>

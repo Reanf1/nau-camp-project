@@ -1,23 +1,26 @@
 """真实执行双库迁移。MySQL 使用 pytest 临时数据目录，禁用网络及系统配置。"""
 from hashlib import sha256
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
+from threading import Barrier
 
 from fastapi.testclient import TestClient
 import pymysql
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 
 from app.core.config import Settings
 from app.db.ledger_migration import LEDGER
 from app.db.session import Database, PHASE2, SCHEMA, VERSION
 from app.main import create_app
-from app.models import Base, Meeting, SchemaMigration
-from conftest import API, BASE, PROJECTS, apply, choice, data, project, round_of, uid
+from app.models import Base, Meeting, Project, SchemaMigration
+from app.services import project_ledger
+from conftest import API, BASE, PROJECTS, apply, choice, create, data, err, project, round_of, uid
 
 
 def seed(client):
@@ -26,6 +29,40 @@ def seed(client):
     apply(client, mid, choice(minutes["action_items"][0]["id"], pid, "create_task"),
           choice(minutes["conclusions"][0]["id"], pid, "create_conclusion"))
     return pid, mid, minutes
+
+
+def verify_mysql_project_writes(client):
+    # 项目名尚不存在时，两条连接也只能有一条通过校验并提交。
+    start = Barrier(2)
+    def create_named(name):
+        start.wait(timeout=5)
+        return client.post(PROJECTS, json={"name": name})
+
+    with ThreadPoolExecutor(2) as pool:
+        ok, conflict = sorted(pool.map(create_named, ["Straße", " STRASSE "]), key=lambda r: r.status_code)
+    pid = data(ok)["id"]
+    err(conflict, 409, 40905)
+    mid = create(client, "首次核对。", project_id=pid)["id"]
+    later = create(client, "再次核对。")["id"]
+    db = client.app.state.db
+    with ThreadPoolExecutor(1) as pool:
+        with db.write() as session:
+            session.get(Meeting, mid, with_for_update=True)
+            deletion = pool.submit(client.delete, f"{PROJECTS}/{pid}")
+            # 确认删除事务已在等待会议锁，再让持锁者关联另一场会议，以覆盖重查窗口。
+            waiting = text("""SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID = l.ENGINE_LOCK_ID
+                WHERE l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'meeting'""")
+            deadline = time.monotonic() + 5
+            while not session.scalar(waiting):
+                assert time.monotonic() < deadline, "删除事务未等待会议锁"
+                time.sleep(.01)
+            meeting = session.get(Meeting, later, with_for_update=True)
+            p = session.scalar(select(Project).filter_by(id=pid).with_for_update(nowait=True))
+            project_ledger.link(session, p, meeting, "manual")
+        assert data(deletion.result(timeout=5))["deleted"]
+    with db.read() as session:
+        assert [session.get(Meeting, key).allocation_revision for key in (mid, later)] == [1, 1]
 
 
 def verify_schema(db):
@@ -122,6 +159,7 @@ def test_mysql8_migration_and_restrict_cleanup(tmp_path, prototype):
                     verify_early_projects(client)
                 else:
                     verify_schema(client.app.state.db)
+                    verify_mysql_project_writes(client)
                 # 在 MySQL 上验证 006 的自增、中文 JSON、外键和研判幂等记录。
                 topic=data(client.post(API+"/topics",json={"title":"能源评估"}))
                 url=f"{API}/topics/{topic['id']}"
