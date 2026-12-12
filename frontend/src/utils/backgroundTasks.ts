@@ -3,7 +3,7 @@ import { safeSessionGet, safeSessionSet, safeSessionRemove } from './storage'
 import { ApiError } from '../api/client'
 import { getBackgroundTask } from '../api/stage2'
 import type { BackgroundTaskOut, BackgroundTasksOut, TaskResults } from '../types/stage2'
-import { userErrorText } from './errorText'
+import { taskErrorText, userErrorText } from './errorText'
 
 export const queue = shallowRef<BackgroundTasksOut>({ active_count: 0, tasks: [] })
 export const queueChange = ref(0)
@@ -12,7 +12,7 @@ export const taskActive = (task: BackgroundTaskOut) => task.status === 'queued' 
 export const taskStatus = { queued: '排队中', running: '进行中', succeeded: '已完成', failed: '失败' } as const
 export const taskProgress = (task: BackgroundTaskOut) =>
   userErrorText(task.progress_text, 0, task.progress_total ? '第 ' + task.progress_current + '/' + task.progress_total + ' 段' : taskStatus[task.status])
-export const taskFailure = (task: BackgroundTaskOut) => userErrorText(task.error_message ?? '', 0, '处理失败，请回到原页面重试。')
+export const taskFailure = (task: BackgroundTaskOut) => taskErrorText(task.error_message, '处理失败，请回到原页面重试。')
 
 export function taskLocation(task: BackgroundTaskOut) {
   if (!task.meeting_id) return

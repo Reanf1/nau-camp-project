@@ -204,7 +204,10 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
                 row.summary, row.summary_source_refs = summary, refs
             row.summary_needs_regenerate = scope == "items"
             row.last_generation_error = None
-            row.revision_no += 1
+            if scope == "summary":
+                project_store.advance_minutes_revision(session, row)
+            else:
+                row.revision_no += 1
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
             row.prompt_version = llm_client.PROMPT_VERSION
             clear_lock(row)
@@ -326,6 +329,12 @@ def _update_item(item, edit, grounder, meeting_date, index, has_warning):
     return True
 
 
+def _allocation_source(item):
+    # 核验分数和改期提醒独立于台账，比较归属页可用的实际来源字段。
+    return (item.item_type, item.content, item.status, item.owner, item.owner_status, item.due_date,
+            item.due_date_raw, item.due_date_status, item.due_time_display, item.source_refs)
+
+
 def edit(db, rid, body):
     # 先查稳定的父键，再以与生成流程相同的顺序加锁；防止 MySQL 交叉锁等待。
     with db.read() as session:
@@ -355,7 +364,8 @@ def edit(db, rid, body):
         if len(ids) != len(set(ids)) or any(i not in existing for i in ids):
             raise AppError(422, 42200, "条目编号重复、已删除或不属于本纪要")
         changed_ids = list(body.delete_item_ids)
-        demoted_ids = []
+        superseded_ids = list(body.delete_item_ids)
+        changed_sources = []
         warned_ids = {warning.item_id for warning in current.date_change_warnings}
         ordinals = Counter()
         for item in existing.values():
@@ -367,13 +377,16 @@ def edit(db, rid, body):
             else:
                 item = existing[e.id]
             previous_type = item.item_type
+            source = _allocation_source(item)
             was_confirmed = item.confirmation_source != "unconfirmed"
             if not _update_item(item, e, grounder, meeting.meeting_date, index, e.id in warned_ids):
                 continue
             if e.id is not None:
                 changed_ids.append(e.id)
-                if was_confirmed and item.confirmation_source == "unconfirmed":
-                    demoted_ids.append(e.id)
+                if was_confirmed and (item.confirmation_source == "unconfirmed" or previous_type != item.item_type):
+                    superseded_ids.append(e.id)
+                elif source != _allocation_source(item):
+                    changed_sources.append(e.id)
             if not item.item_type:
                 raise AppError(422, 42200, "新增条目须指定类型")
             if e.id is None or previous_type != item.item_type:
@@ -407,8 +420,7 @@ def edit(db, rid, body):
             date_warnings.clear(session, row.id, changed_ids)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
-        # 正式事项退回待确认后，旧贡献留在台账，交由用户逐条决定保留或撤回。
-        superseded_ids = body.delete_item_ids + demoted_ids
+        # 正式事项退回待确认或改变类型时，保留旧贡献供用户逐条决定保留或撤回。
         if superseded_ids:
             project_store.supersede(session, mid, superseded_ids)
             meeting.allocation_revision += 1
@@ -419,7 +431,7 @@ def edit(db, rid, body):
         if summary_changed:
             row.summary, row.summary_source_refs = summary, refs
         clear_lock(row)
-        row.revision_no += 1
+        project_store.advance_minutes_revision(session, row, changed_sources)
         session.flush()
         after = _view(session, row)
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))

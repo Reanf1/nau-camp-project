@@ -1,61 +1,37 @@
-# logs —— 运行日志
+# 用请求编号排查问题
 
-服务运行时唯一的日志落盘位置，只有两个文件，排查问题从这里入手。
+先记下出错时间、操作和页面返回的 `trace_id`。JSON 响应也会在 `X-Trace-Id` 头返回同一编号。导出文件、录音回听和朗读音频直接返回字节，请看响应头。
 
-| 文件 | 写入方 | 内容 |
-| --- | --- | --- |
-| `backend.log` | 后端 `run.py` 或启动脚本重定向的 `uvicorn app.main:app` | 启动信息、带 `trace_id=` 的请求访问日志、业务异常与完整堆栈 |
-| `frontend.log` | 启动脚本重定向前端 Vite 输出 | Vite 启动信息、编译错误、HMR 输出 |
+| 文件 | 能查到什么 |
+| --- | --- |
+| `logs/backend.log` | 启动与迁移信息，请求方法、路径、状态、耗时、追踪编号以及服务异常 |
+| `logs/frontend.log` | [启动脚本](../scripts/README.md)运行 Vite 时的输出、编译和代理错误 |
 
-服务启动后自动创建并追加写入，无需手工准备。
+启动脚本会创建并追加日志。单独手动运行 Vite 或 Uvicorn 时也请看当前终端。模型调用记录保存在 `llm_call_log`，编辑审计保存在 `audit_log`。台账历史以项目事件为准。
 
-日志统一是 **UTF-8**：后端由 `PYTHONIOENCODING=utf-8` 固化，前端是 Node 默认输出。
-Windows PowerShell 5.1 的 `Get-Content` 默认按 ANSI 解码，看中文会乱码，记得加 `-Encoding utf8`。
+## 按请求查找
 
-所有 HTTP 接口响应头均返回 `X-Trace-Id`：
-- **普通 JSON 接口**：响应头 `X-Trace-Id` 与 JSON 响应体 `trace_id` 返回同一编号；
-- **文件与音频二进制流接口**（如纪要导出 `.docx`/`.xlsx`/`.md`、录音 `Range` 回听、TTS 语音朗读音频）：响应体为原始文件/音频字节，请直接从 HTTP 响应头 `X-Trace-Id` 获取编号。
-
-模型调用明细同步写入数据库 `llm_call_log` 表，编辑审计写入 `audit_log` 表，无论通过 `python backend/run.py` 还是 `./scripts/start.sh` / `scripts\start.bat`（`uvicorn app.main:app`）启动，`logs/backend.log` 均会记录 `trace_id=<编号>` 访问日志行。
-
-## 常用排查命令
+从仓库根目录执行。把示例中的编号换成出错请求的实际值。Web 端一次操作可能触发多次 HTTP 请求，后台任务编号和单次请求的追踪编号需要分开记录。
 
 ### macOS / Linux
 
 ```bash
-# 实时跟踪后端日志
-tail -n 50 -f logs/backend.log
-
-# 按 trace_id（或响应头 X-Trace-Id）串起整次请求
-grep "trace_id=a1b2c3d4e5f6" logs/backend.log
-
-# 只看错误与异常堆栈
-grep -E "ERROR|CRITICAL|Traceback" logs/backend.log
+grep -F 'trace_id=a1b2c3d4e5f6' logs/backend.log
+tail -n 50 logs/backend.log
+tail -n 50 logs/frontend.log
 ```
 
 ### Windows PowerShell
 
 ```powershell
-# 实时跟踪后端日志
-Get-Content .\logs\backend.log -Tail 50 -Wait -Encoding utf8
-
-# 只看错误与异常堆栈
-Select-String -Path .\logs\backend.log -Pattern 'ERROR|CRITICAL|Traceback' -Encoding utf8
-
-# 按接口过滤
-Select-String -Path .\logs\backend.log -Pattern 'GET /api/v1/time' -Encoding utf8
-
-# 按 trace_id 串起一次请求（响应头 X-Trace-Id 即为该值）
-Select-String -Path .\logs\backend.log -Pattern 'trace_id=a1b2c3d4e5f6' -Encoding utf8
-
-# 前端日志（Vite 输出）
-Get-Content .\logs\frontend.log -Tail 80 -Encoding utf8
+Select-String -Path .\logs\backend.log -SimpleMatch 'trace_id=a1b2c3d4e5f6' -Encoding utf8
+Get-Content .\logs\backend.log -Tail 50 -Encoding utf8
+Get-Content .\logs\frontend.log -Tail 50 -Encoding utf8
 ```
 
-## 约定
+## 区分常见错误
 
-- 日志不进版本库：`.gitignore` 忽略 `logs/*.log`，只保留本 README
-- 日志是**追加写**：重启不会清空，需要清空时先停止服务再删文件，下次启动自动重建
-- 不要手工编辑正在写入的日志
-- 排查顺序：先取响应体 `trace_id` 或响应头 `X-Trace-Id`，再结合 `logs/backend.log` 与数据库 `llm_call_log` / `audit_log` 表定位
-- 日志只用于排查，不作为业务数据源；审计信息统一写入数据库 `audit_log` 表
+- 页面打不开，先看前端端口和代理，再检查后端 `/health` 与数据库状态。
+- 录音或生成失败，先看任务队列里的具体错误。转写、文本生成与朗读有各自的模式和配额，参见[配置模板](../backend/.env.example)。
+- 旧页保存收到 409，按页面提示读最新版本。不要靠重复提交旧请求强行覆盖。
+- 保留排查需要的最少信息。日志可能包含文件名、内部路径或业务内容，分享前先脱敏。不要粘贴密钥、配置文件、完整会议内容或用户数据库。运行日志不提交，清理前先停止相关服务。

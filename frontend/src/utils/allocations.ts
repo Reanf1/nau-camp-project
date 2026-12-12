@@ -12,7 +12,7 @@ export interface AllocationDraft {
   targetId?: number
   fields: ItemFields
   base: ItemFields
-  proposed: ItemPayload
+  creation?: ItemPayload
 }
 export const itemKind = (action: WriteAction): ItemKind => action.endsWith('_task') ? 'task' : 'conclusion'
 export const isUpdate = (action: WriteAction) => action === 'update_task' || action === 'update_conclusion'
@@ -62,16 +62,18 @@ export function allocationProjectIssue(
 function initialValues(row: AllocationOut): ItemPayload {
   return row.item_type === 'action_item'
     ? { title: Array.from(row.content).slice(0, 255).join(''), status: Object.hasOwn(taskStatuses, row.item_status) ? row.item_status as TaskStatus : 'todo',
-        owner: row.owner, due_time_display: row.due_time_display, due_date: row.due_date, due_date_raw: row.due_date_raw }
+        owner: row.owner, owner_status: row.owner_status, due_time_display: row.due_time_display,
+        due_date: row.due_date, due_date_raw: row.due_date_raw, due_date_status: row.due_date_status }
     : { content: row.content }
 }
 export function allocationDraft(row: AllocationOut): AllocationDraft {
   const projectId = row.applied_project_id ?? undefined
   const action = (projectId && row.target_action) || defaultAction(row)
   const targetId = action === 'update_task' ? row.applied_task_id : action === 'update_conclusion' ? row.applied_conclusion_id : null
-  const fields = itemFields(projectId && row.applied_payload ? row.applied_payload : initialValues(row))
+  const creation = projectId && row.applied_payload ? undefined : initialValues(row)
+  const fields = itemFields(creation ?? row.applied_payload ?? undefined)
   return { decision: projectId ? 'assign_existing' : 'unassign', projectId, newProject: undefined, action,
-    targetId: targetId ?? undefined, fields, base: { ...fields }, proposed: {} }
+    targetId: targetId ?? undefined, fields, base: { ...fields }, creation }
 }
 // 选择、建议和提交时都在同一个项目内按条目类型查找，任务与结论可能同号。
 function findTarget(items: ProjectItems | undefined, action: WriteAction, id?: number | null) {
@@ -81,10 +83,11 @@ function findTarget(items: ProjectItems | undefined, action: WriteAction, id?: n
 export function chooseTarget(draft: AllocationDraft, row: AllocationOut, action: WriteAction, id?: number, items?: ProjectItems, suggested: ItemPayload = {}) {
   const existing = findTarget(items, action, id)
   const sameCreation = draft.projectId != null && row.applied_project_id === draft.projectId && row.target_action === action
-  const base = isUpdate(action) ? existing : sameCreation && row.applied_payload ? row.applied_payload : initialValues(row)
+  draft.creation = !isUpdate(action) && !(sameCreation && row.applied_payload) ? initialValues(row) : undefined
+  const base = isUpdate(action) ? existing : draft.creation ?? row.applied_payload
   draft.action = action
   draft.targetId = isUpdate(action) ? id : undefined
-  // 把人工修改与建议初始显示值比较，改回原状态时也能覆盖模型建议。
+  // 建议只填入表单。以原条目为基准，改回原值时不再写入该字段。
   const values = { ...base, ...suggested }
   if (!('due_time_display' in suggested) && ('due_date' in suggested || 'due_date_raw' in suggested)) {
     values.due_time_display = suggested.due_date ?? suggested.due_date_raw ?? null
@@ -93,12 +96,7 @@ export function chooseTarget(draft: AllocationDraft, row: AllocationOut, action:
   // 新选结论默认采用本场会议的说法，仍以原条目为基准计算修改。
   if (action === 'update_conclusion' && existing && suggested.content == null) values.content = row.content
   draft.fields = itemFields(values)
-  draft.base = { ...draft.fields }
-  draft.proposed = { ...suggested }
-  if (action === 'update_conclusion' && existing && 'content' in existing) {
-    draft.base.content = existing.content
-    delete draft.proposed.content
-  }
+  draft.base = itemFields(base ?? undefined)
 }
 export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec: SuggestedTarget, items?: ProjectItems, groups = new Map<string, NewProject>()) {
   const key = rec.draft_key, name = rec.proposed_new_project_name?.trim()
@@ -131,14 +129,24 @@ export function refreshTarget(draft: AllocationDraft, items: Record<number, Proj
   if (!target) return
   const latest = itemFields(target)
   for (const key of Object.keys(latest) as (keyof ItemFields)[]) {
-    const proposed = key === 'deadline'
-      ? ['due_date', 'due_time_display', 'due_date_raw'].some(field => field in draft.proposed)
-      : key in draft.proposed
-    if (proposed) continue
     const field = { [key]: latest[key] }
     if (draft.fields[key] === draft.base[key]) Object.assign(draft.fields, field)
     Object.assign(draft.base, field)
   }
+}
+
+// 首次新建或重新转正后新建，完整提交屏幕上的默认值。原期限未变时保留原话和解析日期。
+function allocationPayload(draft: AllocationDraft, kind: ItemKind): ItemPayload {
+  const { fields, creation, base } = draft
+  if (!creation || isUpdate(draft.action)) return itemPatch(kind, fields, base)
+  const payload = itemPatch(kind, fields)
+  if (kind === 'conclusion') return payload
+  const dates = fields.deadline.trim() === base.deadline.trim() ? creation : payload
+  const owner = payload.owner ?? null, deadline = payload.due_time_display ?? null
+  const ownerStatus = !base.owner && creation.owner_status === 'tbd' ? 'tbd' : 'unmentioned'
+  return { ...payload, owner, owner_status: owner ? 'explicit' : ownerStatus,
+    due_time_display: deadline, due_date: dates.due_date ?? null, due_date_raw: dates.due_date_raw ?? null,
+    due_date_status: dates.due_date_status ?? (deadline ? 'explicit' : 'unmentioned') }
 }
 
 export function buildAllocations(data: AllocationsOut, choices: Record<number, AllocationDraft>, ids: number[],
@@ -167,11 +175,7 @@ export function buildAllocations(data: AllocationsOut, choices: Record<number, A
     entry.target_action = d.action
     const name = (kind === 'task' ? d.fields.title : d.fields.content).trim()
     if (!name) throw new Error(kind === 'task' ? '请填写任务名称' : '请填写结论内容')
-    // 新建的默认值由会议原卡提供；再次更正只写改动，保留其他会议随后贡献的字段。
-    const edited = itemPatch(kind, d.fields, d.base)
-    const payload = { ...d.proposed, ...edited }
-    if ('owner' in edited) delete payload.owner_status
-    if ('due_date' in edited) delete payload.due_date_status
+    const payload = allocationPayload(d, kind)
     if (kind === 'task') {
       if (targetId) entry.target_task_id = targetId
       entry.task_payload = payload

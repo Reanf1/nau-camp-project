@@ -1,6 +1,10 @@
-# 阶段二后端接口
+# T1 与 T2 接口契约 · 会议、录音和项目
 
-建会时可粘贴文本、上传文档或上传录音。在弹窗内编辑最终原文后，可提取会议信息、创建会议或创建并生成纪要。会议内确认正式事项归属时直接登记到项目，项目详情可单独管理任务、结论与会议关联。每次写入后的响应都可用于刷新当前视图。
+从一次完整调用入手，可先看[纪要示例](stage1-api.md)或[四场会议样例](../samples/README.md)。下文先列操作和异常，再列 TypeScript 字段。决策主题、材料与语音问答见 [T3 契约](stage3-api.md)。
+
+1. 建会前先解析文档或转写录音，给用户核对最终原文和会议信息，再创建会议并生成纪要。
+2. 读取事项归属，主动请求建议。项目只有在用户确认后才会更新。跨会议更新需核对已有目标编号，确认新建和确认更新的字段规则不同。
+3. 项目详情展示最新结果，会议「项目进度」展示当时的变化。来源改变后要分别处理需要重新核对的行和已失去原来源的条目。
 
 ## HTTP 约定
 
@@ -131,9 +135,9 @@
 
 条目的最新有效贡献来自会议时，`last_source_minutes_item_id` 指向该会议的来源事项，`last_source_refs` 给出可高亮的原文引文，每条含所属文档的 `meeting_id`。撤回贡献后按剩余有效历史重算。最新贡献来自项目内人工修改、无会议来源或来源会议已删除时，这两个字段分别返回 `null` 和 `[]`。人工修改后仍可用 `last_source_meeting_id` 查看最近参与的会议。
 
-已归属的正式事项通过纪要编辑退回 `unconfirmed` 或改为 `question` 时，原归属转为 `superseded`，卡片不再显示项目关联。台账中的原贡献进入 `stale_items` 等待逐条复核，用户可保留或撤回。条目再次转正后可重新归属，保留旧贡献不会自动恢复卡片关联。此时请求归属建议仅返回本次建议，未处置的失源记录仍可保留或撤回。
+已归属的正式事项通过纪要编辑退回 `unconfirmed`、改为 `question` 或在正式行动项与结论之间切换时，原归属转为 `superseded`，卡片不再显示项目关联。台账中的原贡献进入 `stale_items` 等待逐条复核，用户可保留或撤回。条目再次转正后可重新归属，保留旧贡献不会自动恢复卡片关联。此时请求归属建议仅返回本次建议，未处置的失源记录仍可保留或撤回。类型切换后确认新类型的归属或暂不归属，不会撤回不同类型的旧贡献。
 
-项目详情与会议归属分别在 `stale_items` 列出本项目或本会议中已失去现行纪要来源的有效条目。改稿重新生成前已写入的贡献继续有效，提醒按项目、来源会议与目标条目汇总。`action_kind` 标明旧事项曾新建或推进该目标。向处置接口传 entity_type、entity_id、source_meeting_id 和 decision。keep 确认保留这些旧贡献，withdraw 仅撤回该组旧贡献，按其余有效会议和手工历史重建目标，无剩余贡献时软删除。重复处置或来源已变化时返回 409/40903。两种操作均写入项目人工操作历史（keep_stale_item、withdraw_stale_item），可查来源与快照。已处理的提示消失。当该会议在项目中所有失源提醒及仍待确认的新版事项均已处理，且纪要与原文一致时，needs_resync 恢复为 false。
+项目详情与会议归属分别在 `stale_items` 列出本项目或本会议中已失去现行纪要来源的有效条目。改稿重新生成前已写入的贡献继续有效，提醒按项目、来源会议与目标条目汇总。`action_kind` 标明旧事项曾新建或推进该目标。`event_ids` 是整组有效贡献的事件编号，`id` 只标识组首。向处置接口传 entity_type、entity_id、source_meeting_id、decision，并将页面所见的完整 `event_ids` 作为 `expected_event_ids` 回传。服务端在项目写锁内核对整组编号，顺序不限。缺失、为空、重复、组内增减或替换均返回 409/40903，请刷新后重新核对。keep 确认保留这些旧贡献，withdraw 仅撤回该组旧贡献，按其余有效会议和手工历史重建目标，无剩余贡献时软删除。重复处置或来源已变化时返回 409/40903。两种操作均写入项目人工操作历史（keep_stale_item、withdraw_stale_item），可查来源与快照。已处理的提示消失。当该会议在项目中所有失源提醒及仍待确认的新版事项均已处理，且纪要与原文一致时，needs_resync 恢复为 false。
 
 ### 在会议内确认归属
 
@@ -149,11 +153,15 @@
 
 人工确认 `update_task` 或 `update_conclusion` 须传对应的目标 ID。动作字段使用 `target_action`，也接受别名 `write_mode`，两者只传其一。可选传入该行的 `expected_target_revision`，取自目标任务或结论的 `revision_no`。取得项目写锁后统一核对，任一行不符返回 409/40901 并撤销整批操作。省略或传 null 则跳过对应校验。同一请求编号和请求体优先重放成功结果。`progress_note` 与 `note` 均可省略。本场会议仅再次确认同一条目时，可传空的 `task_payload: {}` 或 `conclusion_payload: {}`，也可省略该载荷。条目保留其业务字段，修订号递增，历史记录本场事项、引文及变更前后快照。
 
+选择 `create_task` 时，建议显式提交页面显示的 title、owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 status，以及用户填写的 description、progress_note。选择 `create_conclusion` 时提交 content 和填写的 note。转正后重新选择新建，即使旧贡献已保留或尚未处置，默认字段仍来自当前纪要卡片。同一目标复用编号及原贡献的先后顺序，其他会议或手工的后续修改继续生效。选择更新时仅传实际修改的字段。
+
+归属行的 `needs_resync` 表示该行已确认后，来源事项的内容、负责人、期限、状态或出处有变动，须重新核对。单改摘要、抬头或确认分数不会令其他事项待同步。只提交部分行不会确认其他尚未复核的变更。
+
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
 确认时可只提交本次编辑或需确认的行，带上列表返回的两个版本。用户主动点击「确认归属」时，页面会将本页改动行及尚未确认过的默认「暂不归属」行一并提交，以记录人工确认时间。已确认且未改动的行不重复提交。
 
-assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。新建、重命名及归属确认均在同一写事务中校验项目名，按去除首尾空白后的 Unicode casefold 比较。与有效项目重名或同批不同草稿键重名时整批返回 409/40905。项目删除后释放名称和草稿键，使用新请求编号与最新版本，可沿用原键及名称重新建项。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
+assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。新建、重命名及归属确认均在同一写事务中校验项目名，按去除首尾空白后的 Unicode casefold 比较。与有效项目重名或同批不同草稿键重名时整批返回 409/40905。项目删除后释放名称和草稿键，使用新请求编号与最新版本，可沿用原键及名称重新建项。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份当前归属，失源的历史贡献另行复核。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
 
 ```json
 {
@@ -192,7 +200,7 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 
 ### 数据库升级
 
-启动时自动核对 001 至 005（完整应用含阶段三 006，见 [../db/README.md](../db/README.md)）的登记与校验和，再升级 SQLite 或 MySQL 8.0。003 保留已有任务、结论、会议和文档 ID，放宽会议分钟约束，并从旧批次快照与已确认关系回填历史事件。旧原型如果只保存过部分字段，升级仅能回填留存的字段；历史上已写入 T1 的卡片值作为既有会议记录保留。004 将既有删除会议的级联撤回事件来源更正为 system。005 新增后台任务、会议归属识别占位、相对期限提醒和失源贡献保留记录，沿用原有会议、项目及事件编号。
+启动时自动核对 001 至 006 的登记与校验和，再升级 SQLite 或 MySQL 8.0。升级保留已有会议、项目和条目编号。旧批次仅回填有记录的字段，历史上已保存到 T1 的卡片值继续作为会议记录。归属行的复核标记和失去来源的事件集合来自现有数据，无需手工加列。各版本职责见[数据库说明](../db/README.md)。
 
 ### 错误与重试
 
@@ -458,6 +466,7 @@ interface DateChangeWarning {
 
 interface StaleProjectItem {
   id: number
+  event_ids: Array<number>
   project_id: number
   project_name: string
   entity_type: "task" | "conclusion"
@@ -470,6 +479,7 @@ interface StaleProjectItem {
 }
 
 interface StaleResolution {
+  expected_event_ids?: Array<number>
   entity_type: "task" | "conclusion"
   entity_id: number
   source_meeting_id: number
@@ -692,6 +702,7 @@ interface SuggestedTarget {
 }
 
 interface AllocationOut {
+  needs_resync: boolean
   confirmed_at: string | null
   suggestion: SuggestedTarget | null
   applied_project_id: number | null

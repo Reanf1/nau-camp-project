@@ -1,6 +1,6 @@
 """失源提醒按会议与台账目标分组，每份会议贡献可独立保留或撤回。"""
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import or_, select
 
 from app.core.errors import AppError
 from app.models import Meeting, MinutesItem
@@ -31,10 +31,8 @@ def groups(session, *, pid=None, mid=None):
                 KeptStaleContribution.event_id.is_(None),
                 or_(
                     MinutesItem.deleted_at.is_not(None),
-                    and_(
-                        MeetingItemAllocation.status == "superseded",
-                        MeetingItemAllocation.project_id == Project.id,
-                    ),
+                    ProjectEvent.source_item_type != MinutesItem.item_type,
+                    MeetingItemAllocation.status == "superseded",
                 ),
             )
             .order_by(ProjectEvent.id)
@@ -48,6 +46,7 @@ def groups(session, *, pid=None, mid=None):
             if key not in grouped:
                 item = StaleProjectItem(
                     id=event.id,
+                    event_ids=[],
                     project_id=event.project_id,
                     project_name=name,
                     entity_type=kind,
@@ -61,6 +60,7 @@ def groups(session, *, pid=None, mid=None):
                 grouped[key] = item, []
             item, events = grouped[key]
             events.append(event)
+            item.event_ids.append(event.id)
             if event.action.startswith("create_"):
                 item.action_kind = "created"
     return grouped
@@ -73,7 +73,8 @@ def list_for(session, **filters):
 def resolve(session, project, body):
     key = body.entity_type, body.entity_id, body.source_meeting_id
     group = groups(session, pid=project.id, mid=body.source_meeting_id).get(key)
-    if not group:
+    # 已锁定来源会议与项目。即使组首未变，增减任何一份贡献都要重新核对。
+    if not group or sorted(body.expected_event_ids) != group[0].event_ids:
         raise AppError(409, 40903, "该条目已处理或来源已变化，请刷新")
     item, events = group
     entity = ledger.get_entity(session, project, body.entity_type, body.entity_id)

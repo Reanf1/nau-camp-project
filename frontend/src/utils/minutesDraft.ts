@@ -3,7 +3,9 @@ import { meetingTime } from './meetingForm.ts'
 
 export type Target = 'summary' | number
 export type DraftItem = Pick<Item, 'id' | 'item_type' | 'content' | 'owner' | 'owner_status' | 'due_time_display' | 'due_date_status' | 'status' |
-  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'project_sync' | 'evidence_status' | 'ordinal'>
+  'source_refs' | 'confidence' | 'confirmation_source' | 'review_hint' | 'project_sync' | 'evidence_status' | 'ordinal'> & {
+    confirmRequested?: boolean
+  }
 export interface MinutesDraft { summary: string; summary_source_refs: Ref[]; rows: DraftItem[] }
 export interface ActiveSource { target: Target; index: number; source: Ref }
 
@@ -130,10 +132,12 @@ export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<
   row.due_time_display = row.due_time_display?.trim() || null
   if (fresh?.delete(row.id)) return true
   if (asPending) {
+    row.confirmRequested = false
     row.confirmation_source = 'unconfirmed'
     return true
   }
   if (row.item_type === 'question') row.item_type = 'conclusion'
+  row.confirmRequested = true
   row.confirmation_source = 'manual_confirmed'
   row.confidence = 100
   row.review_hint = null
@@ -182,12 +186,15 @@ export function summarySource(active: ActiveSource | null, preview: Ref | null) 
   return preview ?? (active?.target === 'summary' ? active.source : null)
 }
 
-function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
+function itemPatch(row: DraftItem, original: Item | undefined, hasDateWarning: boolean): ItemPatch | undefined {
   const confirmationChanged = original && original.confirmation_source !== row.confirmation_source
   const values = { ...row, owner: row.owner?.trim() || null, due_time_display: row.due_time_display?.trim() || null }
   const keys = fields.filter(key => !original ||
     !equal(key === 'source_refs' ? uniqueSentenceRefs(original.source_refs) : original[key], values[key]))
-  if (!keys.length && !confirmationChanged) return
+  // 已人工确认的卡片也可单独核对改期提醒，普通无改动的确认不重复提交。
+  const reconfirm = original && row.confirmRequested && (hasDateWarning || keys.length > 0 ||
+    row.confidence !== original.confidence || row.evidence_status !== original.evidence_status || row.review_hint !== original.review_hint)
+  if (!keys.length && !confirmationChanged && !reconfirm) return
   const changes = Object.fromEntries(keys.map(key => [key, values[key]]))
   if (!original) {
     const item: ItemPatch = { item_type: row.item_type, content: row.content, ...changes }
@@ -198,7 +205,7 @@ function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
   // 退回待确认也沿用原编号，保存后由服务端列出需要核对的项目条目。
   const item: ItemPatch = { id: row.id, ...changes }
   if (confirmationChanged && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
-  if (confirmationChanged && row.confirmation_source === 'manual_confirmed') item.confirm = true
+  if ((confirmationChanged || reconfirm) && row.confirmation_source === 'manual_confirmed') item.confirm = true
   return item
 }
 
@@ -208,10 +215,11 @@ export function buildSubmission(base: Minutes, draft: MinutesDraft) {
   if (draft.summary !== base.summary) patch.summary = draft.summary
   if (!equal(draft.summary_source_refs, uniqueSentenceRefs(base.summary_source_refs))) patch.summary_source_refs = draft.summary_source_refs
   const original = new Map(allItems(base).map(item => [item.id, item]))
+  const warnings = new Set(base.date_change_warnings?.map(warning => warning.item_id))
   for (const row of draft.rows) {
     const prev = original.get(row.id)
     original.delete(row.id)
-    const item = itemPatch(row, prev)
+    const item = itemPatch(row, prev, warnings.has(row.id))
     if (!item) continue
     patch.items ??= []
     patch.items.push(item)

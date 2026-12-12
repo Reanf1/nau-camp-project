@@ -128,6 +128,28 @@ test('AI 确认和三类待确认卡只改草稿，保存时统一提交确认�
   assert.equal(base.conclusions[0].confirmation_source, 'ai_confirmed')
 })
 
+test('人工确认过的行动项可单独复核改期提醒，完整状态重复确认不影响摘要或其他事项', () => {
+  const base = fixture(), action = base.action_items[0]
+  const draft = draftFrom(base)
+  assert.equal(confirmDraftEntry(draft, action.id), true)
+  assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
+  base.date_change_warnings = [{ item_id: 42, content: action.content }]
+  const review = draftFrom(base)
+  review.summary = '保留摘要改动'
+  assert.deepEqual(buildSubmission(base, review).patch, { revision_no: 4, summary: review.summary })
+  confirmDraftEntry(review, action.id)
+  assert.deepEqual(buildSubmission(base, review).patch, { revision_no: 4, summary: review.summary, items: [{ id: 42, confirm: true }] })
+  assert.deepEqual(draftChanges(base, review).at(-1), { title: '行动项 1', items: ['已核对改期后的截止时间'] })
+  Object.assign(action, { confidence: 94, source_refs: [source], review_hint: '复核期限' })
+  const updated = draftFrom(base)
+  const row = updated.rows.find(item => item.id === 42)
+  confirmDraftEntry(updated, row.id)
+  assert.deepEqual([row.confidence, row.evidence_status, row.review_hint], [100, 'verified', null])
+  assert.deepEqual(buildSubmission(base, updated).patch.items, [{ id: 42, confirm: true }])
+  confirmDraftEntry(updated, row.id, undefined, true)
+  assert.deepEqual(buildSubmission(base, updated).patch.items, [{ id: 42, confirmation_source: 'unconfirmed' }])
+})
+
 test('单栏时间与负责人可分别编辑或显式清空，保留未改字段及快照', () => {
   const base = fixture(), draft = draftFrom(base)
   assert.deepEqual(buildSubmission(base, draft).patch, { revision_no: 4 })
@@ -276,6 +298,20 @@ test('错误提示不带业务码、排查编号或英文异常，保留有意�
   assert.equal(userErrorText('Request failed with status code 502'), '操作未成功，请重试')
   assert.doesNotMatch(userErrorText('请求参数错误 · 42200', 42200), /42200|参数/)
   assert.deepEqual(serverFieldErrors([{ field: 'body.title', message: '请填写主题 · 42200' }]), { title: '请填写主题' })
+})
+
+test('服务不可用只解释已知配置和授权原因，未知内容不回显，其他错误仍按原业务处理', () => {
+  assert.match(userErrorText('尚未配置模型密钥', 50301), /模型.*配置.*重试/)
+  assert.match(userErrorText('模型密钥无效或没有访问权限', 50301), /模型.*授权.*重试/)
+  for (const reason of ['尚未配置语音转写服务', '未配置支持的转写提供方']) {
+    assert.match(userErrorText(reason, 50301), /语音转写.*配置.*粘贴文本/)
+  }
+  assert.match(userErrorText('语音转写服务授权不可用', 50301), /语音转写.*授权.*粘贴/)
+  for (const reason of ['', '数据库暂时不可用', '尚未配置模型密钥 key=私密内容', '授权失败\n内部日志', 'constructor']) {
+    assert.equal(userErrorText(reason, 50301), '服务暂时不可用，请稍后再试')
+  }
+  assert.equal(userErrorText('尚未配置模型密钥', 42901), '使用人数较多，请稍后再试')
+  assert.equal(userErrorText('尚未配置语音转写服务', 40905), '请先确认最新的录音校对稿')
 })
 
 const audit = (action, before_json, after_json) => auditChanges({ action, before_json, after_json })

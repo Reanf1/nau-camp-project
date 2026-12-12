@@ -56,7 +56,8 @@ def _veto(task, text):
         if deferred(body):
             topics = [DEFER.sub("", part).strip() for part in CLAUSE.split(body)]
             named = [t for t in topics if t not in ("", "可以", "好", "但", "不过", "现在", "这项任务", "这件事")]
-            if not named or any(shares_text(task, t) for t in named):
+            # 长句只共用两字（如“交互”）不足以认定后续暂缓的是当前任务。
+            if not named or any(shares_text(task, t, min(3, len(task), len(t))) for t in named):
                 return True
         if "改由其他人负责" in body:
             return True

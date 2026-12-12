@@ -145,6 +145,21 @@ def test_relative_weekday_rollover(raw, day, expected):
     assert deadline_values(raw, day)[1] == expected
 
 
+@pytest.mark.parametrize("raw,meeting_date,expected", [
+    ("一月二号上午九点", DAY, "2026-01-02 09:00"),
+    ("2028年二月二十九日", DAY, "2028-02-29"),
+    ("十二月三十一日", None, None),
+    ("二月二十九日", DAY, None),
+    ("十月一二日", DAY, None),
+    ("三四月五日", DAY, None),
+])
+def test_spoken_month_day_keeps_year_and_precision(raw, meeting_date, expected):
+    grounded, fields = checked_deadline(raw, "explicit", [f"请在{raw}提交。"], meeting_date)
+    assert grounded and fields["due_date_raw"] == raw
+    assert fields["due_time_display"] == (expected or raw)
+    assert fields["due_date_status"] == ("explicit" if expected else "tbd")
+
+
 @pytest.mark.parametrize("raw,day,expected", [
     ("两周后", date(2026, 11, 2), date(2026, 11, 16)), ("3天后", date(2026, 12, 30), date(2027, 1, 2)),
     ("三天内", date(2028, 2, 27), date(2028, 3, 1)), ("一周内", DAY, date(2026, 12, 8)),

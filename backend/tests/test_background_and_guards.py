@@ -300,6 +300,7 @@ def test_stale_contributions_keep_withdraw_and_resync(client):
                 project_url + "/stale-items:resolve",
                 json=dict(
                     entity_type=entry["entity_type"],
+                    expected_event_ids=entry["event_ids"],
                     entity_id=entry["entity_id"],
                     source_meeting_id=a,
                     decision=decision,
@@ -321,7 +322,8 @@ def test_stale_contributions_keep_withdraw_and_resync(client):
     data(
         client.post(
             project_url + "/stale-items:resolve",
-            json=dict(entity_type="task", entity_id=tid, source_meeting_id=b, decision="withdraw"),
+            json=dict(entity_type="task", entity_id=tid, source_meeting_id=b, decision="withdraw",
+                      expected_event_ids=update["event_ids"]),
         )
     )
     assert data(client.get(project_url + "/tasks")) == []

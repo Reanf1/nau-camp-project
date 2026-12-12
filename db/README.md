@@ -29,6 +29,12 @@
 | 人工复核 | `minutes_date_warning` 按行动项保存会议改期后的建议期限。`kept_stale_contribution` 按项目事件记录用户已确认保留的失源贡献。 |
 | 主题材料与研判 | `decision_topic` 保存主题及材料集版本。`topic_material` 的有效状态由归档时间决定，`material_revision` 按材料和版本唯一保存正文、分句与码点坐标。`decision_answer` 固定材料快照和核验结果，按主题和请求编号唯一。 |
 
+## 复核与备份
+
+归属行的 `needs_resync` 由来源事项和已确认内容比较得出。失去来源的条目按项目、会议和目标分组，`event_ids` 取该组当前有效事件。两者均复用现有表。前端核对流程见[归属契约](../docs/stage2-api.md)，回归场景见[台账测试](../backend/tests/test_project_ledger.py)。
+
+SQLite 备份前先停服务，复制数据库、仍存在的同名 WAL 等附属文件和整个存储目录。恢复到单独目录后核对原文、录音与项目历史。不要把备份或带数据的演示目录提交到仓库。
+
 ## 连接方式
 
 **SQLite** 默认连接为 `sqlite:///./peixun.db`，相对文件路径以 `backend/` 为基准。连接启用外键与 WAL。本地验证可从仓库根目录运行以下命令，在临时目录单独建库并保存录音。
@@ -36,7 +42,9 @@
 ```sh
 cd backend
 workdir=$(mktemp -d /tmp/nau-db.XXXXXX)
-DATABASE_URL="sqlite:///$workdir/meeting.db" STORAGE_DIR="$workdir/storage" .venv/bin/python run.py
+DATABASE_URL="sqlite:///$workdir/meeting.db" STORAGE_DIR="$workdir/storage" \
+LLM_MODE=mock ASR_MODE=mock TTS_MODE=mock REALTIME_VOICE_MODE=mock \
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
 **MySQL 8.0** 先创建 `utf8mb4` 数据库，并为应用账号授予建表、改表和读写权限。将 `DATABASE_URL` 设为 `mysql+pymysql://用户名:密码@主机:3306/数据库名` 后，从 `backend/` 运行 `.venv/bin/python run.py`。连接使用 `utf8mb4` 和 UTC 会话时区，启动迁移会取得 MySQL 命名锁。

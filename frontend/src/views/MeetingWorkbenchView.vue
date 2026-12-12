@@ -27,7 +27,7 @@ import TranscriptPane from '../components/TranscriptPane.vue'
 import { ask, askDraft, useSavedMinutes } from '../utils/decisions'
 import { applyRegeneratedSection, documentVersions, draftStatus, regenerateOptions } from '../utils/workbench'
 import { draftChanges } from '../utils/auditChanges'
-import { userErrorText } from '../utils/errorText'
+import { taskErrorText } from '../utils/errorText'
 import { queue, useBackgroundTask } from '../utils/backgroundTasks'
 import { explainBusy, useDraftGuard } from '../utils/draftGuard'
 import {
@@ -95,6 +95,7 @@ function hasSavedCopy(value: Minutes | null) {
 }
 const saved = computed(() => Boolean(hasSavedCopy(minutes.value)))
 const submission = computed(() => minutes.value && draft.value ? buildSubmission(minutes.value, draft.value) : null)
+const confirmedItems = computed(() => new Set(submission.value?.patch.items?.filter(item => item.confirm).map(item => item.id)))
 const summaryEdited = computed(() => submission.value?.patch.summary !== undefined || !!submission.value?.patch.summary_source_refs)
 const itemsEdited = computed(() => !!(submission.value?.patch.items || submission.value?.patch.delete_item_ids))
 const dirty = computed(() => summaryEdited.value || itemsEdited.value)
@@ -475,6 +476,10 @@ async function refreshMinutesHeader(base: Minutes, value: Meeting) {
       return false
     }
     draft.value.summary = syncSummaryHeaders(draft.value.summary, base.summary, fresh.summary)
+    // 新的改期提醒不能沿用改期前点过的确认。
+    const prior = new Map(base.date_change_warnings?.map(w => [w.item_id, w.suggested_due_display]))
+    const changedDates = new Set(fresh.date_change_warnings?.filter(w => w.suggested_due_display !== prior.get(w.item_id)).map(w => w.item_id))
+    for (const row of draft.value.rows) if (changedDates.has(row.id)) delete row.confirmRequested
     Object.assign(base, { revision_no: fresh.revision_no, summary: fresh.summary, updated_at: fresh.updated_at,
       date_change_warnings: fresh.date_change_warnings })
     return true
@@ -572,6 +577,7 @@ async function exportFile(format: ExportFormat) {
           <strong>{{ warning.content }}</strong><p>原话：{{ warning.due_date_raw }}</p>
           <p>当前截止时间：{{ warning.current_due_display || '未填写' }} · 按新会议日期推算：{{ warning.suggested_due_display }}</p>
           <button :disabled="busy" @click="editor?.locate(warning.item_id)">定位编辑</button>
+          <span v-if="confirmedItems.has(warning.item_id)" class="tag">已核对，待保存</span>
         </article>
       </section>
       <div class="work-toolbar">
@@ -586,7 +592,7 @@ async function exportFile(format: ExportFormat) {
       </div>
       <p v-if="minutes?.needs_regenerate" class="notice amber">原文已改，待重新生成。当前纪要的出处仍指向生成时的原文。</p>
       <p v-if="minutes?.summary_needs_regenerate" class="notice amber">事项已更新，会议摘要尚未同步，可点击「重新生成 ▾ → 重新生成摘要」按需刷新。</p>
-      <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error && !message" class="notice error">{{ userErrorText(minutes.last_generation_error, 0, '上次生成未能完成，请重试') }}</p>
+      <p v-if="minutes?.last_generation_error && !minutes.needs_regenerate && !error && !message" class="notice error">{{ taskErrorText(minutes.last_generation_error, '上次生成未能完成，请重试') }}</p>
       <p v-if="message && !error" class="notice success" role="status">{{ message }}</p>
       <div class="work-grid" :class="{ 'with-save-bar': dirty }">
         <MinutesEditor v-if="draft && minutes" ref="editor" v-model="draft" :saved-summary="minutes.summary" :busy="busy" :can-bind="!!minutes?.document_id" :active="active" :cited-item="citedItem" :invalid="invalid"

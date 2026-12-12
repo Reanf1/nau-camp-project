@@ -131,6 +131,7 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
   if (summary.length) changes.push({ title: '会议摘要', items: summary })
   // 卡片移动或删除会改变显示序号，配对必须使用稳定的条目 ID。
   const previous = cards(before)
+  const warnings = new Set(Array.isArray(before.date_change_warnings) ? before.date_change_warnings.map(row => row.item_id) : [])
   for (const [id, card] of cards(after)) {
     const { row, label } = card, old = previous.get(id)
     if (!old) { changes.push({ title: label, items: ['新增卡片：' + value(row.content)] }); continue }
@@ -147,8 +148,9 @@ export function auditChanges(log: Pick<Audit, 'action' | 'before_json' | 'after_
     } else if (old.name !== card.name) {
       items.push(old.name + ' → ' + card.name)
     }
+    if (row.confirmRequested && warnings.has(id)) items.push('已核对改期后的截止时间')
     compare(items, '内容', value(old.row.content), value(row.content))
-    for (const [key, state, title] of [['owner', 'owner_status', '负责人'], ['due_time_display', 'due_date_status', '截止时间']]) {
+    for (const [key, state, title] of [['owner', 'owner_status', '负责人'], ['due_time_display', 'due_date_status', '截止时间']] as const) {
       const display = (r: Snapshot) => actionFieldText(String(r[key] ?? ''), r[state] === 'tbd' ? 'tbd' : 'unmentioned')
       compare(items, title, display(old.row), display(row))
     }

@@ -59,6 +59,7 @@ def metadata_participants(text, segments, candidates=(), *, supplied=()):
     """分段器允许句中换人，参会证据仅采信真实行首、抬头名单和明确的出席陈述。"""
     roster, signed, absent = [], [], set()
     speakers = {s.speaker for s in segments if s.speaker}
+    previous = ""
     for line in text.splitlines():
         if match := ROSTER.match(line):
             names = re.split(r"[。！？!?]", match[1], maxsplit=1)[0]
@@ -67,13 +68,18 @@ def metadata_participants(text, segments, candidates=(), *, supplied=()):
                 if COLON_LABEL.match(name):
                     break
                 if note := ABSENT_NOTE.search(name):
-                    # 代读邮件也可能带行首署名，明确请假者不能作为在场名单的佐证。
-                    absent.add(name[:note.start()].strip())
-                    continue
+                    name = name[:note.start()].strip()
+                    if _current_clause(note[0]):
+                        absent.add(name)
+                        continue
                 if name not in ("无", "暂无", "不详", "未知", "待定", "未列出"):
                     roster.append(name)
         elif (prefix := PREFIX.match(line)) and prefix["speaker"] in speakers:
-            signed.append(prefix["speaker"])
+            # 明确代读后紧跟的署名是邮件作者，不能作为本人在场的证据。
+            name = prefix["speaker"]
+            if not (name in previous and re.search(r"代读|(?:我|下面)[读念]", previous)):
+                signed.append(name)
+        previous = line
     if not speakers and not roster:
         signed.extend(n for n in candidates if n and re.search(
             rf"{re.escape(n)}\s*(?:参加|参会|出席|到场)", text))
@@ -82,13 +88,14 @@ def metadata_participants(text, segments, candidates=(), *, supplied=()):
         return names
     # 去掉往次会议的分句，保留分隔符，避免把相邻人名拼在一起。
     current = "".join(part for part in re.split(f"({CLAUSE.pattern})", text) if _current_clause(part))
-    present = set(roster).intersection(signed) - absent
     absent.update(part.strip() for m in ABSENT_LIST.finditer(current) for part in ROSTER_SEPARATOR.split(m[1]))
     # “甲、乙均缺席”等并列主语共用出席状态，不能把句首转述人的署名算入其中。
     for match in re.finditer(rf"([^：:，,。；;！？\n]{{1,128}}?)(?:均|都){ABSENCE}", current):
         absent.update(part.strip() for part in ROSTER_SEPARATOR.split(match[1]))
-    return [n for n in names if n in present or (n not in absent and not re.search(
-        rf"{re.escape(n)}\s*[（(]?(?:今天|本次会议|本次|这次)?(?:因[^，,。；;：:\n]{{1,8}}|已|临时|有事|未能)?{ABSENCE}", current))]
+    present = set(roster).intersection(signed)
+    # 名单尾部的姓名不能跨行匹配下一行的“缺席人员”标题。
+    return [n for n in names if n not in absent and (n in present or not re.search(
+        rf"{re.escape(n)}[ \t]*[（(]?(?:今天|本次会议|本次|这次)?(?:因[^，,。；;：:\n]{{1,8}}|已|临时|有事|未能)?{ABSENCE}", current))]
 
 
 def previous_turn(segments, index):

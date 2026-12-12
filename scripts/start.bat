@@ -138,7 +138,7 @@ rem %1 = pid, %2 = role (backend/frontend); returns 0=project service process, 1
 set "PROC_INFO="
 set "CHECK_PID=%~1"
 set "CHECK_ROLE=%~2"
-powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $exe = [string]$p.ExecutablePath; $root = [string]$env:ROOT; $role = [string]$env:CHECK_ROLE; Write-Output ($p.Name + ' ' + $cmd); $inRoot = $root -and (($cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($exe.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)); $isUvicorn = (($cmd -match '(^|[\s/\\""])python([0-9.]*)?(\.exe)?""?\s+-m\s+uvicorn(\s|$)') -or ($cmd -match '(^|[\s/\\""])uvicorn(\.exe)?""?(\s|$)')) -and ($cmd -match 'app\.main:app'); $isRunPy = $cmd -match '(^|[\s/\\""])python([0-9.]*)?(\.exe)?""?(\s+-(?!m\b)\S+)*\s+[""]?([^\s""]*[/\\])?backend[/\\]run\.py([""]|\s|$)'; $isBack = $isUvicorn -or $isRunPy; $isFront = (-not ($cmd -match '(^|\s)--test(\s|=|$)')) -and ($cmd -match 'node_modules[/\\](\.bin[/\\]vite(\.cmd)?|vite[/\\]bin[/\\]vite\.js)([""]|\s|$)') -and -not ($cmd -match 'node_modules[/\\](\.bin[/\\]vite(\.cmd)?|vite[/\\]bin[/\\]vite\.js)[""]?\s+(build|preview|optimize)(\s|$)'); if ($role -eq 'backend') { $isSvc = $isBack } elseif ($role -eq 'frontend') { $isSvc = $isFront } else { $isSvc = $isBack -or $isFront }; if ($inRoot -and $isSvc) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
+powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = ([string]$p.CommandLine).Replace([string][char]34, '').Replace('/', '\'); $root = [regex]::Escape($env:ROOT + '\'); $inRoot = ($cmd -match $root) -or ($p.ExecutablePath -match $root); $cmd = $cmd -replace $root, '.\'; $role = $env:CHECK_ROLE; Write-Output $p.Name; $python = '(?:\S*\\)?python[0-9.]*(?:\.exe)?\s+'; $isBack = ($cmd -match ('^(?:' + $python + '-m\s+)?(?:\S*\\)?uvicorn(?:\.exe)?\s+app\.main:app(\s|$)')) -or ($cmd -match ('^' + $python + '(?:-[^m\s]\S*\s+)*(?:\S*\\)?backend\\run\.py(\s|$)')); $isFront = ($cmd -match '^(.*\\)?node(\.exe)?\s+([^-\s]\S*\\)?node_modules\\(\.bin\\vite(\.cmd)?|(?:\.bin\\+\.\.\\+)?vite\\bin\\vite\.js)(\s|$)') -and -not ($cmd -match '\s(build|preview|optimize)(\s|$)'); $isSvc = if ($role -eq 'backend') { $isBack } else { $isFront }; if ($inRoot -and $isSvc) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
 set "PROC_RC=!errorlevel!"
 if exist "%TEMP%\peixun_proc.tmp" (
   set /p PROC_INFO=<"%TEMP%\peixun_proc.tmp"
@@ -212,7 +212,7 @@ popd
 if not "!INSTALL_RC!"=="0" goto :npm_install_failed
 :frontend_launch
 echo [..] starting frontend (proxy -^> %VITE_API_PROXY_TARGET%) ...
-start "peixun-frontend" /min /d "%FRONTEND_DIR%" cmd /c "set VITE_API_PROXY_TARGET=%VITE_API_PROXY_TARGET% && npm run dev -- --host 0.0.0.0 --port %FRONTEND_PORT% >> "%LOG_DIR%\frontend.log" 2>&1"
+start "peixun-frontend" /min /d "%FRONTEND_DIR%" cmd /c "set VITE_API_PROXY_TARGET=%VITE_API_PROXY_TARGET%&& npm run dev -- --host 0.0.0.0 --port %FRONTEND_PORT% >> "%LOG_DIR%\frontend.log" 2>&1"
 call :wait_http "http://127.0.0.1:%FRONTEND_PORT%/" %TIMEOUT_SEC%
 if not errorlevel 1 goto :frontend_proxy_check
 echo [ERR] frontend failed to start, last log lines:

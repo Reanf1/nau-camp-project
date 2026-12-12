@@ -11,6 +11,7 @@ from app.schemas.projects import ConclusionPayload, DraftKey, TargetAction, Task
 from .llm_client import _call_batches
 from .project_ledger import task_patch
 from .mock_extractor import VERB
+from .transcript import sentence_spans
 
 
 class AllocationSuggestion(Input):
@@ -50,7 +51,8 @@ def _offline_topics(text):
     if quoted:
         return quoted
     names = set()
-    for phrase in re.findall(r"[\w-]{2,30}(?:改造|巡检|审计|系统|平台|项目)", text):
+    # 名称须有完整词组边界，不能把“发到项目群”等收件说明截成项目名。
+    for phrase in re.findall(r"[\w-]{2,30}(?:改造|巡检|审计|系统|平台|项目)(?=$|[^\w-]|的)", text):
         name = re.split(r"启动|推进|负责|开展|讨论|决定|确定|跟进|关于|围绕|建设|完成|实施|针对|转到|先看|下面看", phrase)[-1]
         if len(name) >= 4 and not re.match(r"^(?:本次|这个|两个|多个|各个|第.个|相关|重点|其他|当前)", name):
             names.add(name)
@@ -58,15 +60,13 @@ def _offline_topics(text):
 
 
 def _offline_topic(transcript, item, topics):
-    evidence = "\n".join([item["content"], *item["quotes"]])
+    # 引文有时包含下一议题的开场，优先定位当前事项本句。
+    evidence = item["content"]
     direct = _offline_topics(evidence)
-    # 明确点名优先。介绍多个项目时不猜归属，切换单个议题后才沿用该段的全称。
-    if _QUOTED.search(evidence) or re.search(r"启动|立项|开展|推进", evidence):
-        return next(iter(direct)) if len(direct) == 1 else None
-    offset = next((transcript.index(q) for q in item["quotes"] if q and q in transcript), None)
+    offset = next((transcript.index(q) for q in [evidence, *item["quotes"]] if q and q in transcript), None)
     if offset is not None:
         for position, names in reversed(topics):
-            if position < offset:
+            if position <= offset:
                 if len(names) == 1:
                     return next(iter(names))
                 matches = [n for n in names if n in evidence]
@@ -82,16 +82,19 @@ def suggest(db, config, rid, context):
         result = []
         transcript = context["transcript"]
         topics = []
-        for line in re.finditer(r"[^\n]+", transcript):
-            if _QUOTED.search(line[0]) or re.search(r"启动|立项|开展|推进|先看|下面看", line[0]):
-                names = _offline_topics(line[0])
+        for start, end in sentence_spans(transcript):
+            sentence = transcript[start:end]
+            if (re.search(r"启动|立项|开展|推进|先看|下面看", sentence)
+                    or _QUOTED.search(sentence) and re.search(r"看|聊|项目|专项", sentence)):
+                names = _offline_topics(sentence)
                 if names:
-                    topics.append((line.start(), names))
+                    topics.append((start, names))
         for item in items.values():
             rec = AllocationSuggestion(minutes_item_id=item["id"])
             result.append(rec)
             text = item["content"]
-            evidence = [text, *item["quotes"]]
+            task_names = [q for q in _QUOTED.findall(text) if len(q) >= 4 and "任务" in text]
+            evidence = [text] if text in transcript else [text, *item["quotes"]]
             named = {pid for pid, p in projects.items() if mentions(p["name"], evidence)}
             if len(named) > 1:
                 continue
@@ -109,7 +112,9 @@ def suggest(db, config, rid, context):
                         )
                         full_match = subject and mentions(label, evidence)
                         scoped_match = pid in scope and len(subject) >= 2 and mentions(subject, evidence)
-                        if full_match or scoped_match:
+                        # 明确引用完整任务名时可定位较长的原任务，多个匹配仍交给用户选择。
+                        quoted_task = kind == "task" and any(q in label for q in task_names)
+                        if full_match or scoped_match or quoted_task:
                             matches.append((pid, kind, entry["id"]))
             if len(matches) > 1:
                 continue
@@ -137,7 +142,9 @@ def suggest(db, config, rid, context):
             elif target:
                 rec.proposed_payload = {"progress_note": text}
                 # 离线模式仅凭明确的完结陈述更新状态，其余表述保留在进展说明里。
-                if any(w in text for w in ("已完成", "已经完成", "已办结", "已完结")) and not any(
+                if re.search(r"正式取消|已取消", text) and not re.search(r"未|是否|如果|若", text):
+                    rec.proposed_payload["status"] = "cancelled"
+                elif any(w in text for w in ("已完成", "已经完成", "已办结", "已完结")) and not any(
                     w in text for w in ("未", "不", "待", "部分", "阶段", "如果", "若", "是否")
                 ):
                     rec.proposed_payload["status"] = "done"

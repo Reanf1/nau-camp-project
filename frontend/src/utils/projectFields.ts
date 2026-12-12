@@ -2,17 +2,17 @@ import type { ConclusionPayload, EventSnapshot, TaskPayload } from '../types/sta
 import { taskLabel, type TaskStatus } from './project.ts'
 
 export type ItemKind = 'task' | 'conclusion'
-export type ItemFields = { title: string; status: TaskStatus; owner: string; deadline: string; progress_note: string; content: string; note: string }
+export type ItemFields = { title: string; description: string; status: TaskStatus; owner: string; deadline: string; progress_note: string; content: string; note: string }
 export type ItemPayload = TaskPayload & ConclusionPayload
 
 // 空值只用于输入框，提交时区分「未修改」和「清空」。
 export function itemFields(value: ItemPayload = {}): ItemFields {
-  return { title: value.title ?? '', status: value.status ?? 'todo', owner: value.owner ?? '',
+  return { title: value.title ?? '', description: value.description ?? '', status: value.status ?? 'todo', owner: value.owner ?? '',
     deadline: value.due_time_display ?? value.due_date ?? value.due_date_raw ?? '', progress_note: value.progress_note ?? '',
     content: value.content ?? '', note: value.note ?? '' }
 }
 export function itemPatch(kind: ItemKind, fields: ItemFields, base?: ItemFields): ItemPayload {
-  const keys = kind === 'task' ? ['title', 'owner', 'progress_note'] as const : ['content', 'note'] as const
+  const keys = kind === 'task' ? ['title', 'description', 'owner', 'progress_note'] as const : ['content', 'note'] as const
   const patch: ItemPayload = {}
   for (const k of keys) {
     const value = fields[k].trim()

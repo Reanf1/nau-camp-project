@@ -79,6 +79,11 @@ def _mock_constraint(line, timeline):
         if period[2] in ("周", "星期"):
             days *= 7
         key = "工期（工作日）" if period[2] == "工作日" else "工期"
+        # 单阶段交付与全量排期分开比较，同一阶段的中文、数字编号统一。
+        if phase := re.search(rf"第\s*({COUNT})\s*阶段", text[:period.start()]):
+            key = f"第{chinese_number(phase[1]) or phase[1]}阶段{key}"
+        if project := re.match(r"[\w-]+项目", text):
+            key = project[0] + key
         if limits := bounds(text[:period.start()], days, period[3]):
             return key, *limits, period[0]
     field = re.fullmatch(r"([^：:=，,|\d]{1,32}?)(?:[：:=]|为|是)?\s*(\d+(?:\.\d+)?)\s*([\w%℃]+)?", text)
@@ -105,7 +110,8 @@ def _meeting_time(doc):
 def mock(question, docs):
     """离线比较同一字段的取值，保留两方原话；从全部段落查找明确的缺口。"""
     facts, conflicts, gaps, fields = [], [], [], {}
-    words = set(question[n : n + 2] for n in range(len(question) - 1))
+    # 年份指代和疑问词本身无法证明问题中的主题在材料里出现过。
+    words = {question[n : n + 2] for n in range(len(question) - 1)} - {"今年", "去年", "明年", "多少", "是否"}
     relevant = any(
         term in question
         for term in ("材料", "判断", "综述", "综合", "概括", "冲突", "分析", "比较", "决策", "缺口",
@@ -145,15 +151,21 @@ def mock(question, docs):
                 key, low, high, label = constraint
                 # 不用同一份材料佐证冲突双方，同一议题只展示一次。
                 prior = fields.setdefault(key, {})
-                for mid, (lo, hi, value, other) in prior.items():
-                    if mid != d["material_id"] and (low > hi or high < lo):
+                for mid, (lo, hi) in prior.items():
+                    if mid != d["material_id"] and (low > hi[0] or high < lo[0]):
+                        _, value, other = hi if low > hi[0] else lo
                         conflicts.append(dict(
                             topic=key, summary=f"{key}要求不一致，分别为{value}和{label}。",
                             side_a=other["quote"], side_a_refs=[other], side_b=line, side_b_refs=[ref],
                         ))
                         reported.add(key)
                         break
-                prior.setdefault(d["material_id"], (low, high, label, ref))
+                # 每份材料分别保留最强的上下限及对应的原句，避免先出现的一侧遮住另一侧。
+                limits = prior.setdefault(d["material_id"], [(low, label, ref), (high, label, ref)])
+                if low > limits[0][0]:
+                    limits[0] = low, label, ref
+                if high < limits[1][0]:
+                    limits[1] = high, label, ref
         if candidates:
             _, line, ref = max(candidates, key=lambda item: item[0])
             relevant |= any(w in d["title"] for w in words)

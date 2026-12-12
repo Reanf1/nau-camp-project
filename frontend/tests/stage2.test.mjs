@@ -99,6 +99,33 @@ test('编辑该事项新建的任务保持创建动作与原编号，不覆盖�
   assert.deepEqual(buildAllocations(data, { 7: draft }, [7], items).allocations[0], {
     minutes_item_id: 7, decision: 'assign_existing', project_id: 8, target_action: 'create_task', task_payload: { owner: '陈晨' } })
 })
+test('退回后重新转正，默认新建任务按当前卡片提交，保留旧贡献或尚未处置都不借用旧字段', () => {
+  const r = row(7, 'action_item', { content: '提交新版分组名单', item_status: 'in_progress', owner: '张宁', owner_status: 'explicit',
+    due_time_display: '2026-12-14 15:00', due_date: '2026-12-14', due_date_raw: '后天下午三点', due_date_status: 'explicit' })
+  for (const stale_items of [[], [{ id: 81, event_ids: [81], entity_id: 4, title: '提交旧版名单' }]]) {
+    const draft = allocationDraft(r)
+    Object.assign(draft, { decision: 'assign_existing', projectId: 8 })
+    chooseTarget(draft, r, 'create_task')
+    const submit = () => buildAllocations({ ...data, stale_items }, { 7: draft }, [7], items).allocations[0].task_payload
+    assert.deepEqual(submit(), { title: r.content, owner: '张宁', owner_status: 'explicit', status: 'in_progress',
+      due_date: '2026-12-14', due_date_raw: '后天下午三点', due_time_display: '2026-12-14 15:00', due_date_status: 'explicit' })
+    Object.assign(draft.fields, { title: '提交终稿', owner: '', deadline: '', description: '名单分两组', progress_note: '已核对' })
+    assert.deepEqual(submit(), { title: '提交终稿', owner: null, owner_status: 'unmentioned', status: 'in_progress',
+      due_date: null, due_date_raw: null, due_time_display: null, due_date_status: 'unmentioned', description: '名单分两组', progress_note: '已核对' })
+  }
+})
+
+test('新建结论提交所见内容和补充说明，任务未确定的负责人和期限保持待确认', () => {
+  const conclusion = row(1), action = row(2, 'action_item', { owner_status: 'tbd', due_date_status: 'tbd' })
+  const drafts = { 1: allocationDraft(conclusion), 2: allocationDraft(action) }
+  for (const draft of Object.values(drafts)) Object.assign(draft, { decision: 'assign_existing', projectId: 8 })
+  drafts[1].fields.note = '  按新名单执行  '
+  const result = buildAllocations(data, drafts, [1, 2], items)
+  assert.deepEqual(result.allocations[0].conclusion_payload, { content: conclusion.content, note: '按新名单执行' })
+  assert.deepEqual(result.allocations[1].task_payload, { title: action.content, status: 'todo', owner: null, owner_status: 'tbd',
+    due_date: null, due_date_raw: null, due_time_display: null, due_date_status: 'tbd' })
+})
+
 test('原有任务可用空修改确认，更新结论优先采用本场内容且可保留旧值', () => {
   const r = row(3), d = allocationDraft(r)
   Object.assign(d, { decision: 'assign_existing', projectId: 8 })
@@ -153,7 +180,9 @@ test('人工将建议改回原状态，提交时以屏幕上的最终值为准',
   assert.equal(draft.fields.deadline, '2026-12-21')
   draft.fields.status = 'in_progress'
   const body = buildAllocations(data, { 5: draft }, [5], items)
-  assert.deepEqual(body.allocations[0].task_payload, { status: 'in_progress', due_date: '2026-12-21' })
+  assert.deepEqual(body.allocations[0].task_payload, { due_time_display: '2026-12-21', due_date_raw: '2026-12-21', due_date: '2026-12-21' })
+  draft.fields.deadline = task.due_date
+  assert.deepEqual(buildAllocations(data, { 5: draft }, [5], items).allocations[0].task_payload, {})
 })
 
 test('从来源链接同时找到纪要事项与引文，兼容只有段号或事项的老记录', async () => {

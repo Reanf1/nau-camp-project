@@ -61,7 +61,8 @@ async function load() {
 onMounted(load)
 async function refreshStale(updated?: ProjectDetail) {
   if (updated) project.value = updated
-  await load()
+  busy.value = true
+  try { await load() } finally { busy.value = false }
 }
 async function saved() {
   clearEditor()
@@ -150,12 +151,13 @@ async function removeMeeting(meeting: ProjectMeeting) {
     <header class="work-heading"><div><h1>{{ project.name }}</h1><p v-if="project.description" class="read-content">{{ project.description }}</p>
       <p class="meta work-meta"><span>创建时间 · {{ localMinute(project.created_at) }}</span><span>最后修改时间 · {{ localMinute(project.updated_at) }}</span></p></div>
       <div class="toolbar-actions"><button @click="editingProject = true">编辑项目</button><button class="quiet delete" :disabled="busy" @click="removeProject">删除项目</button></div></header>
-    <StaleItems :items="project.stale_items" @refresh="refreshStale" />
+    <StaleItems :items="project.stale_items" :disabled="busy" @refresh="refreshStale" />
     <nav class="work-tabs" aria-label="项目页签"><button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key" @click="tab = key">{{ label }}</button></nav>
     <div v-if="tab === 'overview'" class="panel-stack overview-panels">
       <section class="paper editor-section"><div class="section-head"><h2>相关会议</h2><button class="primary" @click="openLink">＋ 关联会议</button></div>
         <p v-if="!related.length" class="meta">尚未关联会议。</p><ol v-else class="project-timeline"><li v-for="m in related" :key="m.id" class="section-head">
           <RouterLink class="text-link" :to="'/meetings/' + m.id">{{ meetingTime(m) }} · {{ m.title }}</RouterLink><span v-if="m.relation_source === 'candidate'" class="tag">待确认关联</span>
+          <RouterLink v-if="m.needs_resync" class="tag amber" :to="{ path: '/meetings/' + m.id, query: { tab: 'projects' } }">核对事项归属</RouterLink>
           <button class="quiet delete" :disabled="busy" @click="removeMeeting(m)">移除关联</button></li></ol></section>
       <section class="paper editor-section"><h2>相关结论概览 <span class="count">{{ conclusions.length }}</span></h2>
         <p v-if="!conclusions.length" class="meta">暂无结论。</p>

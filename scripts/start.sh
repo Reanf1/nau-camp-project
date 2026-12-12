@@ -19,32 +19,21 @@ PROXY_TARGET="http://127.0.0.1:${BACKEND_PORT}"
 mkdir -p "$LOG_DIR" "$RUN_DIR"
 
 is_backend_cmd() {
-  local cmd="$1" cwd="$2"
-  # Only match actual python execution of uvicorn app.main:app or backend/run.py (reject -m pytest / -m py_compile / etc.)
-  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?[[:space:]]+-m[[:space:]]+uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]]; then
+  # 先消除项目路径中的空格，再按实际启动入口匹配，忽略测试或编译命令的参数。
+  local cmd="${1//"$ROOT"/.}" cwd="$2"
+  local python='([^[:space:]]*/)?python[0-9.]*[[:space:]]+'
+  if [[ "$cmd" =~ ^($python(-m[[:space:]]+)?)?([^[:space:]]*/)?uvicorn[[:space:]]+app\.main:app([[:space:]]|$) ]]; then
     return 0
   fi
-  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]]; then
-    return 0
-  fi
-  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?([[:space:]]+-[^m[:space:]][^[:space:]]*)*[[:space:]]+([^[:space:]]*/)?backend/run\.py([[:space:]]|$) ]]; then
-    return 0
-  fi
-  if [[ "$cwd" == "$BACKEND_DIR" && "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?([[:space:]]+-[^m[:space:]][^[:space:]]*)*[[:space:]]+(\./)?run\.py([[:space:]]|$) ]]; then
-    return 0
-  fi
-  return 1
+  [[ "$cmd" =~ ^$python(-[^m[:space:]][^[:space:]]*[[:space:]]+)*([^[:space:]]*/)?backend/run\.py([[:space:]]|$) ]] ||
+    [[ "$cwd" == "$BACKEND_DIR" && "$cmd" =~ ^$python(\./)?run\.py([[:space:]]|$) ]]
 }
 
 is_frontend_cmd() {
-  local cmd="$1"
-  # Reject node --test or non-Vite test runners; match only real node_modules Vite CLI or npm dev server
-  [[ "$cmd" =~ (^|[[:space:]])--test([[:space:]=]|$) ]] && return 1
-  if [[ "$cmd" =~ node_modules/(\.bin/vite|vite/bin/vite\.js)([[:space:]]|$) ]]; then
-    [[ "$cmd" =~ node_modules/(\.bin/vite|vite/bin/vite\.js)[[:space:]]+(build|preview|optimize)([[:space:]]|$) ]] && return 1
-    return 0
-  fi
-  return 1
+  # 只接受 Node 直接运行 Vite，排除语法检查、测试和带前置参数的构建命令。
+  local cmd="${1//"$ROOT"/.}"
+  [[ "$cmd" =~ ^(.*/)?node[[:space:]]+([^[:space:]-][^[:space:]]*/)?node_modules/(\.bin/vite|vite/bin/vite\.js)([[:space:]]|$) ]] &&
+    [[ ! "$cmd" =~ [[:space:]](build|preview|optimize)([[:space:]]|$) ]]
 }
 
 is_project_process() {
@@ -58,7 +47,7 @@ is_project_process() {
   local in_project=0
   if [[ -n "$cwd" && ( "$cwd" == "$ROOT" || "$cwd" == "$ROOT/"* ) ]]; then
     in_project=1
-  elif [[ "$cmd" == *"$ROOT/"* || "$cmd" == *"$ROOT "* ]]; then
+  elif [[ "$cmd" == *"$ROOT/"* ]]; then
     in_project=1
   fi
   [[ "$in_project" -eq 1 ]] || return 1
@@ -107,7 +96,7 @@ stop_by_port() {
       echo "[..] stopping project $label listening on port $port (pid $pid)"
       kill "$pid" 2>/dev/null || true
     else
-      echo "[ERR] port $port is occupied by unrelated process pid $pid ($(ps -p "$pid" -o command= 2>/dev/null || echo unknown))" >&2
+      echo "[ERR] port $port is occupied by unrelated process pid $pid" >&2
       echo "      refusing to kill foreign process; stop it manually or pass custom ports" >&2
       return 1
     fi
@@ -167,7 +156,7 @@ stop_by_port "$FRONTEND_PORT" frontend
 wait_ports_free
 
 echo "[..] starting backend on 0.0.0.0:$BACKEND_PORT ..."
-python3 - "$BACKEND_DIR" "$BACKEND_PORT" "$LOG_DIR/backend.log" <<'PY'
+"$BACKEND_DIR/.venv/bin/python" - "$BACKEND_DIR" "$BACKEND_PORT" "$LOG_DIR/backend.log" <<'PY'
 import subprocess, sys
 bdir, port, logp = sys.argv[1:4]
 with open(logp, "ab") as f:
@@ -185,7 +174,7 @@ lsof -t -iTCP:"$BACKEND_PORT" -sTCP:LISTEN | head -n 1 > "$RUN_DIR/backend.pid"
 echo "[OK] backend ready: http://127.0.0.1:${BACKEND_PORT}/docs (pid $(cat "$RUN_DIR/backend.pid"))"
 
 echo "[..] starting frontend on 0.0.0.0:$FRONTEND_PORT (proxy -> $PROXY_TARGET) ..."
-python3 - "$FRONTEND_DIR" "$FRONTEND_PORT" "$PROXY_TARGET" "$LOG_DIR/frontend.log" <<'PY'
+"$BACKEND_DIR/.venv/bin/python" - "$FRONTEND_DIR" "$FRONTEND_PORT" "$PROXY_TARGET" "$LOG_DIR/frontend.log" <<'PY'
 import os, subprocess, sys
 fdir, port, target, logp = sys.argv[1:5]
 env = os.environ.copy()

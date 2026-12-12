@@ -56,6 +56,7 @@ class ProjectMeeting(MeetingTime):
 
 class StaleProjectItem(Out):
     id: int
+    event_ids: list[int]
     project_id: int
     project_name: str
     entity_type: Literal["task", "conclusion"]
@@ -68,6 +69,7 @@ class StaleProjectItem(Out):
 
 
 class StaleResolution(Input):
+    expected_event_ids: list[int] = Field(default_factory=list)
     entity_type: Literal["task", "conclusion"]
     entity_id: int
     source_meeting_id: int
@@ -153,6 +155,7 @@ class SuggestedTarget(Out):
 
 
 class AllocationOut(Out):
+    needs_resync: bool
     confirmed_at: UtcTime | None
     suggestion: SuggestedTarget | None = Field(description="本轮主动请求或待确认的建议；读取已确认行时为 null")
     applied_project_id: int | None

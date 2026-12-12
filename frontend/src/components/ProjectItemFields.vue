@@ -12,6 +12,7 @@ const fields = defineModel<ItemFields>({ required: true })
       <div class="form-grid"><label>任务状态<AppSelect v-model="fields.status" label="任务状态" :options="statusOptions" /></label>
         <label>负责人<input v-model="fields.owner" maxlength="255" /></label>
         <label>截止时间<input v-model="fields.deadline" maxlength="128" placeholder="日期或会议约定的时间" /></label></div>
+      <label>任务说明 <small>（选填）</small><textarea v-model="fields.description" rows="2" /></label>
       <label>进展说明 <small>（选填）</small><textarea v-model="fields.progress_note" rows="2" /></label>
     </template>
     <template v-else><label>结论内容<textarea v-model="fields.content" rows="2" required /></label>

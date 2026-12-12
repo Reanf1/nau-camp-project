@@ -16,12 +16,36 @@ const messages: Record<number, string> = {
   42212: '这处引用与原文不符，请重新选择出处',
   42901: '使用人数较多，请稍后再试',
   50201: '暂时没能整理好这段原文，请重试',
-  50301: '服务暂时不可用，请稍后再试',
   50401: '处理时间较长，请稍后再试',
   50000: '暂时无法完成操作，请稍后再试',
 }
 
+// 只匹配服务端明确公开的完整原因，不把上游错误或密钥拼进提示。
+const serviceHints = new Map([
+  ['尚未配置模型密钥', '模型服务尚未配置，请完成配置后重试。'],
+  ['模型密钥无效或没有访问权限', '模型服务授权失败，请检查访问权限后重试。'],
+  ['尚未配置语音转写服务', '语音转写服务尚未配置，可改用「粘贴文本」录入校对稿。'],
+  ['未配置支持的转写提供方', '语音转写服务配置有误，可改用「粘贴文本」录入校对稿。'],
+  ['语音转写服务授权不可用', '语音转写授权失败，可手动粘贴校对稿或检查授权后重试。'],
+])
+
+// 后台任务和历史纪要没有错误编号，只保留可直接展示的任务提示。
+const taskHints = new Map([
+  ['录音服务暂时中断', '录音服务暂时中断，请稍后重试。'],
+  ['转写超时', messages[50401]], ['模型调用超时', messages[50401]],
+  ['语音转写服务限流，请稍后重试', messages[42901]], ['模型服务暂时限流', messages[42901]],
+  ['本次纪要生成已失效', '本次纪要生成已失效，请重新生成。'],
+  ['本次录音转写已失效', '本次录音转写已失效，请重新转写。'],
+  ['服务已重启，任务已中断，请重新发起', '任务已中断，请重新发起。'],
+  ['后台服务已停止，请重新发起', '任务已中断，请重新发起。'],
+])
+export function taskErrorText(message: string | null, fallback: string) {
+  if (!message) return fallback
+  return serviceHints.get(message) ?? taskHints.get(message) ?? fallback
+}
+
 export function userErrorText(message: string, code = 0, fallback = '操作未成功，请重试') {
+  if (code === 50301) return serviceHints.get(message) ?? '服务暂时不可用，请稍后再试'
   if (messages[code]) return messages[code]
   const clean = message.replace(/\s*·\s*排查编号.*$/u, '').replace(/\s*·\s*\d{5}\s*$/u, '').trim()
   return /[\u3400-\u9fff]/u.test(clean) ? clean : fallback

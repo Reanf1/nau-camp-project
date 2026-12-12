@@ -12,7 +12,7 @@ from app.models.projects import BackgroundTask, MeetingProject, Project, SpeechJ
 from app.schemas.api import AuditOut, DocumentOut, LinkedProjectSummary, MeetingOut, Segment
 from .project_cleanup import remove_meeting
 from . import date_warnings
-from .project_store import project_row
+from .project_store import advance_minutes_revision, project_row
 from .transcript import NON_SPEAKER, Slice, prepare, prepare_proof
 
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
@@ -257,7 +257,7 @@ def edit(db, mid, body):
                       {"revision_no": row.revision_no, "header": row.summary.splitlines()[:2]},
                       {"revision_no": row.revision_no + 1, "header": summary.splitlines()[:2]})
                 row.summary = summary
-                row.revision_no += 1
+                advance_minutes_revision(session, row)
         audit(session, "meeting", mid, "update_meeting", before, updated)
         return after
 

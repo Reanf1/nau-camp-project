@@ -44,7 +44,13 @@ const waiting = computed(() => job.value?.status === 'transcribing' || job.value
 const turns = computed(() => job.value?.raw_segments_json ?? [])
 function sync(value: SpeechOut, document?: Document) {
   if (!alive) return
+  // 同一录音再次转写失败时，只刷新状态，保留手填的校对稿和说话人。
+  const keepProof = value.status === 'failed' && value.id === job.value?.id && dirty.value
   job.value = value
+  if (!historical.value) emit('status', value.status)
+  window.clearTimeout(timer)
+  if (waiting.value) timer = window.setTimeout(load, 4000)
+  if (keepProof) return
   const state = proofState(value, document)
   finalText.value = state.text
   detected.value = speakerLabels(value.raw_text ?? '', value.raw_segments_json.map(turn => turn.speaker))
@@ -53,9 +59,6 @@ function sync(value: SpeechOut, document?: Document) {
   savedUncertain.value = state.uncertain
   manual.value = false
   baseline.value = signature.value
-  if (!historical.value) emit('status', value.status)
-  window.clearTimeout(timer)
-  if (waiting.value) timer = window.setTimeout(load, 4000)
 }
 function confirmedDocument(job: SpeechOut) {
   const id = job.confirmed_document_id

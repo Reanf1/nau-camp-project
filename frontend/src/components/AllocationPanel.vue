@@ -3,7 +3,7 @@ import ProgressBar from './ProgressBar.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchSyncEffect } from 'vue'
 import { ApiError, errorText, projectNameErrorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
-import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
+import type { AllocationOut, AllocationsOut, NewProject, ProjectDetail, ProjectOut } from '../types/stage2'
 import {
   allocationDraft, allocationProjectIssue, applySuggestion, buildAllocations, chooseTarget, defaultAction,
   isUpdate, itemKind, refreshTarget, targetItem, writeOptions, type AllocationDraft, type ProjectItems, type WriteAction,
@@ -41,14 +41,17 @@ const requestId = requestNumber()
 const rows = computed(() => data.value?.allocations ?? [])
 const rowIds = computed(() => rows.value.map(row => row.minutes_item_id))
 const changed = computed(() => rowIds.value.filter(id => choices.value[id] && differs(id, choices.value[id])))
-const dirty = computed(() => changed.value.length > 0)
+const reviewed = ref(new Set<number>())
+const dirty = computed(() => changed.value.length > 0 || reviewed.value.size > 0)
 watchSyncEffect(() => {
   if (message.value === confirmedMessage && dirty.value) message.value = ''
 })
-// 默认的「暂不归属」只在用户点击确认时提交，不触发离开页面时的保存。
+// 来源变更须逐条勾选。首次「暂不归属」仍只在用户点击确认归属时提交。
+const eligible = computed(() => rows.value.filter(row => !row.needs_resync || reviewed.value.has(row.minutes_item_id)))
 const confirmable = computed(() => {
   const edits = new Set(changed.value)
-  return rows.value.filter(row => row.confirmed_at == null || edits.has(row.minutes_item_id)).map(row => row.minutes_item_id)
+  return eligible.value.filter(row => row.needs_resync || row.confirmed_at == null || edits.has(row.minutes_item_id))
+    .map(row => row.minutes_item_id)
 })
 const ready = computed(() => rowIds.value.every(id => !!choices.value[id]))
 // 从仍有事项引用的草稿生成选项，最后一条事项离开时自然移除。
@@ -64,14 +67,23 @@ const projectOptions = computed(() => [
   ...Array.from(newProjects.value, ([value, p]) => ({ value, label: (p.name.trim() || '未命名新项目') + '（待新建）' })),
 ])
 const projectIssue = computed(() => conflict.value ? undefined : allocationProjectIssue(
-  rows.value, choices.value, projects.value, newProjects.value.values(), attempted.value, editingName.value,
+  eligible.value, choices.value, projects.value, newProjects.value.values(), attempted.value, editingName.value,
 ))
 
 function differs(id: number, draft: AllocationDraft) {
   return JSON.stringify(draft) !== original.value[id]
 }
+function retainedDrafts(ids: Iterable<number>) {
+  const retained = new Map<number, AllocationDraft>()
+  for (const id of ids) {
+    const draft = choices.value[id]
+    if (draft) retained.set(id, draft)
+  }
+  return retained
+}
 function accept(value: AllocationsOut, retained = new Map<number, AllocationDraft>()) {
   data.value = value
+  reviewed.value.clear()
   choices.value = Object.fromEntries(value.allocations.map(row => [row.minutes_item_id, allocationDraft(row)]))
   original.value = Object.fromEntries(Object.entries(choices.value).map(([id, draft]) => [id, JSON.stringify(draft)]))
   for (const [id, draft] of retained) {
@@ -132,13 +144,8 @@ function fillSuggestions(value: AllocationsOut, response: AllocationsOut, recomm
 async function load(suggest = false, taskId?: number) {
   if (busy.value) return
   const reviewing = conflict.value && !suggest && !taskId
-  const retained = new Map<number, AllocationDraft>()
-  if (reviewing) {
-    for (const id of confirmable.value) {
-      const draft = choices.value[id]
-      if (draft) retained.set(id, draft)
-    }
-  } else if (dirty.value && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
+  const retained = retainedDrafts(reviewing ? changed.value : [])
+  if (!reviewing && dirty.value && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
   clearFeedback()
   busy.value = true
   suggesting.value = !!(suggest || taskId)
@@ -173,17 +180,20 @@ async function load(suggest = false, taskId?: number) {
     for (const id of draftIds) if (id != null && available.has(id)) ids.push(id)
     const entries = await loadProjectItems(ids)
     if (!alive) return
-    const currentIds = new Set(value.allocations.map(row => row.minutes_item_id))
-    const removed = rows.value.filter(row => retained.has(row.minutes_item_id) && !currentIds.has(row.minutes_item_id))
-    if (removed.some(row => changed.value.includes(row.minutes_item_id))) {
-      if (await ask({ title: '部分事项已移除', message: '最新纪要中已没有部分正在编辑的事项。是否放弃这些事项的修改，保留其余草稿？',
-        accept: '放弃已移除事项的修改', cancel: '保留全部草稿' }) !== 'accept') {
-        error.value = '已保留全部草稿，请核对已移除的事项。'
+    const types = new Map(value.allocations.map(row => [row.minutes_item_id, row.item_type]))
+    const removed = rows.value.filter(row => retained.has(row.minutes_item_id) && types.get(row.minutes_item_id) !== row.item_type)
+    if (removed.length) {
+      if (await ask({ title: '部分事项已移除或更改类型', message: '这些事项的归属修改无法直接沿用。是否放弃这些修改，保留其余草稿？',
+        accept: '放弃这些事项的修改', cancel: '保留全部草稿' }) !== 'accept') {
+        error.value = '已保留全部草稿，请核对已移除或更改类型的事项。'
         reloadNeeded.value = true
         return
       }
       // 主行被移除后，组内保留下来的事项仍可编辑新项目名称。
-      for (const row of removed) releaseProject(row)
+      for (const row of removed) {
+        releaseProject(row)
+        retained.delete(row.minutes_item_id)
+      }
     }
     projects.value = list
     items.value = entries
@@ -229,10 +239,11 @@ watch([() => props.revision, busy], ([revision, working], [previous]) => {
     void load()
   }
 })
-async function refreshStale() {
+async function refreshStale(updated?: ProjectDetail) {
   const previous = data.value
   if (!previous) return
-  emit('confirmed')
+  if (updated) emit('confirmed')
+  else emit('reviewed')
   if (!dirty.value) {
     await load()
     return
@@ -244,12 +255,14 @@ async function refreshStale() {
     previous.stale_items = fresh.stale_items
     if (fresh.minutes_revision !== previous.minutes_revision || fresh.allocation_revision !== previous.allocation_revision + 1) return
     const current = new Map(fresh.allocations.map(row => [row.minutes_item_id, row]))
-    for (const id of changed.value) {
+    for (const id of [...changed.value, ...reviewed.value]) {
       const row = current.get(id)
       if (!row || differs(id, allocationDraft(row))) return
     }
     previous.allocation_revision = fresh.allocation_revision
   } catch (cause) {
+    // 读取失败后仍按核对流程重读，避免让用户先放弃未提交的归属。
+    conflict.value = true
     error.value = errorText(cause)
     reloadNeeded.value = true
   } finally {
@@ -340,23 +353,45 @@ async function revealError(focusBanner = true) {
     errorBanner.value.scrollIntoView({ block: 'center', behavior: 'smooth' })
   } else scrollToTop()
 }
-async function refreshConfirmedProjects(confirmed: AllocationsOut) {
-  items.value = {}
+async function refreshConfirmedProjects(confirmed: AllocationsOut, retained: Map<number, AllocationDraft>) {
   try {
     const list = await listProjects()
-    const entries = await loadProjectItems(confirmed.allocations.map(row => row.applied_project_id))
+    const entries = await loadProjectItems([...confirmed.allocations.map(row => row.applied_project_id),
+      ...Array.from(retained.values(), draft => draft.projectId)])
     if (!alive || data.value !== confirmed) return
     projects.value = list
     items.value = entries
+    for (const draft of retained.values()) refreshTarget(draft, entries)
   } catch (cause) {
     if (!alive || data.value !== confirmed) return
     error.value = '归属已保存，列表刷新失败。' + errorText(cause)
+    if (retained.size) conflict.value = true
     reloadNeeded.value = true
+  }
+}
+// 共建项目只创建一次。未核对的草稿换用实际项目，仍由用户逐条确认。
+function linkCreatedProjects(result: AllocationsOut, retained: Map<number, AllocationDraft>) {
+  const projects = new Map<string, number>()
+  for (const { minutes_item_id: id, applied_project_id: projectId } of result.allocations) {
+    const key = choices.value[id]?.newProject?.draft_key
+    if (key && projectId && !retained.has(id)) projects.set(key, projectId)
+  }
+  for (const draft of retained.values()) {
+    const projectId = draft.newProject && projects.get(draft.newProject.draft_key)
+    if (projectId) Object.assign(draft, { decision: 'assign_existing', projectId, newProject: undefined })
   }
 }
 async function confirm(leaving = false) {
   if (busy.value || !data.value || !ready.value || conflict.value) return false
-  const ids = leaving ? changed.value : confirmable.value
+  const edits = new Set(changed.value)
+  const ids = leaving ? confirmable.value.filter(id => edits.has(id) || reviewed.value.has(id)) : confirmable.value
+  for (const id of ids) edits.delete(id)
+  // 本次未勾选的行不写入。局部保存后继续编辑，离开时不能静默丢弃这些草稿。
+  const retained = retainedDrafts(edits)
+  if (leaving && retained.size) {
+    error.value = '还有修改过的事项未核对，请逐条核对后再保存。'
+    return false
+  }
   if (!ids.length) return true
   clearFeedback()
   attempted.value = true
@@ -367,11 +402,14 @@ async function confirm(leaving = false) {
   busy.value = true
   try {
     const body = buildAllocations(data.value, choices.value, ids, items.value)
-    accept(await confirmAllocations(props.meetingId, { ...body, request_id: requestId(body) }))
+    const result = await confirmAllocations(props.meetingId, { ...body, request_id: requestId(body) })
+    if (retained.size && body.new_projects?.length) linkCreatedProjects(result, retained)
+    accept(result, retained)
     emit('confirmed')
-    if (!confirmable.value.length) message.value = confirmedMessage
+    if (rows.value.some(row => row.needs_resync)) message.value = '本次归属已保存。其余有变化的事项仍需逐条核对。'
+    else if (!confirmable.value.length) message.value = confirmedMessage
     scrollToTop()
-    const refreshing = refreshConfirmedProjects(data.value)
+    const refreshing = refreshConfirmedProjects(data.value, retained)
     if (!leaving) await refreshing
     return true
   } catch (cause) {
@@ -397,6 +435,7 @@ defineExpose({ dirty, busy: computed(() => busy.value && !suggesting.value), sav
       <p v-if="!data.allocations.length" class="meta">当前纪要还没有可归属的正式结论或行动项。</p>
       <article v-for="row in data.allocations" :key="row.minutes_item_id" class="entry" :class="row.item_type === 'action_item' ? 'entry-task' : 'entry-conclusion'">
         <div class="section-head"><span class="tag">{{ row.item_type === 'action_item' ? '行动项' : '已确定结论' }}</span>
+          <span v-if="row.needs_resync" class="tag amber">纪要事项已修改，请核对归属</span>
           <span v-if="suggested.has(row.minutes_item_id)" class="tag amber">已填入 AI 建议</span></div>
         <p class="read-content">{{ row.content }}</p>
         <ActionItemMeta v-if="row.item_type === 'action_item'" :item="{ ...row, status: row.item_status, due_time_display: row.due_time_display || row.due_date || row.due_date_raw }" />
@@ -434,6 +473,7 @@ defineExpose({ dirty, busy: computed(() => busy.value && !suggesting.value), sav
             </template>
           </template>
         </template>
+        <label v-if="row.needs_resync" class="check"><input v-model="reviewed" type="checkbox" :value="row.minutes_item_id" />我已核对这条归属</label>
       </article>
       <button v-if="data.allocations.length" class="primary" :disabled="!ready || conflict || !confirmable.length" @click="confirm()">确认归属</button>
     </fieldset>

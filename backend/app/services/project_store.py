@@ -50,6 +50,20 @@ def supersede(session, mid, item_ids=None):
     session.execute(q.values(status="superseded"))
 
 
+def advance_minutes_revision(session, minutes, changed_ids=()):
+    # 只延续上一版已同步且来源未变的归属。此前未核对的事项仍停在旧版。
+    row = MeetingItemAllocation
+    session.execute(update(row).where(
+        row.meeting_id == minutes.meeting_id, row.status == "confirmed",
+        row.minutes_revision == minutes.revision_no, row.minutes_item_id.not_in(changed_ids),
+    ).values(minutes_revision=minutes.revision_no + 1))
+    minutes.revision_no += 1
+
+
+def needs_resync(row, minutes):
+    return row.status == "confirmed" and row.minutes_revision not in (None, minutes.revision_no)
+
+
 def replay(session, scope, body):
     payload = body.model_dump(mode="json")
     # 未传目标版本的旧客户端可重放升级前已成功的归属请求。
@@ -118,7 +132,7 @@ def detail(session, project):
         minutes = session.scalar(select(Minutes).filter_by(meeting_id=meeting.id))
         rows = session.scalars(select(MeetingItemAllocation).filter_by(project_id=project.id, meeting_id=meeting.id)).all()
         needs = bool(minutes and (minutes.needs_regenerate or meeting.id in stale_meetings
-                     or any(r.status == "confirmed" and r.minutes_revision not in (None, minutes.revision_no) for r in rows)))
+                     or any(needs_resync(r, minutes) for r in rows)))
         if minutes and not needs and any(r.status == "superseded" for r in rows):
             # 新版正式事项已有人工归属（包括明确暂不归属）后，即可结束此次复核。
             decided = select(MeetingItemAllocation.minutes_item_id).where(

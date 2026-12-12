@@ -155,7 +155,7 @@ async function submit(next: 'close' | 'open' | 'generate') {
       return false
     }
     if (created.value) {
-      failure.value = '会议已创建，纪要生成未能入队。' + errorText(cause)
+      failure.value = '会议已创建，纪要尚未生成。' + errorText(cause)
       return false
     }
     if (cause instanceof ApiError && cause.code === 42200) errors.value = serverFieldErrors(cause.data)

@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 import pytest
 
 from sqlalchemy import select
+from app.models import IdempotencyRecord
 from app.models.projects import MeetingDraftProject, MeetingItemAllocation
 from app.schemas.api import utc_iso
 from conftest import API, BASE, FIRST, PROJECTS, apply, choice, cloud, confirm_body, create, data, err, gen, project, round_of, uid
@@ -50,6 +51,7 @@ def test_demoted_card_requires_review_before_reallocation(client, kind, change, 
     assert data(client.get(project_url))["stale_items"] == [stale]
     assert data(client.get(targets)) == [original]
     resolved = data(client.post(project_url + "/stale-items:resolve", json={
+        "expected_event_ids": stale["event_ids"],
         "entity_type": kind, "entity_id": original["id"], "source_meeting_id": mid, "decision": decision}))
     assert not resolved["stale_items"]
     assert data(client.get(targets)) == ([original] if decision == "keep" else [])
@@ -62,6 +64,169 @@ def test_demoted_card_requires_review_before_reallocation(client, kind, change, 
     assert not apply(client, mid, allocation)["stale_items"]
     assert data(client.get(base + "/minutes"))[group][0]["project_sync"]["project_id"] == pid
     assert len(data(client.get(targets))) == 1
+
+
+def edit_card(client, minutes, iid, **fields):
+    return data(client.patch(f"{API}/minutes/{minutes['id']}", json={
+        "revision_no": minutes["revision_no"], "items": [{"id": iid, **fields}]}))
+
+
+@pytest.mark.parametrize("kind", ["task", "conclusion"])
+@pytest.mark.parametrize("decision", ["keep", "withdraw"])
+@pytest.mark.parametrize("change", ["replace", "expand"])
+def test_stale_resolution_checks_whole_group(client, kind, decision, change):
+    pid = project(client)
+    url = f"{PROJECTS}/{pid}"
+    mid, minutes = round_of(client, FIRST + "\n林安：我负责发通知。\n李晴：会议决定采用线上通知。")
+    first, second = [i["id"] for i in minutes["action_items" if kind == "task" else "conclusions"]]
+    create_target = choice(first, pid, "create_" + kind)
+    apply(client, mid, create_target)
+    target, = data(client.get(url + "/" + kind + "s"))
+    if change == "expand":
+        apply(client, mid, choice(second, pid, "update_" + kind, target=target["id"]))
+    minutes = edit_card(client, minutes, first, confirmation_source="unconfirmed")
+    old, = data(client.get(url))["stale_items"]
+    body = dict(entity_type=kind, entity_id=target["id"], source_meeting_id=mid, decision=decision)
+    err(client.post(url + "/stale-items:resolve", json=body), 409, 40903)
+    if change == "replace":
+        minutes = edit_card(client, minutes, first, content="修订稿", confirm=True)
+        apply(client, mid, create_target)
+        second = first
+    edit_card(client, minutes, second, confirmation_source="unconfirmed")
+    current = data(client.get(url))
+    new, = current["stale_items"]
+    assert (old["id"] == new["id"]) == (change == "expand")
+    assert len(new["event_ids"]) == (2 if change == "expand" else 1)
+    body["expected_event_ids"] = old["event_ids"]
+    err(client.post(url + "/stale-items:resolve", json=body), 409, 40903)
+    assert data(client.get(url)) == current
+    body["expected_event_ids"] = new["event_ids"][::-1]
+    assert not data(client.post(url + "/stale-items:resolve", json=body))["stale_items"]
+    assert bool(data(client.get(url + "/" + kind + "s"))) == (decision == "keep")
+
+
+@pytest.mark.parametrize("kind", ["task", "conclusion"])
+@pytest.mark.parametrize("keep", [False, True])
+def test_reassigned_create_uses_current_card_and_preserves_later_meeting(client, kind, keep):
+    pid = project(client)
+    url = f"{PROJECTS}/{pid}"
+    targets = url + "/" + kind + "s"
+    mid, minutes = round_of(client)
+    iid = card(minutes, kind)
+    old = dict(title="旧标题", owner="旧负责人", due_date="2026-12-01") if kind == "task" else dict(content="旧结论")
+    apply(client, mid, choice(iid, pid, "create_" + kind, **old))
+    original, = data(client.get(targets))
+    later, other = round_of(client)
+    patch = dict(status="done", progress_note="后续进展") if kind == "task" else dict(note="后续进展")
+    apply(client, later, choice(card(other, kind), pid, "update_" + kind, target=original["id"], **patch))
+    minutes = edit_card(client, minutes, iid, confirmation_source="unconfirmed")
+    if keep:
+        group, = data(client.get(url))["stale_items"]
+        data(client.post(url + "/stale-items:resolve", json=dict(
+            entity_type=kind, entity_id=original["id"], source_meeting_id=mid,
+            expected_event_ids=group["event_ids"], decision="keep")))
+    edit_card(client, minutes, iid, content="新正文", confirm=True)
+    request = choice(iid, pid, "create_" + kind)
+    request[kind + "_payload"] = {}
+    saved = apply(client, mid, request)
+    assert not saved["stale_items"]
+    target, = data(client.get(targets))
+    assert target["id"] == original["id"] and target["last_source_meeting_id"] == later
+    assert target["title" if kind == "task" else "content"] == "新正文"
+    assert patch.items() <= target.items()
+    if kind == "task":
+        assert target["owner"] == minutes["pending_items"][0]["owner"] and target["due_date"] is None
+    # 更新动作空载荷仅再次确认出处，不能被本次卡片默认字段覆盖。
+    apply(client, mid, choice(iid, pid, "update_" + kind, target=target["id"]))
+    again, = data(client.get(targets))
+    assert patch.items() <= again.items() and again["title" if kind == "task" else "content"] == "新正文"
+
+
+@pytest.mark.parametrize("kind", ["task", "conclusion"])
+@pytest.mark.parametrize("decision", ["keep", "withdraw"])
+def test_switch_formal_type_requires_review(client, kind, decision):
+    pid = project(client)
+    mid, minutes = round_of(client)
+    iid = card(minutes, kind)
+    apply(client, mid, choice(iid, pid, "create_" + kind))
+    group, new_type = ("conclusions", "conclusion") if kind == "task" else ("action_items", "action_item")
+    minutes = edit_card(client, minutes, iid, item_type=new_type)
+    assert next(i for i in minutes[group] if i["id"] == iid)["project_sync"] is None
+    result = data(client.get(f"{BASE}/{mid}/allocations"))
+    row = next(i for i in result["allocations"] if i["minutes_item_id"] == iid)
+    assert row["status"] == "unassigned" and row["target_action"] is None
+    stale, = result["stale_items"]
+    target, = data(client.get(f"{PROJECTS}/{pid}/{kind}s"))
+    assert (stale["entity_type"], stale["entity_id"]) == (kind, target["id"])
+    # 可以先确认新归属，也可以先保留旧贡献。两种顺序都不能隐式删除旧目标。
+    body = dict(entity_type=kind, entity_id=target["id"], source_meeting_id=mid, decision=decision,
+                expected_event_ids=stale["event_ids"])
+    resolve = f"{PROJECTS}/{pid}/stale-items:resolve"
+    if decision == "keep":
+        data(client.post(resolve, json=body))
+    new_kind = "conclusion" if kind == "task" else "task"
+    assigned = apply(client, mid, choice(iid, pid, "create_" + new_kind))
+    assert data(client.get(f"{PROJECTS}/{pid}/{kind}s")) == [target]
+    if decision == "withdraw":
+        assert assigned["stale_items"] == [stale]
+        data(client.post(resolve, json=body))
+        assert not data(client.get(f"{PROJECTS}/{pid}/{kind}s"))
+    assert not data(client.get(f"{PROJECTS}/{pid}"))["stale_items"]
+    assert len(data(client.get(f"{PROJECTS}/{pid}/{new_kind}s"))) == 1
+
+
+@pytest.mark.parametrize("decision", ["keep", "withdraw"])
+def test_only_changed_sources_need_resync(client, decision):
+    pid = project(client)
+    mid, minutes = round_of(client)
+    base, url = f"{BASE}/{mid}", f"{PROJECTS}/{pid}"
+    first, second = card(minutes, "task"), card(minutes, "conclusion")
+    task, fact = choice(first, pid, "create_task"), choice(second, pid, "create_conclusion")
+    original = apply(client, mid, task, fact)
+    times = {r["minutes_item_id"]: r["confirmed_at"] for r in original["allocations"]}
+    minutes = edit_card(client, minutes, first, confirmation_source="unconfirmed")
+    group, = data(client.get(url))["stale_items"]
+    detail = data(client.post(url + "/stale-items:resolve", json=dict(
+        entity_type="task", entity_id=group["entity_id"], source_meeting_id=mid,
+        expected_event_ids=group["event_ids"], decision=decision)))
+    assert not detail["meetings"][0]["needs_resync"]
+    minutes = edit_card(client, minutes, first, confirm=True)
+    apply(client, mid, task)
+    minutes = edit_card(client, minutes, second, confirm=True)
+    data(client.patch(base, json={"title": "只改抬头"}))
+    minutes = data(gen(client, mid, mode="regenerate", confirm_overwrite=True, regenerate_scope="summary"))
+    assert not data(client.get(url))["meetings"][0]["needs_resync"]
+    minutes = edit_card(client, minutes, second, content="确有变化")
+    edit_card(client, minutes, first, owner="新负责人")
+    result = apply(client, mid, task)
+    assert data(client.get(url))["meetings"][0]["needs_resync"]
+    remaining, = [r for r in result["allocations"] if r["needs_resync"]]
+    assert remaining["minutes_item_id"] == second and remaining["confirmed_at"] == times[second]
+    apply(client, mid, choice(second, pid, "create_conclusion", content="确有变化"))
+    assert not data(client.get(url))["meetings"][0]["needs_resync"]
+
+
+def test_old_allocation_replay_cannot_resolve_current_group(client):
+    pid = project(client)
+    mid, minutes = round_of(client)
+    iid = card(minutes, "task")
+    apply(client, mid, choice(iid, pid, "create_task"))
+    edit_card(client, minutes, iid, confirmation_source="unconfirmed")
+    url = f"{BASE}/{mid}/allocations:confirm"
+    body = confirm_body(client, mid, choice(card(minutes, "conclusion"), pid, "create_conclusion"))
+    saved = data(client.post(url, json=body))
+    # 模拟升级前没有逐行同步标志和事件集合的幂等快照。
+    saved["allocations"][0].pop("needs_resync")
+    saved["stale_items"][0].pop("event_ids")
+    with client.app.state.db.write() as session:
+        record = session.scalar(select(IdempotencyRecord).filter_by(request_id=body["request_id"]))
+        record.response_body_json = saved
+    replay = data(client.post(url, json=body))
+    stale, = replay["stale_items"]
+    assert stale["event_ids"] == [] and not replay["allocations"][0]["needs_resync"]
+    err(client.post(f"{PROJECTS}/{pid}/stale-items:resolve", json=dict(
+        entity_type="task", entity_id=stale["entity_id"], source_meeting_id=mid,
+        expected_event_ids=stale["event_ids"], decision="withdraw")), 409, 40903)
 
 
 def test_suggest_after_reconfirming_does_not_discard_unresolved_contribution(client):
@@ -78,6 +243,7 @@ def test_suggest_after_reconfirming_does_not_discard_unresolved_contribution(cli
     assert suggested["stale_items"] == [stale] and suggested["allocations"][0]["suggestion"]
     assert data(client.get(url))["stale_items"] == [stale]
     data(client.post(f"{PROJECTS}/{pid}/stale-items:resolve", json={
+        "expected_event_ids": stale["event_ids"],
         "entity_type": "task", "entity_id": stale["entity_id"], "source_meeting_id": mid, "decision": "withdraw"}))
     assert not data(client.get(f"{PROJECTS}/{pid}/tasks"))
 
@@ -588,7 +754,9 @@ def test_withdraw_origin_clears_dangling_explicit_status(client, path):
                                  owner_status="explicit", due_date_status="explicit"))
     if path == "withdraw":
         data(gen(client, first, mode="regenerate", confirm_overwrite=True))
+        stale, = data(client.get(base))["stale_items"]
         data(client.post(base + "/stale-items:resolve", json=dict(
+            expected_event_ids=stale["event_ids"],
             entity_type="task", entity_id=task["id"], source_meeting_id=first, decision="withdraw")))
     else:
         data(client.delete(f"{BASE}/{first}" if path == "delete" else f"{base}/meetings/{first}"))

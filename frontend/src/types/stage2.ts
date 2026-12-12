@@ -132,6 +132,7 @@ export interface SuggestedTarget {
 }
 
 export interface AllocationOut {
+  needs_resync: boolean
   confirmed_at: string | null
   suggestion: SuggestedTarget | null
   applied_project_id: number | null
@@ -330,6 +331,7 @@ export type ConclusionEdit = ConclusionPayload & { expected_revision?: number | 
 
 export interface StaleProjectItem {
   id: number
+  event_ids: number[]
   project_id: number
   project_name: string
   entity_type: 'task' | 'conclusion'
@@ -340,7 +342,10 @@ export interface StaleProjectItem {
   source_meeting_title: string
   action_kind: 'created' | 'updated'
 }
-export type StaleResolution = Pick<StaleProjectItem, 'entity_type' | 'entity_id' | 'source_meeting_id'> & { decision: 'keep' | 'withdraw' }
+export type StaleResolution = Pick<StaleProjectItem, 'entity_type' | 'entity_id' | 'source_meeting_id'> & {
+  expected_event_ids: number[]
+  decision: 'keep' | 'withdraw'
+}
 
 export interface TaskResults {
   minutes_generate: Minutes

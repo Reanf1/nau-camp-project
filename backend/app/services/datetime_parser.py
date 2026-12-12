@@ -2,7 +2,10 @@
 import re
 from datetime import date, timedelta
 
-ABSOLUTE_DATE = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}\s*月\s*\d{1,2}\s*[日号]")
+CALENDAR_PART = r"(?:\d{1,2}|[一二两三四五六七八九十]{1,3})"
+MONTH_DAY = re.compile(rf"(?<![年\d零〇一二两三四五六七八九十])(?:(\d{{4}})\s*年\s*)?"
+                       rf"({CALENDAR_PART})\s*月\s*({CALENDAR_PART})\s*[日号]")
+ABSOLUTE_DATE = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|" + re.sub(r"\((?!\?)", "(?:", MONTH_DAY.pattern))
 COUNT = r"(?:[0-9]{1,7}|[零〇一二两三四五六七八九十百千]{1,12})"
 DURATION = re.compile(rf"(?<![\d.-])({COUNT})\s*(天|周|(?:个\s*)?(?:星期|工作日))\s*(?:后|内)"
                       r"|(?<![a-z])in\s+([0-9]{1,7})\s+(days?|weeks?)\b", re.I)
@@ -15,10 +18,20 @@ VAGUE = re.compile(r"尽快|近期|再看|待定|稍后|明后天|asap|soon|tbd"
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
+def _exact_count(number):
+    # “三五天”“一二日”等连写的数码可能是概数，不能直接按十进制拼接。
+    if not number.isascii() and len(number) > 1 and not any(place in number for place in "十百千"):
+        return None
+    return chinese_number(number)
+
+
 def _calendar_day(value, meeting_date):
-    md = re.fullmatch(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", value)
-    if meeting_date and md:
-        value = f"{meeting_date.year}年{md[1]}月{md[2]}日"
+    if md := MONTH_DAY.fullmatch(value):
+        year = md[1] or (meeting_date and meeting_date.year)
+        month, day = _exact_count(md[2]), _exact_count(md[3])
+        if not year or not month or not day:
+            return None
+        value = f"{year}年{month}月{day}日"
     full = re.fullmatch(r"(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?", value)
     if full:
         try:
@@ -28,11 +41,7 @@ def _calendar_day(value, meeting_date):
     if meeting_date is None:
         return None
     if duration := DURATION.fullmatch(value):
-        number = duration[1] or duration[3]
-        # “三五天”等连续汉字数码表示概数，不能当作三十五天。
-        if not number.isascii() and len(number) > 1 and not any(place in number for place in "十百千"):
-            return None
-        count = chinese_number(number)
+        count = _exact_count(duration[1] or duration[3])
         unit = duration[2] or duration[4]
         if count is None or "工作日" in unit:
             return None

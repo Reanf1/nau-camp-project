@@ -20,7 +20,7 @@ from app.schemas.projects import AllocationsOut
 from . import llm_client, project_ledger as ledger, project_llm, stale_items
 from .background import new_task
 from .meeting_service import audit, meeting_row, minutes_row
-from .project_store import check_project_names, invalid, project_row, refs_with_meetings, remember, replay, stale
+from .project_store import check_project_names, invalid, needs_resync, project_row, refs_with_meetings, remember, replay, stale
 
 
 def current(session, meeting):
@@ -78,6 +78,7 @@ def output(session, meeting, *, fresh_suggestions=None):
         fields = task_defaults(item)
         fields.update(
             minutes_item_id=iid,
+            needs_resync=bool(row and needs_resync(row, minutes)),
             item_type=item.item_type,
             content=item.content,
             item_status=item.status,
@@ -275,7 +276,8 @@ def _withdraw_other_events(session, meeting, item, previous, retained, projects)
     # 升级前一个事项可能产生多个旧审批记录；仅保留本次选择的目标，其余贡献全部撤回。
     by_project = defaultdict(list)
     for event in previous:
-        if event is not retained:
+        # 切换事项类型后，原类型的贡献单独复核，提交新类型归属不能顺带撤回。
+        if event is not retained and event.source_item_type in (None, item.item_type):
             by_project[event.project_id].append(event)
     for pid in sorted(by_project):
         for detail in ledger.withdraw(session, projects[pid], by_project[pid]):
@@ -301,13 +303,12 @@ def _submitted_fields(kind, choice):
     return body.model_dump(mode="json", exclude_unset=True) if body is not None else {}
 
 
-def _choice_payload(kind, payload, item, target, old, creating):
+def _choice_payload(kind, payload, item, target, previous_patch, creating):
     if kind == "task" and payload:
         # 用户只更正负责人或日期时，先推导其明确程度，再与原卡片默认值合并。
         payload = ledger.task_patch(payload, ledger.values(kind, target) if target else task_defaults(item))
     # 同一目标再次确认：用户本次指定的字段优先，其次是原有贡献，最后才是新建默认值。
-    if old:
-        payload = {**old.patch, **payload}
+    payload = {**previous_patch, **payload}
     if creating:
         defaults = {"content": item.content}
         if kind == "task":
@@ -323,6 +324,8 @@ def apply_choice(session, meeting, item, row, choice, project, previous, project
     kind = action.split("_")[1] if action else None
     target_id = choice.target_task_id or choice.target_conclusion_id
     old = _retained_event(session, previous, project.id, kind, action, target_id) if project else None
+    # 转正后选择新建时复用目标与事件顺序，字段从当前卡片重新取值。
+    previous_patch = old.patch if old and not (row.status == "superseded" and action.startswith("create_")) else {}
     _withdraw_other_events(session, meeting, item, previous, old, projects)
 
     row.project_id = project.id if project else None
@@ -343,7 +346,7 @@ def apply_choice(session, meeting, item, row, choice, project, previous, project
     target = ledger.get_entity(session, project, kind, target_id, allow_deleted=True) if target_id else None
     needs_rebuild = bool(target and target.deleted)
 
-    payload = _choice_payload(kind, payload, item, target, old, action.startswith("create_"))
+    payload = _choice_payload(kind, payload, item, target, previous_patch, action.startswith("create_"))
     if old:
         old.active = False
     target, event = ledger.write(
@@ -365,6 +368,11 @@ def confirm(db, mid, body):
         meeting = meeting_row(session, mid, lock=True)
         digest, cached = replay(session, scope, body)
         if cached:
+            # 旧版成功快照没有整组凭据，不能把当前事件冒充为旧页看到的事件。
+            for stale_item in cached.get("stale_items", []):
+                stale_item.setdefault("event_ids", [])
+            for row in cached["allocations"]:
+                row.setdefault("needs_resync", False)
             return cached
         minutes, items = current(session, meeting)
         if (minutes.revision_no, meeting.allocation_revision) != (

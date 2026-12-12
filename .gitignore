@@ -16,11 +16,8 @@ venv/
 !.env.example
 
 # ---- 数据库 ----
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
+*.db*
+*.sqlite*
 
 # ---- 运行时上传与缓存（录音、TTS 缓存等）----
 backend/storage/
