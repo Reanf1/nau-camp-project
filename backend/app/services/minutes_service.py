@@ -11,8 +11,8 @@ from app.models import AuditLog, MeetingDocument, MeetingSegment, Minutes, Minut
 from app.schemas.api import ItemOut, MinutesOut, Ref
 from .background import new_task
 from . import date_warnings, llm_client, project_store
-from .meeting_service import LOCK_FIELDS, latest_job, active_doc, audit, clear_lock, distinct_names, meeting_row, minutes_row, require_unlocked, snapshot
-from .mock_extractor import is_person_label
+from .meeting_service import LOCK_FIELDS, latest_job, active_doc, audit, checked_document, clear_lock, meeting_row, minutes_row, require_unlocked, snapshot
+from .transcript import metadata_participants
 from .datetime_parser import resolve_date
 from .grounder import Grounder, merge_refs, merge_summary_refs
 from .summary_builder import build_saved_summary, build_summary, saved_card_text
@@ -111,9 +111,13 @@ def generate(db, config, mid, body, queue=None):
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
         row = minutes_row(session, mid)
+        doc = checked_document(session, mid, body.expected_document_id)
+        revision = row.revision_no if row else 0
+        if body.expected_revision_no is not None and body.expected_revision_no != revision:
+            raise AppError(409, 40901, "纪要版本已更新", {"revision_no": revision})
         require_unlocked(row)
         job = latest_job(session, mid)
-        if (job and job.status != "confirmed") or not session.scalar(select(MeetingDocument.id).filter_by(active_meeting_id=mid)):
+        if (job and job.status != "confirmed") or not doc:
             raise AppError(409, 40905, "请先确认录音校对稿")
         regenerate = body.mode == "regenerate"
         scope = body.scope
@@ -132,7 +136,6 @@ def generate(db, config, mid, body, queue=None):
         overwrites = regenerate or bool(row and row.document_id)
         if queue:
             llm_client.require_available(config)
-        doc = active_doc(session, mid)
         if row is None:
             row = Minutes(meeting_id=mid)
             session.add(row)
@@ -169,7 +172,12 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
             sections = llm_client.extract_summary(db, config, rid, spans, metadata, cards, body.guidance)
             summary, refs = build_saved_summary(sections, cards, grounder, meeting_date, metadata)
         else:
+            if config.llm_mode == "mock":
+                # 全稿只核验一次，跨窗口也可引用开头的参会名单。
+                people = metadata_participants(grounder.text, spans, supplied=metadata["participants"])
+                metadata = {**metadata, "participants": people}
             result = llm_client.extract(db, config, rid, spans, metadata, body.guidance)
+            people = metadata["participants"] or metadata_participants(grounder.text, spans, result.participants)
             items = verify_items(result.items, grounder, meeting_date, metadata)
             if scope == "all":
                 summary, refs = build_summary(result.summary, items, grounder, meeting_date, metadata)
@@ -183,10 +191,9 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
             before = _view(session, row).model_dump(mode="json") if row.document_id else None
             if before:
                 before["status"] = "saved"
-            if overwrites:
-                date_warnings.clear(session, row.id)
             if scope != "summary":
                 if overwrites:
+                    date_warnings.clear(session, row.id)
                     session.execute(update(MinutesItem).where(MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None))
                                     .values(deleted_at=utcnow()))
                     project_store.supersede(session, mid)
@@ -199,8 +206,7 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
                     session.add(MinutesItem(minutes_id=rid, ordinal=ordinals[kind], **item))
                 row.document_id, row.needs_regenerate = current.id, False
                 if not meeting.participants:
-                    meeting.participants = [name for name in distinct_names(result.participants)
-                                            if is_person_label(name) and name in grounder.text]
+                    meeting.participants = people
             if scope != "items":
                 row.summary, row.summary_source_refs = summary, refs
             row.summary_needs_regenerate = scope == "items"
@@ -228,6 +234,22 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
 
 def _update_item(item, edit, grounder, meeting_date, index):
     fields = edit.model_fields_set
+    if "source_refs" in fields:
+        if edit.source_refs is None:
+            raise AppError(422, 42212, "出处须为数组")
+        refs = merge_refs(grounder.validate_manual(edit.source_refs, edit.content or item.content), grounder)
+    if item.id is not None:
+        # 先比较客户端回传值，避免同一截止日触发重新推算、覆盖原始相对时间。
+        values = edit.model_dump(exclude_unset=True, exclude={"id", "confirm", "confirmation_source"})
+        for key in ("content", "owner", "due_time_display"):
+            if isinstance(values.get(key), str):
+                values[key] = values[key].strip() or None
+        if "source_refs" in fields:
+            values["source_refs"] = refs
+        changed = {key for key, value in values.items() if value != getattr(item, key)}
+        if not changed and not edit.confirm and edit.confirmation_source in (None, item.confirmation_source):
+            return False
+        fields = changed
     if "content" in fields or item.id is None:
         if not (edit.content or "").strip():
             raise AppError(422, 42210, "条目内容不能为空", {"target": "item", "item_id": item.id,
@@ -266,9 +288,7 @@ def _update_item(item, edit, grounder, meeting_date, index):
         display = item.due_date.isoformat() if item.due_date else item.due_date_raw
         item.due_time_display = display[:128] if display else None
     if "source_refs" in fields:
-        if edit.source_refs is None:
-            raise AppError(422, 42212, "出处须为数组")
-        item.source_refs = merge_refs(grounder.validate_manual(edit.source_refs, item.content), grounder)
+        item.source_refs = refs
         if item.source_refs:
             item.evidence_status = "verified"
             if item.confidence >= 85 and item.confirmation_source != "unconfirmed":
@@ -284,11 +304,12 @@ def _update_item(item, edit, grounder, meeting_date, index):
         item.confidence = 100
         item.evidence_status = "verified" if item.source_refs else "manual"
         item.review_hint = None
-    elif item.item_type == "question" or (edit.id is None and edit.confirmation_source == "unconfirmed"):
+    elif item.item_type == "question" or edit.confirmation_source == "unconfirmed":
         item.confirmation_source = "unconfirmed"
     elif item.confirmation_source != "unconfirmed":
         item.confirmation_source = "manual_confirmed"
     item.is_manually_edited = True
+    return True
 
 
 def edit(db, rid, body):
@@ -317,7 +338,7 @@ def edit(db, rid, body):
         ids = [e.id for e in body.items if e.id is not None] + body.delete_item_ids
         if len(ids) != len(set(ids)) or any(i not in existing for i in ids):
             raise AppError(422, 42200, "条目编号重复、已删除或不属于本纪要")
-        date_warnings.clear(session, row.id, ids)
+        changed_ids = list(body.delete_item_ids)
         ordinals = Counter()
         for item in existing.values():
             ordinals[item.item_type] = max(ordinals[item.item_type], item.ordinal)
@@ -328,7 +349,10 @@ def edit(db, rid, body):
             else:
                 item = existing[e.id]
             previous_type = item.item_type
-            _update_item(item, e, grounder, meeting.meeting_date, index)
+            if not _update_item(item, e, grounder, meeting.meeting_date, index):
+                continue
+            if e.id is not None:
+                changed_ids.append(e.id)
             if not item.item_type:
                 raise AppError(422, 42200, "新增条目须指定类型")
             if e.id is None or previous_type != item.item_type:
@@ -336,6 +360,8 @@ def edit(db, rid, body):
                 item.ordinal = ordinals[item.item_type]
             if e.id is None:
                 session.add(item)
+        if changed_ids:
+            date_warnings.clear(session, row.id, changed_ids)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
         if body.delete_item_ids:
@@ -348,7 +374,7 @@ def edit(db, rid, body):
         refs = row.summary_source_refs
         if "summary" in body.model_fields_set:
             row.summary_needs_regenerate = False
-        elif body.items or body.delete_item_ids:
+        elif changed_ids or any(e.id is None for e in body.items):
             row.summary_needs_regenerate = True
         if "summary_source_refs" in body.model_fields_set:
             if body.summary_source_refs is None:

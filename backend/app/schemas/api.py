@@ -3,7 +3,7 @@ import re
 from datetime import date, datetime, timezone
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, PlainSerializer, computed_field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, PlainSerializer, computed_field, field_validator, model_validator
 
 from pydantic.json_schema import SkipJsonSchema
 
@@ -190,6 +190,8 @@ class MetadataExtractOut(Out):
 
 
 class DocumentCreate(TranscriptInput):
+    expected_document_id: int | None = None
+    expected_revision_no: int | None = None
     confirm_overwrite: bool = False
     speech_job_id: int | None = None
     speaker_map: SpeakerMap | None = None
@@ -203,8 +205,11 @@ class DocumentCreate(TranscriptInput):
 
 
 class Generate(Input):
+    expected_document_id: int | None = None
+    expected_revision_no: int | None = None
     mode: Literal["ensure", "regenerate"] = "ensure"
-    scope: Literal["all", "summary", "items"] = "all"
+    scope: Literal["all", "summary", "items"] = Field(
+        default="all", validation_alias=AliasChoices("scope", "regenerate_scope"))
     confirm_overwrite: bool = False
     guidance: str | None = Field(default=None, max_length=1000)
 
@@ -240,24 +245,24 @@ class Ref(Input):
 
 class ItemEdit(Input):
     id: int | None = None
-    item_type: Kind | None = None
-    content: str | None = None
+    item_type: Kind | SkipJsonSchema[None] = None
+    content: str | SkipJsonSchema[None] = None
     owner: str | None = Field(None, max_length=255)
-    owner_status: Presence | None = None
+    owner_status: Presence | SkipJsonSchema[None] = None
     due_date: date | None = None
     due_date_raw: str | None = None
-    due_date_status: Presence | None = None
+    due_date_status: Presence | SkipJsonSchema[None] = None
     due_time_display: str | None = Field(None, max_length=128)
     confirm: bool = False
     confirmation_source: Literal["manual_confirmed", "unconfirmed"] | None = None
-    status: str | None = Field(None, min_length=1, max_length=32)
-    source_refs: list[Ref] | None = None
+    status: Annotated[str, Field(min_length=1, max_length=32)] | SkipJsonSchema[None] = None
+    source_refs: list[Ref] | SkipJsonSchema[None] = None
 
 
 class MinutesEdit(Input):
     revision_no: int = Field(ge=0)
-    summary: str | None = None
-    summary_source_refs: list[Ref] | None = None
+    summary: str | SkipJsonSchema[None] = None
+    summary_source_refs: list[Ref] | SkipJsonSchema[None] = None
     items: list[ItemEdit] = Field(default_factory=list)
     delete_item_ids: list[int] = Field(default_factory=list)
 

@@ -19,7 +19,7 @@ from .materials import topic
 from .audio_file import check_audio
 from .background import detail as task_detail, new_task
 from . import asr_client
-from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, save_document, confirm_job
+from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, checked_replacement, save_document, confirm_job
 
 
 MIMES = dict(mp3="audio/mpeg", wav="audio/wav", m4a="audio/mp4", ogg="audio/ogg",
@@ -213,12 +213,12 @@ def confirm(db, config, mid, jid, body):
         job = row(session, jid, lock=True)
         if job.meeting_id != mid:
             raise AppError(404, 40401, "此会议没有该录音")
-        did = session.scalar(select(MeetingDocument.id).where(MeetingDocument.active_meeting_id == mid))
+        old, minutes = checked_replacement(session, mid, body)
+        did = old.id if old else None
         if latest_job(session, mid).id != jid:
             raise AppError(409, 40903, "会议已有更新的录音")
         if did != (job.confirmed_document_id or job.base_document_id) and not body.confirm_overwrite:
             raise AppError(409, 40908, "原文版本已变化，请确认覆盖")
-        doc = save_document(session, meeting, raw, config.t1_max_chars, body.confirm_overwrite,
-                            body.speaker_map, body.uncertain_segments)
+        doc = save_document(session, meeting, old, minutes, raw, config.t1_max_chars, body)
         confirm_job(job, doc, body.speaker_map)
         return doc

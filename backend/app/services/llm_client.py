@@ -19,9 +19,9 @@ from app.schemas.llm import Extraction, SummarySections
 from .summary_builder import as_sections
 from . import minutes_merge
 from .meeting_service import distinct_names
-from .mock_extractor import metadata_participants, mock_extract, mock_metadata, mock_summary
+from .mock_extractor import mock_extract, mock_metadata, mock_summary
 from .background import batch_progress
-from .transcript import prepare, sentence_spans
+from .transcript import metadata_participants, prepare, sentence_spans
 
 PROMPT_VERSION = "minutes-v3.8"
 CHUNK_CHARS = 5000
@@ -302,7 +302,7 @@ def extract(db, config, minutes_id, segments, metadata, guidance=None):
                 {"segment_index": s.segment_index, "speaker": s.speaker, "text": s.text} for s in batch]}
             if guidance:
                 payload["user_guidance"] = guidance
-            yield json.dumps(payload, ensure_ascii=False), partial(mock_extract, batch)
+            yield json.dumps(payload, ensure_ascii=False), partial(mock_extract, batch, metadata["participants"])
 
     deadline = time.monotonic() + config.llm_total_timeout_seconds
     results = _call_batches(db, config, minutes_id, PROMPT, batches(), Extraction.model_validate_json,

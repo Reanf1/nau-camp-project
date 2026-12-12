@@ -11,8 +11,8 @@
 | 角色 | 负责范围 | 严禁越界 | 模型与线程策略 |
 | --- | --- | --- | --- |
 | **主控（Orchestrator）** | 与用户对齐需求、拆解任务、调度各角色智能体、验收审查、启动服务与 Git 提交 | **不直接手写/修改业务代码** | 当前主控会话 |
-| **后端开发智能体** | `backend/`、`db/`、`docs/stage2-api.md`（接口契约与 Schema） | 严禁修改 `frontend/` | 固定复用 Codex 后端线程（`gpt-6.2-astra` · `ultra` + `priority`）：`thread:delegated-task:command%3Amcp%3Accb74875-678d-402f-b7ac-3e96ed346955%3Adelegate-task%3A856a1a34-781f-48b0-938f-7bb0aca9ae42` |
-| **前端开发智能体** | `frontend/`（页面、组件、样式、前端单测） | 严禁修改 `backend/` | 固定复用 Codex 前端线程（`gpt-6.2-astra` · `ultra` + `priority`）：`thread:delegated-task:command%3Amcp%3Accb74875-678d-402f-b7ac-3e96ed346955%3Adelegate-task%3A99966537-ca69-4708-b578-820d1f6f9d47` |
+| **后端开发智能体** | `backend/`、`db/`、`docs/stage2-api.md`（接口契约与 Schema） | 严禁修改 `frontend/` | 固定复用 Codex 后端线程（`gpt-6.3-astra` · `ultra` + `priority`）：`thread:delegated-task:command%3Amcp%3Accb74875-678d-402f-b7ac-3e96ed346955%3Adelegate-task%3A856a1a34-781f-48b0-938f-7bb0aca9ae42` |
+| **前端开发智能体** | `frontend/`（页面、组件、样式、前端单测） | 严禁修改 `backend/` | 固定复用 Codex 前端线程（`gpt-6.3-astra` · `ultra` + `priority`）：`thread:delegated-task:command%3Amcp%3Accb74875-678d-402f-b7ac-3e96ed346955%3Adelegate-task%3A99966537-ca69-4708-b578-820d1f6f9d47` |
 | **测试 / 验收智能体** | 独立回归测试、端到端用例与浏览器验收检查 | 不混任业务功能开发 | 单独固定测试角色（或主控使用隔离库执行实测） |
 
 ### 跨前后端需求的执行顺序

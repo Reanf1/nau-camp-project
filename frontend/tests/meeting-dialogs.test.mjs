@@ -124,7 +124,7 @@ test('编辑原文认领同一录音，覆盖取消保留草稿，确认后刷�
     assert.equal(state.latest.id, 6)
     assert.equal(state.minutes.document_id, 5)
   })
-  assert.deepEqual(bodies, [false, true].map(confirm_overwrite => ({ ...source, confirm_overwrite })))
+  assert.deepEqual(bodies, [false, true].map(confirm_overwrite => ({ ...source, confirm_overwrite, expected_document_id: 5, expected_revision_no: 0 })))
   assert.deepEqual(reads.sort(), ['/v1/meetings/2', '/v1/meetings/2/document', '/v1/meetings/2/minutes'])
   assert.match(html, /查看\/重校原录音/)
   assert.match(html, /原文已改，待重新生成/)
@@ -233,9 +233,11 @@ test('同组 AI 建议共用一份名称，手动加入的事项一起确认，�
   await panel.confirm(); assert.deepEqual(panel.changed, [])
   assert.equal(submissions.length, 2); assert.deepEqual(submissions[0], submissions[1])
   assert.deepEqual(submissions[0].new_projects, [{ draft_key: 'night', name: '北区夜班调度' }])
-  assert.deepEqual(submissions[0].allocations.map(a => [a.minutes_item_id, a.decision, a.draft_key, a.project_id]),
+  assert.deepEqual(submissions[0].allocations[2], { minutes_item_id: 3, decision: 'unassign' })
+  const assigned = submissions[0].allocations.filter(a => a.decision !== 'unassign')
+  assert.deepEqual(assigned.map(a => [a.minutes_item_id, a.decision, a.draft_key, a.project_id]),
     [1, 2, 4].map(id => [id, 'assign_new', 'night', undefined]))
-  assert.deepEqual(submissions[0].allocations.map(a => a.conclusion_payload.note), ['周五首发', '周三开始执行', undefined])
+  assert.deepEqual(assigned.map(a => a.conclusion_payload.note), ['周五首发', '周三开始执行', undefined])
 })
 
 test('手动新建留在本页，共用草稿按事项顺序接棒，移除最后一个引用即取消新建', async () => {
@@ -1090,4 +1092,410 @@ test('保存后离开遇到处理中会提示，连续定位失败仅响应最�
     events.dispatchEvent(new Event('popstate')); await nextTick()
     assert.equal(s.tab, 'minutes')
   }, {}, '/meetings/2')
+})
+
+const savedCopy = { status: 'saved', id: 3, document_id: 4, revision_no: 7, summary: '交接安排', summary_source_refs: [],
+  action_items: [], pending_items: [], conclusions: [] }
+const freshDoc = { ...originalDoc, id: 9, version: 3, raw_text: '周二交接' }
+const freshCopy = { ...savedCopy, revision_no: 8, document_id: 9, summary: '交接日期改为周二' }
+
+// 模拟另一窗口保存后的真实 HTTP 冲突，不能直接拿错误包中的编号覆盖本地依据。
+function versionConflict(config, code = 40901, data = { document_id: 9, revision_no: 8 }) {
+  throw new axios.AxiosError('Conflict', 'ERR_BAD_REQUEST', config, null, {
+    status: 409, headers: {}, data: { code, message: '版本已更新', data },
+  })
+}
+
+test('原文替换冲突只在弹窗提示，读取失败和重试都保留原文与纪要草稿', async () => {
+  const { answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  let view, review, offline = true
+  const writes = []
+  respond = config => {
+    if (config.url.endsWith('/documents')) {
+      writes.push(JSON.parse(config.data))
+      if (writes.length === 1) versionConflict(config)
+      return { code: 0, data: { ...freshDoc, id: 10 } }
+    }
+    if (config.url.endsWith('/minutes') && offline) return { code: 50301 }
+    return { code: 0, data: config.url.endsWith('/document') ? freshDoc : freshCopy }
+  }
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingVersionReview') review = s
+    if (name !== 'MeetingWorkbenchView') return
+    view = s
+    s.loading = false; s.meeting = { ...textMeeting }; s.latest = originalDoc; s.acceptMinutes({ ...savedCopy })
+    s.draft.summary = '手改摘要'
+    s.editDocument()
+    s.docSource.text = '手改原文'
+    const save = s.saveDocument()
+    answer('accept')
+    assert.equal(await save, false)
+    assert.ok(s.docEditor && s.docConflict)
+    assert.equal(s.error, ''); assert.equal(s.canSaveDocument, false)
+  })
+  assert.equal(html.match(/role="alert"/g)?.length, 1)
+  assert.match(html, /手改原文.*读取最新原文和纪要/s)
+  await review.read()
+  assert.ok(review.failed && view.docConflict)
+  assert.equal(view.latest.id, 5)
+  offline = false
+  await review.read()
+  assert.equal(view.latest.id, 9)
+  assert.equal(view.minutes.revision_no, 7)
+  assert.equal(view.draft.summary, '手改摘要')
+  assert.equal(view.docSource.text, '手改原文')
+  assert.equal(writes.length, 1)
+  const retry = view.saveDocument()
+  answer('accept')
+  assert.equal(await retry, true)
+  assert.deepEqual(writes, [[5, 7], [9, 8]].map(([expected_document_id, expected_revision_no]) =>
+    ({ expected_document_id, expected_revision_no, raw_text: '手改原文', confirm_overwrite: true })))
+})
+
+test('录音重校覆盖仍校验生效原文，冲突保留校对稿和姓名，建会草稿不附版本', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const job = { id: 12, raw_text: '说话人 1：下周交接。', raw_segments_json: [], status: 'pending_review' }
+  const writes = []
+  let panel, review
+  globalThis.window = { clearTimeout }
+  try {
+    respond = config => {
+      if (config.url.endsWith(':confirm')) {
+        writes.push(JSON.parse(config.data))
+        if (writes.length === 1) return { code: 40908 }
+        return versionConflict(config)
+      }
+      return { code: 0, data: config.url.endsWith('/document') ? freshDoc : freshCopy }
+    }
+    const html = await render('AudioProofreadPanel', async (name, s) => {
+      if (name === 'MeetingVersionReview') review = s
+      if (name !== 'AudioProofreadPanel') return
+      panel = s
+      s.sync(job); s.loading = false; s.names['说话人 1'] = '陈晨'
+      s.finalText = '说话人 1：周五交接。'
+      const save = s.confirm()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.ok(decision.value); answer('accept')
+      assert.equal(await save, false)
+      assert.equal(s.finalText, '陈晨：周五交接。')
+      assert.equal(s.names['说话人 1'], '陈晨')
+    }, { meetingId: 2, latest: originalDoc })
+    assert.equal(html.match(/role="alert"/g)?.length, 1)
+    assert.match(html, /读取最新原文和纪要/)
+    await review.read()
+    assert.equal(panel.finalText, '陈晨：周五交接。')
+    assert.equal(await panel.confirm(), false)
+    assert.deepEqual(writes.map(w => [w.expected_document_id, w.expected_revision_no, w.confirm_overwrite]),
+      [[5, 0, undefined], [5, 0, true], [9, 8, undefined]])
+    await render('AudioProofreadPanel', (name, s) => {
+      if (name !== 'AudioProofreadPanel') return
+      s.sync(job)
+      assert.ok(!('expected_document_id' in s.draftProof()))
+      assert.ok(!('expected_revision_no' in s.draftProof()))
+    })
+  } finally { delete globalThis.window }
+})
+
+const unchangedDoc = { ...originalDoc, id: 1 }
+const firstMinutes = { ...savedCopy, document_id: 1, revision_no: 1 }
+const updatedSummary = { ...firstMinutes, revision_no: 2, summary: '其他窗口修改的摘要' }
+
+test('另一窗口只保存摘要时，替换原文保留输入，核对后按纪要第 2 版重试', async () => {
+  const { answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const writes = []
+  let view, review
+  respond = config => {
+    if (config.url.endsWith('/documents')) {
+      const body = JSON.parse(config.data)
+      writes.push(body)
+      if (body.expected_revision_no !== 2) return versionConflict(config, 40901, { revision_no: 2 })
+      return { code: 0, data: freshDoc }
+    }
+    return { code: 0, data: config.url.endsWith('/document') ? unchangedDoc : updatedSummary }
+  }
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingVersionReview') review = s
+    if (name !== 'MeetingWorkbenchView') return
+    view = s
+    s.loading = false; s.meeting = { ...textMeeting }; s.latest = unchangedDoc; s.acceptMinutes({ ...firstMinutes })
+    s.editDocument(); s.docSource.text = '窗口一的原文草稿'
+    const save = s.saveDocument()
+    answer('accept')
+    assert.equal(await save, false)
+    assert.ok(s.docEditor && s.docConflict)
+    assert.equal(s.minutes.revision_no, 1)
+  })
+  assert.equal(html.match(/role="alert"/g)?.length, 1)
+  assert.deepEqual(writes.map(w => [w.expected_document_id, w.expected_revision_no]), [[1, 1]])
+  await review.read()
+  assert.equal(view.minutes.summary, updatedSummary.summary)
+  assert.equal(view.docSource.text, '窗口一的原文草稿')
+  assert.equal(writes.length, 1)
+  const retry = view.saveDocument()
+  answer('accept')
+  assert.equal(await retry, true)
+  assert.deepEqual(writes[1], { ...writes[0], expected_revision_no: 2 })
+})
+
+test('另一窗口只保存摘要时，录音覆盖校验纪要版本，核对后保留校对稿再确认', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const job = { id: 12, raw_text: '本周交接。', raw_segments_json: [], status: 'pending_review' }
+  const writes = []
+  let panel, review
+  respond = config => {
+    if (config.url.endsWith(':confirm')) {
+      const body = JSON.parse(config.data)
+      writes.push(body)
+      if (!body.confirm_overwrite) return { code: 40908 }
+      if (body.expected_revision_no !== 2) return versionConflict(config, 40901, { revision_no: 2 })
+      return { code: 0, data: freshDoc }
+    }
+    if (config.url.endsWith('/12')) return { code: 0, data: { ...job, status: 'confirmed', final_text: '周二交接' } }
+    return { code: 0, data: config.url.endsWith('/document') ? unchangedDoc : updatedSummary }
+  }
+  async function overwrite() {
+    const request = panel.confirm()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(decision.value); answer('accept')
+    return request
+  }
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingWorkbenchView') {
+      s.loading = false; s.meeting = { ...textMeeting }; s.latest = unchangedDoc; s.acceptMinutes({ ...firstMinutes })
+      s.audioOpened = true
+    }
+    if (name === 'MeetingVersionReview') review = s
+    if (name !== 'AudioProofreadPanel') return
+    panel = s
+    s.sync(job); s.loading = false; s.finalText = '周二交接'
+    assert.equal(await overwrite(), false)
+    assert.ok(s.conflict)
+    assert.equal(s.finalText, '周二交接')
+  })
+  assert.equal(html.match(/role="alert"/g)?.length, 1)
+  assert.deepEqual(writes.map(w => [w.expected_document_id, w.expected_revision_no]), [[1, 1], [1, 1]])
+  await review.read()
+  assert.equal(review.copy.summary, updatedSummary.summary)
+  assert.equal(panel.finalText, '周二交接')
+  assert.equal(writes.length, 2)
+  globalThis.window = { clearTimeout }
+  try { assert.equal(await overwrite(), true) } finally { delete globalThis.window }
+  assert.deepEqual(writes.slice(2), writes.slice(0, 2).map(body => ({ ...body, expected_revision_no: 2 })))
+})
+
+test('重生成三个范围均按生效原文和已保存纪要校验，冲突留在弹窗，核对后才按新版本提交', async () => {
+  const { generateMinutes } = await vite.ssrLoadModule('/src/api/stage1.ts')
+  for (const scope of ['all', 'summary', 'items']) {
+    let view, review
+    const requests = []
+    respond = config => {
+      if (config.url.endsWith(':generate')) {
+        requests.push([config.params.background, JSON.parse(config.data)])
+        return versionConflict(config)
+      }
+      return { code: 0, data: config.url.endsWith('/document') ? freshDoc : freshCopy }
+    }
+    const html = await render('MeetingWorkbenchView', async (name, s) => {
+      if (name === 'MeetingVersionReview') review = s
+      if (name !== 'MeetingWorkbenchView') return
+      view = s
+      s.loading = false; s.meeting = { ...textMeeting }; s.latest = originalDoc; s.acceptMinutes(savedCopy)
+      if (scope === 'items') s.draft.summary = '未保存的手写摘要'
+      await s.openRegenerate(scope)
+      s.guidance = '  标出改期原因  '
+      await s.confirmRegenerate()
+      assert.ok(s.regenerateOpen && s.regenerateConflict)
+      assert.equal(s.guidance, '  标出改期原因  ')
+      assert.equal(s.regenerateScope, scope)
+      assert.equal(s.error, '')
+      await s.confirmRegenerate()
+      assert.equal(requests.length, 1)
+    })
+    assert.equal(html.match(/role="alert"/g)?.length, 1)
+    assert.match(html, /标出改期原因.*读取最新原文和纪要/s)
+    await review.read()
+    if (scope === 'items') {
+      assert.equal(view.minutes.revision_no, savedCopy.revision_no)
+      assert.equal(view.draft.summary, '未保存的手写摘要')
+    } else assert.equal(view.minutes.summary, freshCopy.summary)
+    assert.equal(view.guidance, '  标出改期原因  ')
+    assert.equal(requests.length, 1)
+    await view.confirmRegenerate()
+    const before = { mode: 'regenerate', scope, confirm_overwrite: true, guidance: '标出改期原因', expected_document_id: 5, expected_revision_no: 7 }
+    const after = { ...before, expected_document_id: 9, expected_revision_no: 8 }
+    await assert.rejects(generateMinutes(2, after, false), { code: 40901 })
+    assert.deepEqual(requests, [[true, before], [true, after], [false, after]])
+  }
+})
+
+test('上传文件替换原文时携带原文和纪要版本，首次建会不带版本', async () => {
+  const { createMeeting, replaceDocument } = await vite.ssrLoadModule('/src/api/stage1.ts')
+  const source = { file: new File(['周二交接'], '交接.txt') }
+  const forms = []
+  respond = ({ data }) => { forms.push(data); return { code: 0, data: {} } }
+  await createMeeting(source, { title: '交接', meeting_datetime: '2026-12-03T09:00' })
+  await replaceDocument(2, source, true, { expected_document_id: 5, expected_revision_no: 7 })
+  assert.equal(forms[0].has('expected_document_id'), false)
+  assert.equal(forms[0].has('expected_revision_no'), false)
+  assert.equal(forms[1].get('expected_document_id'), '5')
+  assert.equal(forms[1].get('expected_revision_no'), '7')
+  assert.equal(forms[1].get('file').name, '交接.txt')
+})
+
+test('更新任务与结论按各自版本提交，归属冲突重读后保留整批草稿、共建项目和手填字段', async () => {
+  const rows = [1, 2, 3, 4].map(id => ({ minutes_item_id: id, item_type: id === 1 ? 'action_item' : 'conclusion',
+    content: '交接事项' + id, source_refs: [], confirmed_at: null }))
+  const task = { id: 15, revision_no: 4, task_code: 'T-015', title: '核对数量', owner: '张工', status: 'todo' }
+  const conclusion = { id: 15, revision_no: 10, conclusion_code: 'C-015', content: '先发样件' }
+  for (const code of [40901, 40903]) {
+    let panel, failRead = false
+    const writes = []
+    respond = config => {
+      const { url, data } = config
+      const fresh = writes.length > 0
+      if (url.endsWith(':confirm')) {
+        writes.push(JSON.parse(data))
+        if (!fresh) return versionConflict(config, code)
+        return { code: 0, data: { allocations: rows.map(r => ({ ...r, confirmed_at: '2026-12-12T01:00:00Z' })) } }
+      }
+      if (url.endsWith('/projects')) return { code: 0, data: [{ id: 8, name: '仓库交接' }] }
+      if (url.endsWith('/tasks')) return { code: 0, data: [fresh ? { ...task, revision_no: 5, owner: '李工', status: 'done' } : task] }
+      if (url.endsWith('/conclusions')) return failRead ? { code: 50301 } : { code: 0, data: [
+        fresh ? { ...conclusion, revision_no: 11, content: '本周发样件' } : conclusion] }
+      return { code: 0, data: { minutes_revision: fresh ? 3 : 2, allocation_revision: fresh ? 9 : 8, allocations: rows } }
+    }
+    const html = await render('AllocationPanel', async (name, s) => {
+      if (name !== 'AllocationPanel') return
+      panel = s
+      await s.load()
+      await s.selectProject(rows[0], 8); s.selectTarget(rows[0], 'update_task', 15)
+      await s.selectProject(rows[1], 8); s.selectTarget(rows[1], 'update_conclusion', 15)
+      s.choices[1].fields.owner = '陈工'
+      s.choices[2].fields.note = '保留一套'
+      s.changeDecision(rows[2], 'assign_new')
+      s.choices[3].newProject.name = '样件验收'
+      await s.selectProject(rows[3], s.choices[3].newProject.draft_key)
+      s.choices[4].fields.note = '交接说明'
+      const snapshot = JSON.stringify(s.choices)
+      assert.equal(await s.confirm(), false)
+      assert.equal(JSON.stringify(s.choices), snapshot)
+      assert.equal(await s.confirm(), false)
+      assert.equal(writes.length, 1)
+    }, { meetingId: 2 })
+    assert.equal(html.match(/role="alert"/g)?.length, 1)
+    assert.match(html, /归属草稿已保留.*读取最新归属和项目条目/s)
+    assert.deepEqual(writes[0].allocations.map(row => row.expected_target_revision), [4, 10, undefined, undefined])
+    failRead = true; await panel.load()
+    assert.ok(panel.conflict)
+    assert.equal(panel.items[8].tasks[0].revision_no, 4)
+    assert.equal(panel.choices[4].fields.note, '交接说明')
+    failRead = false; await panel.load()
+    assert.equal(panel.conflict, false)
+    assert.equal(writes.length, 1)
+    assert.equal(panel.items[8].tasks[0].owner, '李工')
+    assert.equal(panel.choices[1].fields.owner, '陈工')
+    assert.equal(panel.choices[1].fields.status, 'done')
+    assert.equal(panel.items[8].conclusions[0].content, '本周发样件')
+    assert.equal(panel.choices[2].fields.note, '保留一套')
+    assert.equal(panel.choices[2].fields.content, rows[1].content)
+    assert.equal(panel.choices[3].newProject, panel.choices[4].newProject)
+    assert.equal(panel.choices[4].newProject.name, '样件验收')
+    assert.equal(await panel.confirm(), true)
+    assert.notEqual(writes[1].request_id, writes[0].request_id)
+    assert.deepEqual(writes[1].allocations.map(row => row.expected_target_revision), [5, 11, undefined, undefined])
+    assert.deepEqual(writes[1].allocations[0].task_payload, { owner: '陈工' })
+    assert.deepEqual(writes[1].allocations[1].conclusion_payload, { content: rows[1].content, note: '保留一套' })
+    assert.deepEqual([writes[1].expected_minutes_revision, writes[1].expected_allocation_revision], [3, 9])
+    assert.deepEqual(panel.confirmable, [])
+  }
+})
+
+test('改稿后保留旧条目，未确认的暂不归属可主动确认，已确认且无修改时禁用', async () => {
+  const time = '2026-12-12T01:00:00Z'
+  const rows = [1, 2, 3].map(id => ({ minutes_item_id: id, item_type: 'conclusion', content: '交接事项' + id,
+    source_refs: [], confirmed_at: id === 3 ? time : null }))
+  const writes = []
+  let panel, kept = false
+  respond = ({ url, method, data }) => {
+    if (url.endsWith('/projects')) return { code: 0, data: [] }
+    if (method === 'post') writes.push(JSON.parse(data))
+    return { code: 0, data: { minutes_revision: 8, allocation_revision: kept ? 5 : 4,
+      stale_items: kept ? [] : [{ id: 8, title: '旧条目' }],
+      allocations: writes.length ? rows.map(row => ({ ...row, confirmed_at: time })) : rows } }
+  }
+  const before = await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    panel = s
+    await s.load()
+    kept = true; await s.refreshStale()
+    assert.deepEqual(s.changed, [])
+    assert.deepEqual(s.confirmable, [1, 2])
+    s.changeDecision(rows[0], 'assign_existing'); s.changeDecision(rows[0], 'unassign')
+    assert.deepEqual(s.changed, [])
+    assert.deepEqual(s.confirmable, [1, 2])
+    await s.confirm(true)
+    assert.equal(writes.length, 0)
+  }, { meetingId: 2 })
+  assert.match(before, /<button class="primary">确认归属<\/button>/)
+  assert.equal(await panel.confirm(), true)
+  assert.deepEqual(writes[0].allocations, [1, 2].map(minutes_item_id => ({ minutes_item_id, decision: 'unassign' })))
+  assert.equal(writes[0].expected_allocation_revision, 5)
+  assert.deepEqual(panel.confirmable, [])
+  await panel.confirm()
+  const after = await render('AllocationPanel', async (name, s) => {
+    if (name === 'AllocationPanel') await s.load()
+  }, { meetingId: 2 })
+  assert.equal(writes.length, 1)
+  assert.match(after, /<button class="primary" disabled>确认归属<\/button>/)
+})
+
+test('归属草稿重建期间缺行不报错，不提交不完整的决定或缺少版本的更新', async () => {
+  const row = { minutes_item_id: 8, item_type: 'action_item', content: '交接核对', confirmed_at: null, source_refs: [] }
+  const writes = []
+  respond = ({ method, url }) => {
+    if (method === 'post') writes.push(url)
+    return { code: 0, data: url.endsWith('/allocations') ? { allocations: [row] } : url.endsWith('/tasks') ? [{ id: 1, title: '核对' }] : [] }
+  }
+  const html = await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    await s.selectProject(row, 2); s.selectTarget(row, 'update_task', 1)
+    assert.equal(await s.confirm(), false)
+    assert.match(s.error, /重新选择/)
+    delete s.choices[8]
+    s.changeDecision(row, 'unassign'); await s.selectProject(row, 2); s.selectTarget(row, 'update_task')
+    assert.equal(await s.confirm(), false)
+    assert.equal(s.projectIssue, undefined)
+  }, { meetingId: 2 })
+  assert.deepEqual(writes, [])
+  assert.match(html, /<button class="primary" disabled>确认归属<\/button>/)
+})
+
+test('冲突后原事项已移除时可保留全部草稿，明确放弃后同组事项继续编辑项目名', async () => {
+  const { decision, answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
+  const rows = [1, 2].map(id => ({ minutes_item_id: id, item_type: 'conclusion', content: '交接事项' + id, source_refs: [], confirmed_at: null }))
+  let stale = false
+  respond = config => {
+    if (config.method === 'post') { stale = true; return versionConflict(config, 40903) }
+    return { code: 0, data: config.url.endsWith('/projects') ? [] : { allocations: stale ? rows.slice(1) : rows } }
+  }
+  await render('AllocationPanel', async (name, s) => {
+    if (name !== 'AllocationPanel') return
+    await s.load()
+    s.changeDecision(rows[0], 'assign_new')
+    s.choices[1].newProject.name = '仓库交接'
+    await s.selectProject(rows[1], s.choices[1].newProject.draft_key)
+    s.choices[2].fields.note = '周五转交'
+    assert.equal(await s.confirm(), false)
+    for (const choice of ['cancel', 'accept']) {
+      const reload = s.load()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.match(decision.value.title, /已移除/)
+      answer(choice); await reload
+      assert.deepEqual(s.changed, choice === 'cancel' ? [1, 2] : [2])
+      assert.equal(s.choices[2].newProject.name, '仓库交接')
+      assert.equal(s.choices[2].fields.note, '周五转交')
+    }
+    assert.equal(s.choices[2].decision, 'assign_new')
+  }, { meetingId: 2 })
 })

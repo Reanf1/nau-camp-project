@@ -383,3 +383,80 @@ def test_poll_timeout_preserves_upload(client, config, monkeypatch):
     jid = response.json()["data"]["job_id"]
     assert data(client.get(f"/api/v1/speech/jobs/{jid}"))["status"] == "failed"
     assert client.get(f"/api/v1/speech/jobs/{jid}/audio").content == MP3
+
+
+@pytest.mark.parametrize("entry", ["json", "multipart", "upload", "meeting_audio", "job"])
+@pytest.mark.parametrize("version", ["document_id", "revision_no"])
+def test_replace_rejects_stale_version_even_with_overwrite(client, entry, version):
+    mid = create(client, "初稿")["id"]
+    base = f"{BASE}/{mid}"
+    first = data(client.get(base + "/document"))
+    url = base + "/documents"
+    fields = dict(confirm_overwrite=True, expected_document_id=first["id"])
+    if version == "document_id":
+        current = data(client.post(url, json={"raw_text": "新稿", "expected_document_id": first["id"]}))
+        expected = current["id"]
+    else:
+        # 另一窗口只保存摘要，原文 ID 不变。
+        current = first
+        minutes = data(gen(client, mid))
+        fields["expected_revision_no"] = minutes["revision_no"]
+        saved = data(client.patch(f"/api/v1/minutes/{minutes['id']}", json={
+            "revision_no": minutes["revision_no"], "summary": "甲窗口已核对摘要"}))
+        expected = saved["revision_no"]
+    if entry in ("meeting_audio", "job"):
+        jid = data(upload(client, mid))["id"]
+        url = f"{base}/audio/{jid}:confirm" if entry == "meeting_audio" else f"/api/v1/speech/jobs/{jid}:confirm"
+        fields["final_text"] = "校对稿"
+        args = {"json": fields}
+    elif entry == "json":
+        fields["raw_text"] = "旧窗口"
+        args = {"json": fields}
+    else:
+        url += "/upload" if entry == "upload" else ""
+        args = {"data": fields, "files": {"file": ("记录.txt", "旧窗口".encode())}}
+    response = client.post(url, **args)
+    err(response, 409, 40901)
+    assert response.json()["data"] == {version: expected}
+    assert data(client.get(base + "/document")) == current
+    if version == "revision_no":
+        assert data(client.get(base + "/minutes")) == saved
+    if entry in ("meeting_audio", "job"):
+        assert data(client.get(f"/api/v1/speech/jobs/{jid}"))["status"] == "pending_review"
+    fields["expected_" + version] = expected
+    assert data(client.post(url, **args))["version"] == current["version"] + 1
+
+
+def test_concurrent_replacements_share_a_base_version(client):
+    from threading import Barrier
+
+    mid = create(client, "原文")["id"]
+    base = f"{BASE}/{mid}"
+    original = data(client.get(base + "/document"))
+    ready = Barrier(2)
+
+    def replace(text):
+        ready.wait(timeout=5)
+        return client.post(base + "/documents", json={"raw_text": text, "expected_document_id": original["id"]})
+
+    with ThreadPoolExecutor(2) as pool:
+        saved, rejected = sorted(pool.map(replace, ["第一稿", "第二稿"]), key=lambda r: r.status_code)
+    current = data(saved)
+    err(rejected, 409, 40901)
+    assert rejected.json()["data"] == {"document_id": current["id"]}
+    assert current["version"] == 2 and data(client.get(base + "/document")) == current
+
+
+def test_replace_unsaved_revision_is_zero_and_null_skips_guard(client):
+    mid = create(client, "初稿")["id"]
+    url = f"{BASE}/{mid}/documents"
+    conflict = client.post(url, json={"raw_text": "旧窗口", "expected_revision_no": 1})
+    err(conflict, 409, 40901)
+    assert conflict.json()["data"] == {"revision_no": 0}
+    assert data(client.post(url, json={"raw_text": "更新", "expected_revision_no": 0}))["version"] == 2
+    data(gen(client, mid))
+    assert data(client.post(url, json={"raw_text": "再更新", "confirm_overwrite": True,
+                                      "expected_revision_no": None}))["version"] == 3
+    job = data(upload(client, mid))
+    assert data(client.post(f"/api/v1/speech/jobs/{job['id']}:confirm", json={
+        "final_text": "录音稿", "confirm_overwrite": True, "expected_revision_no": None}))["version"] == 4

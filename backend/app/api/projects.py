@@ -76,6 +76,15 @@ def transcribe(request: Request, job_id: int, background: bool = False):
     return ok(speech_service.transcribe(request.app.state.db, request.app.state.settings, job_id, request.app.state.queue if background else None))
 
 
+@router.post("/speech/jobs/{job_id}:confirm", response_model=Envelope[DocumentOut])
+def confirm_job(request: Request, job_id: int, body: SpeechConfirm):
+    with request.app.state.db.read() as session:
+        mid = speech_service.row(session, job_id).meeting_id
+    if mid is None:
+        raise AppError(409, 40903, "请先将录音关联到会议")
+    return ok(speech_service.confirm(request.app.state.db, request.app.state.settings, mid, job_id, body))
+
+
 @router.post("/meetings/{meeting_id}/audio/{job_id}:confirm", response_model=Envelope[DocumentOut])
 def confirm_audio(request: Request, meeting_id: int, job_id: int, body: SpeechConfirm):
     return ok(speech_service.confirm(request.app.state.db, request.app.state.settings, meeting_id, job_id, body))

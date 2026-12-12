@@ -47,13 +47,13 @@ def test_background_minutes_progress_and_allocation(client, config, monkeypatch)
     original = llm_client.mock_extract
     count = 0
 
-    def pause(batch):
+    def pause(batch, participants):
         nonlocal count
         count += 1
         if count == 2:
             started.set()
             assert release.wait(5)
-        return original(batch)
+        return original(batch, participants)
 
     monkeypatch.setattr(llm_client, "mock_extract", pause)
     task = data(client.post(base + "/minutes:generate?background=true"))
@@ -356,6 +356,8 @@ def test_date_warnings_preserve_original_deadlines(client):
         "2026-12-11",
     }
     assert saved["action_items"] == original and minutes["date_change_warnings"] == []
+    saved = data(gen(client, mid, mode="regenerate", scope="summary", confirm_overwrite=True))
+    assert saved["date_change_warnings"] == warnings and saved["action_items"] == original
     edited = data(
         client.patch(
             url,
@@ -365,6 +367,11 @@ def test_date_warnings_preserve_original_deadlines(client):
     assert edited["date_change_warnings"] == warnings[1:]
     assert not data(client.post(base + "/minutes:dismiss-date-warnings"))["date_change_warnings"]
     data(client.patch(base, json={"meeting_date": "2026-12-15"}))
+    summary = data(gen(client, mid, mode="regenerate", regenerate_scope="summary", confirm_overwrite=True))
+    assert summary["date_change_warnings"] and summary["action_items"] == edited["action_items"]
+    assert not data(gen(client, mid, mode="regenerate", scope="items", confirm_overwrite=True))["date_change_warnings"]
+    data(client.patch(base, json={"meeting_date": "2026-12-22"}))
+    assert data(client.get(base + "/minutes"))["date_change_warnings"]
     assert not data(gen(client, mid, mode="regenerate", confirm_overwrite=True))["date_change_warnings"]
 
 
@@ -381,3 +388,82 @@ def test_project_edit_checks_task_and_conclusion_revisions(client):
         assert latest[field] == "再次修改"
         data(client.delete(endpoint))
         err(client.patch(endpoint, json={field: "并发修改", "expected_revision":latest["revision_no"]}), 409, 40901)
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("scope", ["ensure", "all", "summary", "items"])
+def test_stale_generation_does_not_claim_or_enqueue(client, background, scope):
+    mid, old = round_of(client)
+    base = f"{BASE}/{mid}"
+    doc = data(client.post(base + "/documents", json={"raw_text": "林安：我负责校验。", "confirm_overwrite": True}))
+    saved = data(client.patch(f"{API}/minutes/{old['id']}", json={"revision_no": 1, "summary": "已编辑"}))
+    args = {} if scope == "ensure" else dict(mode="regenerate", scope=scope, confirm_overwrite=True)
+    for key, stale, expected in [("document_id", old["document_id"], doc["id"]), ("revision_no", 1, 2)]:
+        body = dict(args, expected_document_id=doc["id"], expected_revision_no=saved["revision_no"])
+        body["expected_" + key] = stale
+        res = client.post(base + "/minutes:generate", params={"background": background}, json=body)
+        err(res, 409, 40901)
+        assert res.json()["data"] == {key: expected}
+    assert data(client.get(TASKS))["tasks"] == []
+    assert data(client.get(base + "/minutes")) == saved
+
+
+def test_noop_item_edits_keep_warning_and_confirmation(client):
+    mid, saved = round_of(client, "林安：我负责明天下午三点前提交报告。")
+    base = f"{BASE}/{mid}"
+    data(client.patch(base, json={"meeting_date": "2026-12-08"}))
+    current = data(client.get(base + "/minutes"))
+    item, = saved["action_items"]
+    warnings = current["date_change_warnings"]
+    assert warnings and item["confirmation_source"] == "ai_confirmed"
+    full = {k: item[k] for k in ("item_type", "content", "owner", "owner_status", "due_date", "due_date_raw",
+                                "due_date_status", "due_time_display", "status", "source_refs")}
+    for patch in ({}, {"confirm": False}, {"content": "  " + item["content"]}, {"due_date": item["due_date"]}, full):
+        current = data(client.patch(f"{API}/minutes/{saved['id']}", json={
+            "revision_no": current["revision_no"], "items": [{"id": item["id"], **patch}]}))
+        assert current["action_items"] == [item]
+        assert current["date_change_warnings"] == warnings
+        assert not current["summary_needs_regenerate"]
+    confirmed = data(client.patch(f"{API}/minutes/{saved['id']}", json={
+        "revision_no": current["revision_no"],
+        "items": [{"id": item["id"], "confirmation_source": "manual_confirmed"}]}))
+    assert not confirmed["date_change_warnings"] and confirmed["action_items"][0]["is_manually_edited"]
+
+
+def test_list_queries_are_batched(client, decision_topic):
+    from sqlalchemy import event
+
+    pid = project(client)
+    mid, _ = round_of(client, pid=pid)
+    job = data(client.post(f"{BASE}/{mid}/audio", data={"request_id": uid()},
+                           files={"file": ("记录.wav", wav_file())}))
+    data(client.post(decision_topic + "/decisions", json={"request_id": uid(), "question_text": "综合判断"}))
+    topics = API + "/topics"
+    for i in range(49):
+        create(client, "原文")
+        data(client.post(topics, json={"title": str(i)}))
+
+    def fetch(url, limit):
+        statements = []
+
+        def count(conn, cursor, sql, *args):
+            if sql.lstrip().upper().startswith("SELECT"):
+                statements.append(sql)
+
+        engine = client.app.state.db.engine
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            rows = data(client.get(url))
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        assert len(rows) == 50 and 0 < len(statements) <= limit
+        return rows
+
+    meetings = fetch(BASE, 6)
+    assert meetings[-1] == data(client.get(f"{BASE}/{mid}"))
+    assert meetings[-1]["latest_speech_job_status"] == job["status"] and meetings[-1]["has_minutes"]
+    assert meetings[-1]["projects"][0]["id"] == pid and not meetings[0]["has_minutes"]
+    rows = fetch(topics, 4)
+    assert rows[-1] == data(client.get(decision_topic))
+    assert rows[-1]["active_material_count"] == 3 and rows[-1]["latest_analysis_at"]
+    assert rows[0]["active_material_count"] == 0 and rows[0]["latest_analysis_at"] is None

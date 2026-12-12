@@ -67,7 +67,8 @@ test('跨会议的每条出处优先使用自己的会议，旧引文可用当�
 
 const row = (id, type = 'conclusion', more = {}) => ({ minutes_item_id: id, item_type: type, content: '回滚镜像已验证', item_status: 'open', ...more })
 const data = { minutes_revision: 3, allocation_revision: 7 }
-const task = { id: 4, title: '验证灰度集群', status: 'in_progress', owner: '王悦', due_date: '2026-12-07', progress_note: '等待压测结果' }
+const task = { id: 4, revision_no: 12, title: '验证灰度集群', status: 'in_progress', owner: '王悦', due_date: '2026-12-07', progress_note: '等待压测结果' }
+const items = { 8: { tasks: [task], conclusions: [{ id: 6, revision_no: 4 }, { id: 9, revision_no: 5 }] } }
 const rec = (extra = {}) => ({ project_id: 8, target_action: 'update_task', target_task_id: 4, proposed_payload: { status: 'done' }, ...extra })
 
 test('结论推进任务时回显推荐字段，内容不覆盖任务名称，只提交推荐和人工修改', () => {
@@ -75,17 +76,18 @@ test('结论推进任务时回显推荐字段，内容不覆盖任务名称，�
   applySuggestion(r, draft, rec(), { tasks: [task], conclusions: [] })
   assert.deepEqual([draft.action, draft.targetId, draft.fields.title, draft.fields.status, draft.fields.owner], ['update_task', 4, '验证灰度集群', 'done', '王悦'])
   draft.fields.progress_note = '主备流量已切换'
-  assert.deepEqual(buildAllocations(data, { 5: draft }, [5]).allocations, [{ minutes_item_id: 5, decision: 'assign_existing', project_id: 8,
-    target_action: 'update_task', target_task_id: 4, task_payload: { status: 'done', progress_note: '主备流量已切换' } }])
+  assert.deepEqual(buildAllocations(data, { 5: draft }, [5], items).allocations, [{ minutes_item_id: 5, decision: 'assign_existing', project_id: 8,
+    target_action: 'update_task', target_task_id: 4, expected_target_revision: 12, task_payload: { status: 'done', progress_note: '主备流量已切换' } }])
 })
 test('已归属事项刷新后读取当前项目条目，重新编辑与取消归属使用原编号', () => {
   const r = row(6, 'conclusion', { applied_project_id: 8, target_action: 'update_conclusion', applied_conclusion_id: 9, applied_payload: { content: '更新后的结论', note: '已复核' } })
   const draft = allocationDraft(r)
   assert.deepEqual([draft.projectId, draft.action, draft.targetId, draft.fields.content, draft.fields.note], [8, 'update_conclusion', 9, '更新后的结论', '已复核'])
   draft.fields.note = ''
-  const submit = () => buildAllocations(data, { 6: draft }, [6]).allocations[0]
+  const submit = () => buildAllocations(data, { 6: draft }, [6], items).allocations[0]
   assert.deepEqual(submit().conclusion_payload, { note: null })
   assert.equal(submit().target_conclusion_id, 9)
+  assert.equal(submit().expected_target_revision, 5)
   draft.decision = 'unassign'
   assert.deepEqual(submit(), { minutes_item_id: 6, decision: 'unassign' })
 })
@@ -94,7 +96,7 @@ test('编辑该事项新建的任务保持创建动作与原编号，不覆盖�
   const draft = allocationDraft(r)
   assert.equal(draft.action, 'create_task')
   draft.fields.owner = '陈晨'
-  assert.deepEqual(buildAllocations(data, { 7: draft }, [7]).allocations[0], {
+  assert.deepEqual(buildAllocations(data, { 7: draft }, [7], items).allocations[0], {
     minutes_item_id: 7, decision: 'assign_existing', project_id: 8, target_action: 'create_task', task_payload: { owner: '陈晨' } })
 })
 test('原有任务可用空修改确认，更新结论优先采用本场内容且可保留旧值', () => {
@@ -102,7 +104,7 @@ test('原有任务可用空修改确认，更新结论优先采用本场内容�
   Object.assign(d, { decision: 'assign_existing', projectId: 8 })
   chooseTarget(d, r, 'update_task', 4, { tasks: [task], conclusions: [] })
   assert.equal(d.fields.deadline, task.due_date)
-  const submission = () => buildAllocations(data, { 3: d }, [3]).allocations[0]
+  const submission = () => buildAllocations(data, { 3: d }, [3], items).allocations[0]
   assert.deepEqual(submission().task_payload, {})
   chooseTarget(d, r, 'update_conclusion', 6, { tasks: [], conclusions: [{ id: 6, content: '旧结论', note: '确认过' }] })
   assert.deepEqual([d.fields.title, d.fields.content, d.fields.note], ['', r.content, '确认过'])
@@ -150,7 +152,7 @@ test('人工将建议改回原状态，提交时以屏幕上的最终值为准',
   applySuggestion(r, draft, rec({ proposed_payload: { status: 'done', due_date: '2026-12-21' } }), { tasks: [task], conclusions: [] })
   assert.equal(draft.fields.deadline, '2026-12-21')
   draft.fields.status = 'in_progress'
-  const body = buildAllocations(data, { 5: draft }, [5])
+  const body = buildAllocations(data, { 5: draft }, [5], items)
   assert.deepEqual(body.allocations[0].task_payload, { status: 'in_progress', due_date: '2026-12-21' })
 })
 

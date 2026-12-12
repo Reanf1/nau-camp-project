@@ -117,7 +117,7 @@ async function submit(next: 'close' | 'open' | 'generate') {
       const meeting = created.value ?? await createMeeting(transcript!, metadata)
       created.value = meeting
       if (next === 'generate') {
-        const task = await generateMinutes(meeting.id, 'ensure')
+        const task = await generateMinutes(meeting.id, { mode: 'ensure' })
         ++queueChange.value
         emit('saved', meeting, next, task.id)
       } else emit('saved', meeting, next)

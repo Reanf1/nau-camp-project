@@ -106,7 +106,7 @@ if not exist "%~1" exit /b 0
 set "PID="
 for /f "usebackq delims=" %%P in ("%~1") do if not defined PID set "PID=%%P"
 if not defined PID goto :stop_pidfile_clean
-call :is_project_process !PID!
+call :is_project_process !PID! %~2
 if errorlevel 2 goto :stop_pidfile_clean
 if errorlevel 1 goto :stop_pidfile_foreign
 echo    [..] stop %~2 pid !PID!
@@ -123,7 +123,7 @@ exit /b 0
 rem %1 = port, %2 = label
 call :port_busy %~1
 if errorlevel 1 exit /b 0
-call :is_project_process !BUSY_PID!
+call :is_project_process !BUSY_PID! %~2
 if errorlevel 1 goto :port_foreign
 echo    [..] port %~1 in use by project %~2 pid !BUSY_PID!, stopping
 taskkill /PID !BUSY_PID! /T /F >nul 2>&1
@@ -134,10 +134,11 @@ echo          refusing to kill foreign process; stop it manually or choose anoth
 exit /b 1
 
 :is_project_process
-rem %1 = pid; returns 0=project process, 1=foreign/unknown, 2=not running
+rem %1 = pid, %2 = role (backend/frontend); returns 0=project service process, 1=foreign/other, 2=not running
 set "PROC_INFO="
 set "CHECK_PID=%~1"
-powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $exe = [string]$p.ExecutablePath; $root = [string]$env:ROOT; Write-Output ($p.Name + ' ' + $cmd); $inRoot = $root -and (($cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($exe.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)); $isSvc = ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'vite') -or ($p.Name -match '^(python|node)(\.exe)?$'); if ($inRoot -and $isSvc) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
+set "CHECK_ROLE=%~2"
+powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CHECK_PID) -ErrorAction SilentlyContinue; if (-not $p) { exit 2 }; $cmd = [string]$p.CommandLine; $exe = [string]$p.ExecutablePath; $root = [string]$env:ROOT; $role = [string]$env:CHECK_ROLE; Write-Output ($p.Name + ' ' + $cmd); $inRoot = $root -and (($cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($exe.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)); if ($role -eq 'backend') { $isSvc = ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'run\.py') } elseif ($role -eq 'frontend') { $isSvc = ($cmd -match 'vite') } else { $isSvc = ($cmd -match 'uvicorn.*app\.main:app') -or ($cmd -match 'run\.py') -or ($cmd -match 'vite') }; if ($inRoot -and $isSvc) { exit 0 } else { exit 1 }" > "%TEMP%\peixun_proc.tmp" 2>nul
 set "PROC_RC=!errorlevel!"
 if exist "%TEMP%\peixun_proc.tmp" (
   set /p PROC_INFO=<"%TEMP%\peixun_proc.tmp"

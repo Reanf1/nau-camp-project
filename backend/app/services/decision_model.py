@@ -12,6 +12,7 @@ from app.schemas.decisions import DecisionRef, DecisionResult
 from pydantic import ValidationError
 
 from . import llm_client
+from .datetime_parser import COUNT, chinese_number
 
 VERSION = "decision-v7"
 PROMPT = (
@@ -47,19 +48,81 @@ def payload(question, docs):
     return json.dumps({"question": question, "materials": docs}, ensure_ascii=False, separators=(",", ":"))
 
 
+_HEADER = re.compile(r"^(?:#|[-* ]*(?:文档类型|更新日期|记录日期|文档日期|评估团队|会议主题|会议时间|会议日期|参会人员?|出席人员?)\s*[:：])")
+_MEETING_TIME = re.compile(r"(?:会议时间[:：]\s*)?(\d{4}-\d\d-\d\d(?:\s+\d\d:\d\d)?)$")
+_PERIOD = re.compile(rf"({COUNT})\s*个?\s*(工作日|天|周|星期)(内)?")
+_UPPER = re.compile(r"最长|至多|不超过|上限|限定|不得超过")
+_LOWER = re.compile(r"最短|至少|不少于|下限|需要|预计|不得少于")
+
+
+def _mock_constraint(line, timeline):
+    """将同类约束表示为可接受区间。连续会议只比较明确的硬性要求。"""
+    text = line.replace("*", "").strip(" -。；")
+    if re.match(r"^(?:若|如果|假如|假设|可考虑|建议)", text):
+        return
+    period = _PERIOD.search(text)
+    if timeline and not re.search(r"必须|严禁|禁止|不得|不可|硬性|最长|最短|上限|下限|至少|至多", text):
+        return
+    if period and re.search(r"工期|周期|排期|交付|上线|完成|需要|至少|最长|最短|必须|要求", text):
+        prefix = text[:period.start()]
+        days = chinese_number(period[1])
+        if days is None:
+            return
+        if period[2] in ("周", "星期"):
+            days *= 7
+        key = "工期（工作日）" if period[2] == "工作日" else "工期"
+        if period[3] or _UPPER.search(prefix):
+            return key, 0, days, period[0]
+        if _LOWER.search(prefix):
+            return key, days, float("inf"), period[0]
+        if not timeline:
+            return key, days, days, period[0]
+    field = re.fullmatch(r"([^：:=，,|\d]{1,32}?)(?:[：:=]|为|是)?\s*(\d+(?:\.\d+)?)\s*([\w%℃]+)?", text)
+    if field:
+        label, value, unit = field.groups()
+        amount = float(value)
+        key = _LOWER.sub("", _UPPER.sub("", label)).strip()
+        if unit:
+            key += f"（{unit}）"
+        if _UPPER.search(label):
+            return key, 0, amount, value + (unit or "")
+        if _LOWER.search(label):
+            return key, amount, float("inf"), value + (unit or "")
+        if not timeline:
+            return key, amount, amount, value + (unit or "")
+    rule = re.search(r"(必须|严禁|禁止|不得|不可|不允许|允许)([^，,。；;|]{2,40})", text)
+    if rule:
+        required = int(rule[1] in ("必须", "允许"))
+        return rule[2].strip(), required, required, rule[0]
+
+
+def _meeting_time(doc):
+    for segment in doc["segments"]:
+        if stamp := _MEETING_TIME.fullmatch(segment["text"]):
+            return stamp[1]
+    return ""
+
+
 def mock(question, docs):
     """离线比较同一字段的取值，保留两方原话；从全部段落查找明确的缺口。"""
     facts, conflicts, gaps, fields = [], [], [], {}
     words = set(question[n : n + 2] for n in range(len(question) - 1))
     relevant = any(
         term in question
-        for term in ("材料", "判断", "综述", "综合", "概括", "冲突", "分析", "比较", "决策", "缺口")
+        for term in ("材料", "判断", "综述", "综合", "概括", "冲突", "分析", "比较", "决策", "缺口",
+                     "矛盾", "分歧", "问题", "风险", "推进", "状态", "进展", "一致")
     )
+    timeline = all(d.get("kind") == "minutes_snapshot" for d in docs)
+    if timeline:
+        docs = sorted(docs, key=_meeting_time)
+    reported = set()
     for d in docs:
         candidates = []
         for seg in d["segments"]:
             line = seg["text"]
-            if line.startswith(("[第 ", "[工作表 ")) or line.strip("|- ") == "":
+            if (_HEADER.match(line) or _MEETING_TIME.fullmatch(line)
+                    or line.startswith(("[第 ", "[工作表 ")) or not line.strip("|- ")
+                    or (d.get("kind") == "minutes_snapshot" and line == d["title"])):
                 continue
             ref = dict(
                 material_id=d["material_id"],
@@ -68,30 +131,34 @@ def mock(question, docs):
                 char_end=seg["char_end"],
                 quote=line,
             )
-            candidates.append((sum(w in line for w in words), line, ref))
+            constraint = _mock_constraint(line, timeline)
+            score = sum(w in line for w in words)
+            relevant |= score > 0
+            weight = 3 if constraint else int(bool(re.search(r"待确认|必须|合计", line)))
+            if line.startswith(("已确定结论：", "行动项：")):
+                weight += 2
+            candidates.append((score + weight, line, ref))
             # 只在缺口判断时排除零待确认的短语，同句其他缺口和原文引用均保留。
             gap_text = re.sub(r"(?:(?<!\d)[0０零]\s*项|无|没有)\s*待确认", " ", line)
             if any(w in gap_text for w in ("待确认", "未提供", "尚缺", "缺少", "未确定", "待补充")):
                 if line not in gaps:
                     gaps.append(line)
-            field = re.fullmatch(r"(.{1,40}?)(?:[：:]|为|是|=|(?=\d))\s*(.+?)[。；;！!]*", line)
-            if field:
-                key, value = field[1].strip(), field[2].strip()
-                prior = fields.setdefault(key, (value, ref))
-                if prior[0] != value and prior[1]["material_id"] != ref["material_id"]:
-                    conflicts.append(
-                        dict(
-                            topic=key,
-                            summary=f"各材料对{key}的描述不同",
-                            side_a=prior[1]["quote"],
-                            side_a_refs=[prior[1]],
-                            side_b=line,
-                            side_b_refs=[ref],
-                        )
-                    )
+            if constraint:
+                key, low, high, label = constraint
+                # 不用同一份材料佐证冲突双方，同一议题只展示一次。
+                prior = fields.setdefault(key, {})
+                for mid, (lo, hi, value, other) in prior.items():
+                    if mid != d["material_id"] and key not in reported and (low > hi or high < lo):
+                        conflicts.append(dict(
+                            topic=key, summary=f"{key}要求不一致，分别为{value}和{label}。",
+                            side_a=other["quote"], side_a_refs=[other], side_b=line, side_b_refs=[ref],
+                        ))
+                        reported.add(key)
+                        break
+                prior.setdefault(d["material_id"], (low, high, label, ref))
         if candidates:
-            score, line, ref = max(candidates, key=lambda item: item[0])
-            relevant |= score > 0 or any(w in d["title"] for w in words)
+            _, line, ref = max(candidates, key=lambda item: item[0])
+            relevant |= any(w in d["title"] for w in words)
             facts.append(dict(label="fact", text=line, source_refs=[ref]))
     if not relevant:
         facts, conflicts, gaps = [], [], ["所给资料没有回答问题所需的信息。"]

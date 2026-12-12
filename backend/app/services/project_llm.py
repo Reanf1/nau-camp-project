@@ -41,12 +41,52 @@ def mentions(label, passages):
     return any(re.search(pattern, passage, re.I) for passage in passages)
 
 
+_QUOTED = re.compile(r'[「“《『"]([^」”》』"。！？\n]{2,80})[」”》』"]')
+
+
+def _offline_topics(text):
+    """引号内优先用全称，普通项目短语去掉前面的引导语和动作。"""
+    quoted = {name.strip() for name in _QUOTED.findall(text) if name.strip()}
+    if quoted:
+        return quoted
+    names = set()
+    for phrase in re.findall(r"[\w-]{2,30}(?:改造|巡检|审计|系统|平台|项目)", text):
+        name = re.split(r"启动|推进|负责|开展|讨论|决定|确定|跟进|关于|围绕|建设|完成|实施|针对|转到|先看|下面看", phrase)[-1]
+        if len(name) >= 4 and not re.match(r"^(?:本次|这个|两个|多个|各个|第.个|相关|重点|其他|当前)", name):
+            names.add(name)
+    return names
+
+
+def _offline_topic(transcript, item, topics):
+    evidence = "\n".join([item["content"], *item["quotes"]])
+    direct = _offline_topics(evidence)
+    # 明确点名优先。介绍多个项目时不猜归属，切换单个议题后才沿用该段的全称。
+    if _QUOTED.search(evidence) or re.search(r"启动|立项|开展|推进", evidence):
+        return next(iter(direct)) if len(direct) == 1 else None
+    offset = next((transcript.index(q) for q in item["quotes"] if q and q in transcript), None)
+    if offset is not None:
+        for position, names in reversed(topics):
+            if position < offset:
+                if len(names) == 1:
+                    return next(iter(names))
+                matches = [n for n in names if n in evidence]
+                return matches[0] if len(matches) == 1 else None
+    return next(iter(direct)) if len(direct) == 1 else None
+
+
 def suggest(db, config, rid, context):
     projects = {p["id"]: p for p in context["projects"]}
     items = {i["id"]: i for i in context["items"]}
 
     def offline():
         result = []
+        transcript = context["transcript"]
+        topics = []
+        for line in re.finditer(r"[^\n]+", transcript):
+            if _QUOTED.search(line[0]) or re.search(r"启动|立项|开展|推进|先看|下面看", line[0]):
+                names = _offline_topics(line[0])
+                if names:
+                    topics.append((line.start(), names))
         for item in items.values():
             rec = AllocationSuggestion(minutes_item_id=item["id"])
             result.append(rec)
@@ -76,9 +116,16 @@ def suggest(db, config, rid, context):
             if matches:
                 pid, kind, target = matches[0]
             else:
-                if len(scope) != 1:
+                name = None if named else _offline_topic(transcript, item, topics)
+                if name:
+                    pid = next((key for key, p in projects.items() if p["name"].casefold() == name.casefold()), None)
+                    if pid is None:
+                        rec.proposed_new_project_name = name
+                        rec.draft_key = name
+                elif not scope:
                     continue
-                pid = next(iter(scope))
+                else:
+                    pid = next(iter(scope))
                 kind = "task" if item["item_type"] == "action_item" else "conclusion"
                 target = None
             rec.project_id = pid

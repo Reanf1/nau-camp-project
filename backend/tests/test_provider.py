@@ -453,7 +453,7 @@ def test_regeneration_guidance_in_every_provider_batch(client, config, monkeypat
 
 
 def test_invalid_guidance_leaves_saved_revision_and_mock_regeneration_is_stable(client):
-    mid = create(client, "王悦负责准备海报。")["id"]
+    mid = create(client, "王悦负责准备海报。", participants=["王悦"])["id"]
     first = data(gen(client, mid))
     err(gen(client, mid, mode="regenerate", confirm_overwrite=True, guidance="字"*1001), 422, 42200)
     assert data(client.get(f"{BASE}/{mid}/minutes")) == first
@@ -479,3 +479,27 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     schema = llm_client.CloudExtraction.model_json_schema()
     assert schema["properties"]["summary"] == {"$ref": "#/$defs/SummarySections"}
     assert set(schema["$defs"]["SummarySections"]["properties"]) == {"discussion", "conclusions", "actions", "other"}
+
+
+@pytest.mark.parametrize("provider", ["mock", "openai"])
+@pytest.mark.parametrize("raw,expected", [
+    ("林安：我念一下他的短信。张宁：材料昨天已提交。", ["林安"]),
+    ("林安：张宁今天请假没来，我念一下他的短信。张宁：材料昨天已提交。", ["林安"]),
+    ("出席人员：林安、张宁、陈晗\n说话人 1：陈晗未到场。", ["林安", "张宁"]),
+    ("参会人：林安、张宁、陈晗\n林安：张宁、陈晗均缺席。", ["林安"]),
+    ("参会人：林安、张宁、陈晗\n缺席人员：张宁、陈晗\n林安：我来说明。", ["林安"]),
+    ("林安：张宁未参会，陈晗因病请假。\n张宁：请查收。\n陈晗：已转发。", ["林安"]),
+    ("林安：陈晗没来。\n陈晗：代读他的留言。", ["林安"]),
+    ("出席人员名单：林安、陈晗\n说话人 1：今天联系张宁。", ["林安", "陈晗"]),
+])
+def test_minutes_and_metadata_verify_same_attendees(client, config, monkeypatch, provider, raw, expected):
+    if provider == "openai":
+        people = ["林安", "张宁", "陈晗"]
+        meta = dict(title=None, meeting_date=None, meeting_hour=None, participants=people)
+        result = dict(participants=people, summary={}, items=[])
+        use_fake(monkeypatch, config, [reply(json.dumps(body)) for body in (meta, result, result)])
+    assert data(client.post(BASE + "/extract-metadata", json={"raw_text": raw}))["participants"] == expected
+    for supplied in ([], ["用户填写"]):
+        mid = create(client, raw, participants=supplied)["id"]
+        data(gen(client, mid))
+        assert data(client.get(f"{BASE}/{mid}"))["participants"] == (supplied or expected)

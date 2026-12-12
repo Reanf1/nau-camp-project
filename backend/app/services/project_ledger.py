@@ -27,12 +27,21 @@ def code(kind, entity):
     return "C-" + entity.fact_code.split("-", 1)[-1]
 
 
+def normalize_task(state):
+    # 撤回创建来源后，后续事件可能只重申了明确状态，没有提供对应值。
+    if not state.get("owner") and state.get("owner_status") == "explicit":
+        state["owner_status"] = "unmentioned"
+    if not state.get("due_date") and not state.get("due_date_raw") and state.get("due_date_status") == "explicit":
+        state["due_date_status"] = "unmentioned"
+    return state
+
+
 def values(kind, entity):
     if kind == "conclusion":
         return {"content": entity.current_value, "note": entity.conflict_notes, "deleted": entity.deleted}
     result = {field: getattr(entity, field) for field in TASK_FIELDS}
     result["due_date"] = entity.due_date.isoformat() if entity.due_date else None
-    return {**result, "deleted": entity.deleted}
+    return normalize_task({**result, "deleted": entity.deleted})
 
 
 def empty_state(kind, label):
@@ -225,6 +234,11 @@ def event_out(session, event):
     kind = (
         "task" if event.task_id is not None else "conclusion" if event.conclusion_id is not None else "meeting"
     )
+    before, after = event.before_snapshot, event.after_snapshot
+    if kind == "task":
+        # 历史 JSON 只在读取时纠正，不回写原始事件。
+        before = normalize_task(dict(before)) if before else None
+        after = normalize_task(dict(after)) if after else None
     return EventOut(
         id=event.id,
         project_id=event.project_id,
@@ -242,8 +256,8 @@ def event_out(session, event):
         source_minutes_item_id=event.source_minutes_item_id,
         source_item_type=event.source_item_type,
         source_refs=refs_with_meetings(session, event.source_refs),
-        before_snapshot=event.before_snapshot,
-        after_snapshot=event.after_snapshot,
+        before_snapshot=before,
+        after_snapshot=after,
         affected_items=event.affected_items,
         active=event.active,
     )
@@ -319,7 +333,8 @@ def fold(state, event, kind):
     # 创建事件被撤回后，首个存活更新沿用当时的目标名称。来源事项可能只描述进展。
     if not state:
         state = empty_state(kind, event.target_title or event.source_content)
-    return {**state, **event.patch}
+    result = {**state, **event.patch}
+    return normalize_task(result) if kind == "task" else result
 
 
 def withdraw(session, project, events):

@@ -49,14 +49,8 @@ def create_topic(request: Request, body: TopicCreate):
 @router.get("/topics", response_model=Envelope[list[TopicOut]])
 def topics(request: Request):
     with request.app.state.db.read() as s:
-        return ok(
-            [
-                materials.topic_view(s, row)
-                for row in s.scalars(
-                    select(DecisionTopic).filter_by(deleted=False).order_by(DecisionTopic.id.desc())
-                )
-            ]
-        )
+        query = select(DecisionTopic).filter_by(deleted=False).order_by(DecisionTopic.id.desc())
+        return ok(materials.topic_views(s, s.scalars(query)))
 
 
 @router.get("/topics/{topic_id}", response_model=Envelope[TopicOut])

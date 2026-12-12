@@ -17,7 +17,7 @@ from test_provider import reply, use_fake
 
 
 def test_p1_10_failed_first_and_saved_regeneration(client, monkeypatch):
-    mid = create(client, "王悦负责整理材料。")["id"]
+    mid = create(client, "王悦负责整理材料。", participants=["王悦", "李华"])["id"]
     base = f"{BASE}/{mid}"
     normal = llm_client.extract
     def failure(*_):
@@ -189,7 +189,7 @@ def test_partial_generation_requires_saved_minutes_and_confirmation(client, scop
 
 def test_scopes_keep_snapshots_flags_history_and_citations(client):
     raw = "李航负责整理预算。\n决定保留现场签到。\n是否采购扩音器？"
-    mid = create(client, raw)["id"]
+    mid = create(client, raw, participants=["李航", "郑琳"])["id"]
     base = f"{BASE}/{mid}"
     first = data(gen(client, mid))
     task, = first["action_items"]
@@ -249,7 +249,7 @@ def test_scopes_keep_snapshots_flags_history_and_citations(client):
 @pytest.mark.parametrize("two_windows", [False, True])
 def test_summary_provider_receives_current_cards_and_discards_stale_assignments(client, config, monkeypatch, two_windows):
     raw = "李航负责整理预算。\n预算上限需要讨论。"
-    mid = create(client, raw)["id"]
+    mid = create(client, raw, participants=["李航"])["id"]
     first = data(gen(client, mid))
     saved = data(client.patch(f"/api/v1/minutes/{first['id']}", json={"revision_no": first["revision_no"],
         "items": [{"id": first["action_items"][0]["id"], "owner": "沈佳"}, {"item_type":"question", "content":"是否增加场次"}]}))

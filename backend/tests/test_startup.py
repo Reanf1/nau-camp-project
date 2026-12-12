@@ -8,10 +8,30 @@ import sys
 import time
 from urllib.request import urlopen
 
+import pytest
+
 from app.core.config import BACKEND_DIR
+from conftest import API, err, round_of
 
 
-def test_run_entrypoint_and_frontend_contract(tmp_path, config):
+NON_NULL = {
+    "MinutesEdit": {"summary": 42210, "summary_source_refs": 42212},
+    "ItemEdit": {"item_type": 42200, "content": 42210, "owner_status": 42200,
+                 "due_date_status": 42200, "status": 42200, "source_refs": 42212},
+}
+
+
+@pytest.mark.parametrize("field,code", [pair for fields in NON_NULL.values() for pair in fields.items()])
+def test_edit_null_business_code(client, field, code):
+    _, minutes = round_of(client)
+    patch = {field: None}
+    if field in NON_NULL["ItemEdit"]:
+        patch = {"items": [{"id": minutes["action_items"][0]["id"], **patch}]}
+    err(client.patch(f"{API}/minutes/{minutes['id']}", json={"revision_no": 1, **patch}), 422, code)
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["run", "uvicorn"])
+def test_run_entrypoint_and_frontend_contract(tmp_path, config, direct):
     backend = tmp_path / "backend"
     backend.mkdir()
     shutil.copyfile(BACKEND_DIR / "run.py", backend / "run.py")
@@ -23,11 +43,13 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
     shutil.copyfile(BACKEND_DIR.parent / "db" / "schema.sql", tmp_path / "db" / "schema.sql")
     shutil.copytree(BACKEND_DIR.parent / "db" / "migrations", tmp_path / "db" / "migrations")
     env = dict(os.environ, LLM_MODE="mock", DATABASE_URL=config.database_url, APP_HOST="127.0.0.1")
-    process = subprocess.Popen([sys.executable, "backend/run.py", "--port", "0"], cwd=tmp_path, env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    log_file = tmp_path / "uvicorn.log" if direct else tmp_path / "logs" / "backend.log"
+    args = ["-m", "uvicorn", "app.main:app"] if direct else ["run.py"]
+    with (tmp_path / "uvicorn.log").open("w") as console:
+        process = subprocess.Popen([sys.executable, *args, "--port", "0"], cwd=backend, env=env,
+                                   stdout=console, stderr=subprocess.STDOUT,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        log_file = tmp_path / "logs" / "backend.log"
         end = time.monotonic() + 25
         while time.monotonic() < end:
             log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
@@ -40,6 +62,7 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
             raise AssertionError("隔离后端未在时限内启动")
         base = address[1]
         with urlopen(base + "/health", timeout=3) as res:
+            trace = res.headers["X-Trace-Id"]
             assert json.load(res)["data"] == {"database":"ok","status":"ok"}
         with urlopen(base + "/openapi.json", timeout=3) as res:
             contract = json.load(res)
@@ -62,6 +85,16 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
                 fields = re.findall(r"^  (\w+)(\??):", interfaces[name], re.M)
                 assert {k for k, _ in fields} == set(model["properties"]), name
                 assert {k for k, opt in fields if not opt} == set(model.get("required", [])), name
+        upload = paths["/api/v1/meetings/{meeting_id}/documents/upload"]["post"]["requestBody"]
+        form = schemas[upload["content"]["multipart/form-data"]["schema"]["$ref"].split("/")[-1]]
+        guards = {"expected_document_id", "expected_revision_no"}
+        assert guards <= form["properties"].keys() and form["required"] == ["file"]
+        assert guards <= schemas["SpeechConfirm"]["properties"].keys()
+        for model, fields in NON_NULL.items():
+            for key in fields:
+                prop = schemas[model]["properties"][key]
+                assert prop.get("type") in ("string", "array") and "null" not in json.dumps(prop.get("anyOf", []))
+                assert " | null" not in re.search(rf"  {key}\?:(.+)", interfaces[model])[1]
         for suffix in ("/speech/transcribe", "/meetings/{meeting_id}/audio", "/speech/jobs/{job_id}:transcribe",
                        "/meetings/{meeting_id}/minutes:generate", "/meetings/{meeting_id}/allocations:suggest"):
             op = paths["/api/v1" + suffix]["post"]
@@ -77,6 +110,8 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
             assert set(content["application/json"]["schema"]["required"]) == (meta if meta else {"raw_text"})
             assert set(content["multipart/form-data"]["schema"]["required"]) == (meta if meta else {"file"})
             if url.endswith("/documents"):
+                for kind in ("application/json", "multipart/form-data"):
+                    assert guards <= content[kind]["schema"]["properties"].keys()
                 proof = {"speech_job_id", "speaker_map", "uncertain_segments"}
                 assert proof <= content["application/json"]["schema"]["properties"].keys()
                 assert not proof.intersection(content["multipart/form-data"]["schema"]["properties"])
@@ -87,7 +122,8 @@ def test_run_entrypoint_and_frontend_contract(tmp_path, config):
         assert set(paths["/api/v1/minutes/{minutes_id}/export"]["get"]["responses"]["200"]["content"]) == {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","text/markdown"}
-        assert "trace_id=" in log_file.read_text(encoding="utf-8")
+        lines = [line for line in log_file.read_text(encoding="utf-8").splitlines() if "GET /health" in line]
+        assert len(lines) == 1 and "status=200" in lines[0] and f"trace_id={trace}" in lines[0]
     finally:
         process.terminate()
         process.wait(timeout=10)

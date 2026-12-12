@@ -1,10 +1,9 @@
 """核对模型给出的引文、执行人和期限，所有证据区间均取自绑定原文。"""
 import re
 
-from .datetime_parser import (DUE_PHRASE, checked_deadline, comparable, conflicts_with_year,
-                              deadline_values, has_deadline, numbers_supported, resolve_date)
-from .grounder import Grounder, folded, merge_refs, merge_summary_refs
-from .summary_builder import action_subject, build_summary
+from .datetime_parser import DUE_PHRASE, checked_deadline, comparable, conflicts_with_year, numbers_supported
+from .grounder import folded, merge_refs
+from .summary_builder import build_summary
 from .transcript import (CLAUSE, DEFER, FIELD_PENDING, PREFIX, deferred, is_header, loses_negation,
                          pending_question, previous_turn, sentence_spans, shares_text, split_owners)
 

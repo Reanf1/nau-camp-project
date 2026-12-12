@@ -3,7 +3,7 @@ import json
 from typing import Literal, Type
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, Request, Response, UploadFile
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -151,6 +151,16 @@ def edit_meeting(request: Request, meeting_id: int, body: MeetingEdit):
 @router.post("/meetings/{meeting_id}/documents", response_model=Envelope[DocumentOut], openapi_extra=body_spec(DocumentCreate))
 async def replace_document(request: Request, meeting_id: int):
     body = await transcript_body(request, DocumentCreate)
+    return ok(await run_in_threadpool(meeting_service.replace_document, request.app.state.db,
+                                      request.app.state.settings, meeting_id, body))
+
+
+@router.post("/meetings/{meeting_id}/documents/upload", response_model=Envelope[DocumentOut])
+async def upload_document(request: Request, meeting_id: int, file: UploadFile = File(...),
+                          confirm_overwrite: bool = Form(False), expected_document_id: int | None = Form(None),
+                          expected_revision_no: int | None = Form(None)):
+    body = DocumentCreate(raw_text=await uploaded_text(request, file), confirm_overwrite=confirm_overwrite,
+                          expected_document_id=expected_document_id, expected_revision_no=expected_revision_no)
     return ok(await run_in_threadpool(meeting_service.replace_document, request.app.state.db,
                                       request.app.state.settings, meeting_id, body))
 

@@ -3,7 +3,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AliasChoices, ConfigDict, Field, StringConstraints, model_validator
 
 from pydantic.json_schema import SkipJsonSchema
 
@@ -113,12 +113,14 @@ TargetAction = Literal["create_task", "update_task", "create_conclusion", "updat
 
 
 class Assignment(Input):
+    expected_target_revision: int | None = None
     minutes_item_id: int
     decision: Literal["assign_existing", "assign_new", "unassign"]
     project_id: int | None = None
     draft_key: DraftKey | None = None
 
-    target_action: TargetAction | None = None
+    target_action: TargetAction | None = Field(
+        default=None, validation_alias=AliasChoices("target_action", "write_mode"))
     target_task_id: int | None = None
     target_conclusion_id: int | None = None
     task_payload: TaskPayload | None = None
@@ -212,6 +214,8 @@ class TaskOut(Timed):
 
 
 class SpeechConfirm(ProofFields):
+    expected_document_id: int | None = None
+    expected_revision_no: int | None = None
     final_text: str
     confirm_overwrite: bool = False
 

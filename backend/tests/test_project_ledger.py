@@ -490,3 +490,77 @@ def test_split_drafts_and_candidate_filters(client):
     assert after["action_items"][1]["project_sync"] is None
     data(client.post(f"{BASE}/{mid}/documents", json={"raw_text": "现已重新核对。", "confirm_overwrite": True}))
     assert data(client.get(f"{PROJECTS}/{b}"))["meetings"][0]["needs_resync"]
+
+
+@pytest.mark.parametrize("kind", ["task", "conclusion"])
+def test_confirm_guards_target_before_batch_and_replays(client, kind):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}/{kind}s"
+    field = "title" if kind == "task" else "content"
+    target = data(client.post(base, json={field: "原值"}))
+    mid, minutes = round_of(client)
+    other = "conclusion" if kind == "task" else "task"
+    create_row = dict(minutes_item_id=card(minutes, other), decision="assign_new", draft_key="a")
+    update_row = choice(card(minutes, kind), pid, "update_" + kind, target=target["id"], **{field: "会议更新"})
+    update_row["expected_target_revision"] = target["revision_no"]
+    body = confirm_body(client, mid, create_row, update_row)
+    body["new_projects"] = [dict(draft_key="a", name="设备校验")]
+    url = f"{BASE}/{mid}/allocations:confirm"
+    latest = data(client.patch(f"{base}/{target['id']}", json={field: "另一窗口"}))
+    err(client.post(url, json=body), 409, 40901)
+    assert data(client.get(base)) == [latest] and len(data(client.get(PROJECTS))) == 1
+    assert data(client.get(f"{BASE}/{mid}/allocations"))["allocation_revision"] == body["expected_allocation_revision"]
+    update_row["expected_target_revision"] = latest["revision_no"]
+    saved = data(client.post(url, json=body))
+    assert data(client.post(url, json=body)) == saved
+    assert data(client.get(base))[0]["revision_no"] == latest["revision_no"] + 1
+
+
+@pytest.mark.parametrize("path", ["delete", "unlink", "withdraw"])
+def test_withdraw_origin_clears_dangling_explicit_status(client, path):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}"
+    first, m1 = round_of(client, "王悦：我负责明天提交清单。")
+    apply(client, first, choice(card(m1, "task"), pid, "create_task"))
+    task, = data(client.get(base + "/tasks"))
+    assert task["owner"] and task["due_date"]
+    second, m2 = round_of(client)
+    apply(client, second, choice(card(m2, "task"), pid, "update_task", target=task["id"],
+                                 owner_status="explicit", due_date_status="explicit"))
+    if path == "withdraw":
+        data(gen(client, first, mode="regenerate", confirm_overwrite=True))
+        data(client.post(base + "/stale-items:resolve", json=dict(
+            entity_type="task", entity_id=task["id"], source_meeting_id=first, decision="withdraw")))
+    else:
+        data(client.delete(f"{BASE}/{first}" if path == "delete" else f"{base}/meetings/{first}"))
+    current, = data(client.get(base + "/tasks"))
+    step, = progress(client, second, pid)["current_meeting_changes"]["task_changes"]
+    for row in (current, step["after_snapshot"]):
+        assert row["owner"] is row["due_date"] is row["due_date_raw"] is None
+        assert row["owner_status"] == row["due_date_status"] == "unmentioned"
+
+
+def test_concurrent_meetings_compete_for_same_target(client):
+    pid = project(client)
+    base = f"{PROJECTS}/{pid}/tasks"
+    task = data(client.post(base, json={"title": "首稿"}))
+    requests = []
+    for title in ("修订一", "修订二"):
+        mid, minutes = round_of(client)
+        update = choice(card(minutes, "task"), pid, "update_task", target=task["id"], title=title)
+        update["expected_target_revision"] = task["revision_no"]
+        update["write_mode"] = update.pop("target_action")
+        requests.append((f"{BASE}/{mid}/allocations:confirm", confirm_body(client, mid, update)))
+
+    ready = Barrier(2)
+
+    def submit(args):
+        ready.wait(timeout=5)
+        return client.post(args[0], json=args[1])
+
+    with ThreadPoolExecutor(2) as pool:
+        saved, rejected = sorted(pool.map(submit, requests), key=lambda r: r.status_code)
+    err(rejected, 409, 40901)
+    current, = data(client.get(base))
+    assert current["revision_no"] == task["revision_no"] + 1
+    assert current["last_source_meeting_id"] == data(saved)["meeting_id"]

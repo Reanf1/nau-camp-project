@@ -30,25 +30,30 @@ def active(tid):
     return select(TopicMaterial).filter_by(topic_id=tid, archived_at=None)
 
 
+def topic_views(s, rows):
+    rows = list(rows)
+    if not rows:
+        return []
+    ids = [row.id for row in rows]
+    counts = dict(s.execute(select(TopicMaterial.topic_id, func.count()).where(
+        TopicMaterial.topic_id.in_(ids), TopicMaterial.archived_at.is_(None)
+    ).group_by(TopicMaterial.topic_id)).all())
+    latest = dict(s.execute(select(DecisionAnswer.topic_id, func.max(DecisionAnswer.created_at)).where(
+        DecisionAnswer.topic_id.in_(ids)
+    ).group_by(DecisionAnswer.topic_id)).all())
+    return [
+        TopicOut(
+            **{k: getattr(row, k) for k in ("id", "title", "description", "deleted", "material_set_revision",
+                                          "created_at", "updated_at")},
+            active_material_count=counts.get(row.id, 0),
+            latest_analysis_at=latest.get(row.id),
+        )
+        for row in rows
+    ]
+
+
 def topic_view(s, row):
-    count = s.scalar(select(func.count()).select_from(active(row.id).subquery()))
-    last = s.scalar(select(func.max(DecisionAnswer.created_at)).filter_by(topic_id=row.id))
-    return TopicOut(
-        **{
-            k: getattr(row, k)
-            for k in (
-                "id",
-                "title",
-                "description",
-                "deleted",
-                "material_set_revision",
-                "created_at",
-                "updated_at",
-            )
-        },
-        active_material_count=count,
-        latest_analysis_at=last,
-    )
+    return topic_views(s, [row])[0]
 
 
 def revision(s, mid, version, *, metadata_only=False):
@@ -81,9 +86,11 @@ def source_outdated(s, m, r):
     source = s.get(Minutes, m.source_minutes_id)
     if not source:
         return False
+    meeting = s.get(Meeting, source.meeting_id)
+    if not meeting or meeting.deleted:
+        return False
     if source.revision_no != r.source_minutes_revision:
         return True
-    meeting = s.get(Meeting, source.meeting_id)
     header = meeting_header(meeting)
     # 局部编辑或文件重传属于材料本身，来源是否变化须与最近导入或同步的纪要比较。
     prefix = s.scalar(

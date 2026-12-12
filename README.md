@@ -66,19 +66,30 @@
    scripts\start.bat
    ```
 
-### 方式二：macOS / Linux 一键或手动启动
+### 方式二：macOS / Linux 首次初始化与一键启动
 
-```bash
-# 一键启动（默认 8000 / 5173，也支持 ./scripts/start.sh 8001 5174）
-./scripts/start.sh
+前置依赖：`bash`、`lsof`、`curl`、Python `3.11+`、Node.js `20.19+` 或 `22.12+`（推荐 Node 24）。
 
-# 或分步手动初始化与启动
-cd backend && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
-cp -n .env.example .env   # 按需编辑 .env 填写 API Key
-.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-# 另开终端
-cd frontend && npm install && npm run dev
-```
+1. **首次克隆后初始化环境**（仅首次需要，可从仓库根目录直接顺序执行）：
+   ```bash
+   (cd backend && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt && cp -n .env.example .env)
+   (cd frontend && npm ci)
+   ```
+   按需编辑 `backend/.env` 填写 API Key（不填默认以离线 `mock` 模式运行）。
+
+2. **一键启动或重启前后端**：
+   ```bash
+   ./scripts/start.sh              # 默认端口 8000 / 5173
+   # 或指定自定义端口：./scripts/start.sh 8001 5174
+   ```
+
+3. **也可分终端手动启动**：
+   ```bash
+   # 终端 1
+   (cd backend && .venv/bin/python run.py --host 0.0.0.0 --port 8000 --console)
+   # 终端 2
+   (cd frontend && npm run dev)
+   ```
 
 启动成功后访问：
 - **前端工作台**：`http://127.0.0.1:5173`
@@ -137,11 +148,9 @@ REALTIME_VOICE_VOICE=longanqian_v3.1
 后端测试使用 `/tmp` 隔离数据库（含真实 MySQL 8.0 并发与迁移测试），前端单测使用模拟服务响应；并已完成**主控 + 独立 Codex + 独立 Gemini 多模型多行业真实云端与真实无头 Edge 浏览器三分辨率回归验收**（覆盖 T1 长会议归并、T2 多轮项目台账与删会回滚、T3 多源冲突研判、TTS 损坏缓存自愈与 `qwen-audio-3.1-realtime-flash` 40ms 早期插话打断）。
 
 ```bash
-# 后端全量测试（370 项）
-cd backend && .venv/bin/python -m pytest -q
-
-# 前端类型检查、构建与单测（109 项）
-cd frontend && npm run type-check && npm run build && node --test tests/*.test.mjs
+# 从仓库根目录可直接顺序执行（各命令在独立子 shell 中运行：后端 470 项，前端 120 项）
+(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)
+(cd frontend && npm run build && node --test tests/*.test.mjs)
 ```
 
 ---
@@ -150,8 +159,8 @@ cd frontend && npm run type-check && npm run build && node --test tests/*.test.m
 
 ```text
 nau-camp-project/
-├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 370 项 pytest
-├── frontend/                 # Vue 3 + TypeScript 前端工作台与 109 项单测（0 原生 <select>）
+├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 470 项 pytest
+├── frontend/                 # Vue 3 + TypeScript 前端工作台与 120 项单测（0 原生 <select>）
 ├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–006）
 ├── samples/                  # T1（01–03）、T2（04–08）与 T3（09–14）全套脱敏多格式样例与手工验收用例清单
 ├── docs/

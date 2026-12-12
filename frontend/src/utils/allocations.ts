@@ -44,6 +44,7 @@ export function allocationProjectIssue(
   for (const row of rows) {
     const id = row.minutes_item_id
     const draft = choices[id]
+    if (!draft) continue
     let text = ''
     if (draft.decision === 'assign_new' && draft.newProject) {
       const name = projectNameKey(draft.newProject.name)
@@ -115,10 +116,34 @@ export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec:
   chooseTarget(draft, row, action, id ?? undefined, items, rec.proposed_payload)
   return true
 }
-export function buildAllocations(data: AllocationsOut, choices: Record<number, AllocationDraft>, ids: number[]): Omit<AllocationConfirm, 'request_id'> {
+export function targetItem(draft: AllocationDraft, items: Record<number, ProjectItems>) {
+  if (!isUpdate(draft.action) || !draft.projectId) return
+  const list = items?.[draft.projectId]
+  return (draft.action === 'update_task' ? list?.tasks : list?.conclusions)?.find(item => item.id === draft.targetId)
+}
+
+// 核对台账后仅补齐未编辑的字段，保留手填值、建议及同组的新项目引用。
+export function refreshTarget(draft: AllocationDraft, items: Record<number, ProjectItems>) {
+  const target = targetItem(draft, items)
+  if (!target) return
+  const latest = itemFields(target)
+  for (const key of Object.keys(latest) as (keyof ItemFields)[]) {
+    const proposed = key === 'deadline'
+      ? ['due_date', 'due_time_display', 'due_date_raw'].some(field => field in draft.proposed)
+      : key in draft.proposed
+    if (proposed) continue
+    if (draft.fields[key] === draft.base[key]) Object.assign(draft.fields, { [key]: latest[key] })
+    Object.assign(draft.base, { [key]: latest[key] })
+  }
+}
+
+export function buildAllocations(data: AllocationsOut, choices: Record<number, AllocationDraft>, ids: number[],
+  items: Record<number, ProjectItems>): Omit<AllocationConfirm, 'request_id'> {
   const newProjects = new Map<string, NewProject>()
   const allocations = ids.map((id): Assignment => {
-    const d = choices[id], entry: Assignment = { minutes_item_id: id, decision: d.decision }
+    const d = choices[id]
+    if (!d) throw new Error('事项归属尚未读取完整，请重新读取后核对。')
+    const entry: Assignment = { minutes_item_id: id, decision: d.decision }
     if (d.decision === 'unassign') return entry
     if (d.newProject) {
       const name = d.newProject.name.trim()
@@ -129,7 +154,12 @@ export function buildAllocations(data: AllocationsOut, choices: Record<number, A
     } else if (d.projectId) entry.project_id = d.projectId
     else throw new Error('请先为事项选择目标项目')
     const kind = itemKind(d.action), targetId = d.targetId
-    if (isUpdate(d.action) && !targetId) throw new Error(kind === 'task' ? '请选择目标任务' : '请选择目标结论')
+    if (isUpdate(d.action)) {
+      if (!targetId) throw new Error(kind === 'task' ? '请选择目标任务' : '请选择目标结论')
+      const target = targetItem(d, items)
+      if (target?.revision_no == null) throw new Error('找不到所选的项目条目，请重新选择。')
+      entry.expected_target_revision = target.revision_no
+    }
     entry.target_action = d.action
     const name = (kind === 'task' ? d.fields.title : d.fields.content).trim()
     if (!name) throw new Error(kind === 'task' ? '请填写任务名称' : '请填写结论内容')

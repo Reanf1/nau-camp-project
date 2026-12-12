@@ -126,21 +126,50 @@ export interface Audit {
 
 export type ExportFormat = 'docx' | 'xlsx' | 'md'
 export type RegenerateScope = 'summary' | 'items' | 'all'
-export type WritableItem = Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
-  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs'> & {
-    confirmation_source: 'manual_confirmed' | 'unconfirmed'
+
+// 工作台提交已核对的两个版本，接口仍兼容省略版本的请求。
+export interface DocumentVersions {
+  expected_document_id: number | null
+  expected_revision_no: number
+}
+
+export interface DocumentCreate {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
+  raw_text: string
+  confirm_overwrite?: boolean
+  speech_job_id?: number | null
+  speaker_map?: Record<string, string> | null
+  uncertain_segments?: number[] | null
+}
+
+export interface Generate {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
+  mode?: 'ensure' | 'regenerate'
+  scope?: RegenerateScope
+  confirm_overwrite?: boolean
+  guidance?: string | null
+}
+
+// 未编辑的字段省略，正文、状态和出处等沿用返回值的非空类型。
+export type ItemEdit = Partial<Pick<Item, 'item_type' | 'content' | 'owner' | 'owner_status' |
+  'due_date' | 'due_date_raw' | 'due_date_status' | 'status' | 'due_time_display' | 'source_refs'>> & {
+    id?: number | null
+    confirmation_source?: 'manual_confirmed' | 'unconfirmed' | null
     confirm?: boolean
   }
-export type ItemPatch = ({ id: number } & Partial<WritableItem>) |
-  (Pick<WritableItem, 'item_type' | 'content'> & Partial<WritableItem>)
 
-export interface MinutesPatch {
+export interface MinutesEdit {
   revision_no: number
   summary?: string
   summary_source_refs?: Ref[]
-  items?: ItemPatch[]
+  items?: ItemEdit[]
   delete_item_ids?: number[]
 }
+
+export type ItemPatch = ItemEdit & ({ id: number } | { item_type: Kind; content: string })
+export interface MinutesPatch extends MinutesEdit { items?: ItemPatch[] }
 
 // 用互斥的两种原文输入决定 JSON 或 multipart，避免同时提交文本和文件。
 export type Transcript = { raw_text: string } | { file: File }

@@ -35,7 +35,7 @@
 - 每个主题可有 0–5 份有效材料。创建新材料、编辑、同步、重传和归档都会更新 `material_set_revision`。满五份时可更新已有材料。材料的 `current_version` 从 1 开始。标题、类型和正文都保存在版本中。需要回查的引用使用答案快照中的 `material_id` 和 `version`。
 - 编辑、同步和重传已有材料时，可将打开编辑器时的 current_version 作为 expected_version（JSON 整数或 multipart 表单字段）提交。版本冲突返回 HTTP 409 / 40901，服务端保留当前材料与材料集版本。调用方可保留本地草稿，重新读取并核对差异后再次提交。省略该字段沿用原有覆盖行为。
 - 新导入和同步生成的纪要快照沿用 T1 的确认状态。正文分别标明「已确定结论」「待确认结论」「行动项」「待确认行动项」「待确认议题」。行动项状态显示未完成、进行中、已完成或已取消。
-- 来源纪要修订，或仅修改来源会议标题、日期、分钟时间，材料列表都会显示 `source_minutes_outdated: true`。用户同意同步后提交 `{sync_from_minutes:true}`。同步成功后提醒消失。已发布答案仍引用当时的版本和原文坐标。
+- 来源纪要修订，或仅修改来源会议标题、日期、分钟时间，材料列表都会显示 `source_minutes_outdated: true`。用户同意同步后提交 `{sync_from_minutes:true}`。同步成功后提醒消失。来源纪要不存在或所属会议已删除时，`source_minutes_outdated` 返回 false，不再提示同步。保留已导入的快照正文与历史版本，已发布答案仍引用当时的版本和原文坐标。
 - `char_start` 包含起点，`char_end` 排除终点，单位为 Unicode 码点。JavaScript 精确回显可用 `Array.from(revision.normalized_text).slice(ref.char_start, ref.char_end).join("")`。每条分句的 `location` 含段落位置，PDF 和工作表还带来源页或表名。
 
 ### 发起研判、轮询与举证规则

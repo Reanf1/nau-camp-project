@@ -41,6 +41,7 @@ export interface NewProject {
 }
 
 export interface Assignment {
+  expected_target_revision?: number | null
   minutes_item_id: number
   decision: 'assign_existing' | 'assign_new' | 'unassign'
   project_id?: number | null
@@ -79,6 +80,8 @@ export interface ConclusionPayload {
 }
 
 export interface SpeechConfirm {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
   speaker_map?: Record<string, string>
   uncertain_segments?: Array<number>
   final_text: string

@@ -159,3 +159,11 @@ from .projects import (FactChange, MeetingDraftProject, MeetingItemAllocation, M
                        ProjectFact, ProjectReview, ProjectTask, SpeechJob, TaskChange)
 
 from .decisions import DecisionAnswer, DecisionTopic, MaterialRevision, TopicMaterial
+
+__all__ = [
+    "Meeting", "MeetingDocument", "MeetingSegment", "Minutes", "MinutesItem", "LLMCallLog",
+    "AuditLog", "IdempotencyRecord", "SchemaMigration", "FactChange", "MeetingDraftProject",
+    "MeetingItemAllocation", "MeetingProject", "Project", "ProjectFact", "ProjectReview",
+    "ProjectTask", "SpeechJob", "TaskChange", "DecisionAnswer", "DecisionTopic",
+    "MaterialRevision", "TopicMaterial", "long_text",
+]

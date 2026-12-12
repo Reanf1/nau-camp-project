@@ -6,7 +6,7 @@ import MeetingWorkbenchHeader from '../components/MeetingWorkbenchHeader.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, errorText } from '../api/client'
 import {
-  dismissDateWarnings, exportMinutes, generateMinutes, getDocument, getLatestDocument, getMeeting, getMinutes, patchMinutes,
+  dismissDateWarnings, exportMinutes, generateMinutes, getDocument, getLatestDocument, getMeeting, getMinutes, getMinutesOrNull, patchMinutes,
 } from '../api/stage1'
 import type { Document, ExportFormat, Meeting, Minutes, RegenerateScope } from '../types/stage1'
 import AudioProofreadPanel from '../components/AudioProofreadPanel.vue'
@@ -18,6 +18,7 @@ import AppDialog from '../components/AppDialog.vue'
 import AuditChangeList from '../components/AuditChangeList.vue'
 import AuditDrawer from '../components/AuditDrawer.vue'
 import MeetingDialog from '../components/MeetingDialog.vue'
+import MeetingVersionReview from '../components/MeetingVersionReview.vue'
 import { meetingTime } from '../utils/meetingForm'
 import { notifyMinutesChanged } from '../utils/minutesSync'
 import MinutesEditor from '../components/MinutesEditor.vue'
@@ -80,6 +81,8 @@ onBeforeUnmount(() => {
 const auditDrawer = ref<InstanceType<typeof AuditDrawer>>()
 const regenerateOpen = ref(false), guidance = ref('')
 const regenerateScope = ref<RegenerateScope>('all')
+const regenerateConflict = ref(false)
+let reviewedRevision: number | undefined
 // 打开记录时若恰逢保存请求结束，重新读取已提交的记录。
 watch([() => minutes.value?.revision_no, () => latest.value?.id, () => meeting.value?.updated_at], () => {
   void auditDrawer.value?.load()
@@ -99,8 +102,8 @@ const currentChanges = computed(() => audit.value === 'draft' && dirty.value && 
 const exportDisabled = computed(() => !saved.value || exporting.value || (busy.value && dirty.value))
 const {
   docEditor, docSource, docError, requireConfirm, docBusy, docDirty, canSaveDocument,
-  editDocument, switchDocMode, saveDocument, closeDocument,
-} = useMeetingDocumentEditor(id, { latest, saved, operation, docInput, docAudio, onSaved: documentSaved, feedback })
+  editDocument, switchDocMode, saveDocument, closeDocument, docConflict, reviewDocument,
+} = useMeetingDocumentEditor(id, { latest, minutes, saved, operation, docInput, docAudio, onSaved: documentSaved, feedback })
 const hasDraft = computed(() => !!allocation.value?.dirty || dirty.value || docDirty.value || !!audioPanel.value?.dirty || (editInfo.value && !!infoDialog.value?.dirty))
 function feedback(cause: unknown) {
   invalid.value = undefined
@@ -123,13 +126,16 @@ function acceptMinutes(value: Minutes | null, keepSource = false) {
   if (retained) active.value = retained
   else resetLink()
 }
-async function fetchMinutes() {
-  try {
-    return await getMinutes(id)
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.httpStatus === 404 && cause.code === 40401) return null
-    throw cause
+function reviewedMeeting(doc: Document, copy: Minutes | null) {
+  latest.value = doc
+  if (meeting.value) meeting.value.has_minutes = !!copy
+  // 只给本次重新生成使用核对后的版本，未保存的纪要仍按原版本提交修改。
+  if (regenerateOpen.value) {
+    reviewedRevision = copy?.revision_no ?? 0
+    regenerateConflict.value = false
   }
+  if (docEditor.value) reviewDocument(doc, copy)
+  if (!dirty.value && !allocation.value?.dirty) acceptMinutes(copy)
 }
 async function load(generatingOnEntry = false) {
   loading.value = true
@@ -142,7 +148,7 @@ async function load(generatingOnEntry = false) {
     const info = await getMeeting(id)
     const [doc, copy] = await Promise.all([
       info.has_active_document ? (citedDoc.value?.is_active ? citedDoc.value : getLatestDocument(id)) : undefined,
-      info.has_minutes && !generatingOnEntry ? fetchMinutes() : null,
+      info.has_minutes && !generatingOnEntry ? getMinutesOrNull(id) : null,
     ])
     meeting.value = info
     latest.value = doc
@@ -180,7 +186,9 @@ async function refreshSyncedMinutes() {
   if (!meeting.value?.has_minutes || dirty.value || busy.value) return
   const previous = minutes.value
   try {
-    const fresh = await fetchMinutes()
+    const fresh = await getMinutesOrNull(id)
+    // 过期纪要会收起归属面板，不能让异步回读卸载仍有草稿的表单。
+    if (allocation.value?.dirty && (!fresh || fresh.needs_regenerate)) return
     if (alive && !dirty.value && !busy.value && minutes.value === previous) acceptMinutes(fresh)
   } catch (cause) {
     feedback(cause)
@@ -270,6 +278,8 @@ async function reload() {
 }
 function closeRegenerate() {
   regenerateOpen.value = false
+  regenerateConflict.value = false
+  reviewedRevision = undefined
   guidance.value = ''
 }
 async function openRegenerate(scope: RegenerateScope) {
@@ -279,9 +289,7 @@ async function openRegenerate(scope: RegenerateScope) {
   regenerateOpen.value = true
 }
 function confirmRegenerate() {
-  const text = guidance.value
-  closeRegenerate()
-  void generate('regenerate', regenerateScope.value, text)
+  if (!regenerateConflict.value) return generate('regenerate', regenerateScope.value, guidance.value)
 }
 function acceptGenerated(result: Minutes, scope?: RegenerateScope) {
   if (!scope || scope === 'all' || !minutes.value || !draft.value) return acceptMinutes(result)
@@ -309,7 +317,12 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
   clearFeedback()
   target.value = null
   try {
-    const task = existingTask ?? await generateMinutes(id, mode, mode === 'regenerate', instructions, scope)
+    const task = existingTask ?? await generateMinutes(id, mode === 'regenerate' ? {
+      mode, scope, confirm_overwrite: true, guidance: instructions?.trim() || undefined,
+      expected_document_id: latest.value?.id ?? null, expected_revision_no: reviewedRevision ?? minutes.value?.revision_no ?? 0,
+    } : { mode })
+    // 通过版本校验并成功入队后才清空提示，冲突时原弹窗仍可编辑。
+    if (mode === 'regenerate') closeRegenerate()
     const taskId = typeof task === 'number' ? task : task.id
     resumedTask = taskId
     const result = await generation.follow(task)
@@ -332,6 +345,12 @@ async function generate(mode: 'ensure' | 'regenerate', scope?: RegenerateScope, 
     if (failures) error.value = '纪要已生成，' + failures
     else message.value = scope ? regenerateOptions[scope].success : '纪要已就绪'
   } catch (cause) {
+    if (mode === 'regenerate' && cause instanceof ApiError && cause.code === 40901) {
+      regenerateOpen.value = true
+      regenerateConflict.value = true
+      return
+    }
+    if (mode === 'regenerate') closeRegenerate()
     feedback(cause)
     if (cause instanceof ApiError && cause.code === 40905 && meeting.value?.latest_speech_job_status) audioOpened.value = true
   } finally {
@@ -357,7 +376,7 @@ async function documentSaved(fromAudio: boolean) {
   if (minutes.value && saved.value) minutes.value.needs_regenerate = true
   if (meeting.value?.has_minutes && !dirty.value) {
     try {
-      acceptMinutes(await fetchMinutes())
+      acceptMinutes(await getMinutesOrNull(id))
     } catch {
       error.value = '原文已保存，暂时无法刷新纪要状态，请稍后重新载入。'
     }
@@ -519,15 +538,16 @@ async function exportFile(format: ExportFormat) {
     />
     <div class="work-tabs meeting-tabs" aria-label="会议工作台页签"><button v-for="(label, value) in tabs" :key="value" :aria-pressed="tab === value" :disabled="busy && operation !== 'generate'" @click="switchTab(value)">{{ label }}</button></div>
     <AppDialog v-if="audioOpened" title="原录音校对" wide @cancel="closeAudio">
-      <AudioProofreadPanel ref="audioPanel" :meeting-id="id" :latest="latest" :task-id="route.query.tab === 'audio' ? queueTaskId : undefined"
-        @confirmed="audioConfirmed" @status="meeting.latest_speech_job_status = $event" />
+      <AudioProofreadPanel ref="audioPanel" :meeting-id="id" :latest="latest" :minutes="minutes" :task-id="route.query.tab === 'audio' ? queueTaskId : undefined"
+        @confirmed="audioConfirmed" @reviewed="reviewedMeeting" @status="meeting.latest_speech_job_status = $event" />
     </AppDialog>
     <div v-show="tab !== 'minutes'" class="work-grid project-work-grid">
       <div class="project-work-left">
         <div v-if="allocationOpened" v-show="tab === 'projects'" class="panel-stack">
           <template v-if="saved && !minutes?.needs_regenerate">
             <p v-if="dirty" class="notice amber">项目归属使用已保存的纪要。请先保存需要归入项目的修改。</p>
-            <AllocationPanel ref="allocation" :revision="minutes?.revision_no" :task-id="route.query.tab === 'projects' ? queueTaskId : undefined" :meeting-id="id" @confirmed="allocationConfirmed" />
+            <AllocationPanel ref="allocation" :revision="minutes?.revision_no" :task-id="route.query.tab === 'projects' ? queueTaskId : undefined"
+              :meeting-id="id" @confirmed="allocationConfirmed" @reviewed="refreshSyncedMinutes" />
           </template><p v-else class="notice amber">请先在会议纪要页生成与最新原文对应的纪要，再确认事项归属。</p>
         </div>
         <ProjectProgressPanel v-if="tab === 'progress'" :meeting-id="id" @allocate="switchTab('projects')" />
@@ -585,15 +605,16 @@ async function exportFile(format: ExportFormat) {
     </div>
   </template>
   <MeetingDialog v-if="editInfo && meeting" ref="infoDialog" :meeting="meeting" @close="editInfo = false" @saved="meetingSaved" />
-  <AppDialog v-if="regenerateOpen" :title="regenerateOptions[regenerateScope].title" compact @cancel="closeRegenerate">
+  <AppDialog v-if="regenerateOpen" :title="regenerateOptions[regenerateScope].title" :close-disabled="busy" compact @cancel="closeRegenerate">
     <p class="dialog-message">{{ regenerateOptions[regenerateScope].description }}</p>
     <p v-if="regenerateScope === 'summary' && (submission?.patch.summary !== undefined || submission?.patch.summary_source_refs)" class="notice amber">当前未保存的摘要编辑也会被覆盖。</p>
     <p v-if="regenerateScope === 'items' && (submission?.patch.items || submission?.patch.delete_item_ids)" class="notice amber">当前未保存的事项编辑也会被覆盖。</p>
     <label class="guidance-field">补充提示（选填）
-      <textarea v-model="guidance" maxlength="1000" rows="3" placeholder="例如：重点说明会议讨论的预算限制"></textarea>
+      <textarea v-model="guidance" :disabled="busy" maxlength="1000" rows="3" placeholder="例如：重点说明会议讨论的预算限制"></textarea>
     </label>
-    <template #actions><button @click="closeRegenerate">取消</button>
-      <button class="danger" :disabled="busy" @click="confirmRegenerate">确认重新生成</button></template>
+    <MeetingVersionReview :meeting-id="id" :conflict="regenerateConflict" @loaded="reviewedMeeting" />
+    <template #actions><button :disabled="busy" @click="closeRegenerate">取消</button>
+      <button class="danger" :disabled="busy || regenerateConflict" @click="confirmRegenerate">确认重新生成</button></template>
   </AppDialog>
   <AppDialog v-if="docEditor" title="编辑原文" wide @cancel="closeDocument">
     <fieldset :disabled="docBusy">
@@ -601,6 +622,7 @@ async function exportFile(format: ExportFormat) {
         <template #audio><AudioProofreadPanel v-if="docSource.mode === 'audio'" ref="docAudio" /></template>
       </TranscriptInput>
     </fieldset>
+    <MeetingVersionReview :meeting-id="id" :conflict="docConflict" @loaded="reviewedMeeting" />
     <p v-if="saved || requireConfirm" class="notice amber">保存新版原文后，当前纪要的出处仍指向原版本，可再点击「重新生成」更新纪要。</p>
     <template #actions><button :disabled="docBusy" @click="closeDocument">取消</button>
       <button class="primary" :disabled="!canSaveDocument" @click="saveDocument">保存新版原文</button></template>

@@ -8,7 +8,8 @@ from uuid import uuid4
 from starlette.datastructures import Headers, MutableHeaders
 
 trace_id = ContextVar("trace_id", default="")
-log = logging.getLogger(__name__)
+# 两种启动方式均配置了 uvicorn.error，直接启动时根记录器默认不输出 INFO。
+log = logging.getLogger("uvicorn.error.trace")
 
 
 class TraceMiddleware:

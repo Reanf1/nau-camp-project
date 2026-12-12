@@ -51,7 +51,12 @@ def supersede(session, mid, item_ids=None):
 
 
 def replay(session, scope, body):
-    digest = sha256(json.dumps(body.model_dump(mode="json", exclude_unset=False), sort_keys=True,
+    payload = body.model_dump(mode="json")
+    # 未传目标版本的旧客户端可重放升级前已成功的归属请求。
+    for choice in payload.get("allocations", []):
+        if choice.get("expected_target_revision") is None:
+            choice.pop("expected_target_revision", None)
+    digest = sha256(json.dumps(payload, sort_keys=True,
                                ensure_ascii=False).encode()).hexdigest()
     record = session.scalar(select(IdempotencyRecord).filter_by(scope=scope, request_id=body.request_id))
     if record and record.request_hash != digest:

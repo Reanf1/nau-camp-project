@@ -1,6 +1,6 @@
 # scripts —— 初始化与启停脚本
 
-提供 Windows 批处理（`setup.bat`、`start.bat`）与 macOS / Linux 启动脚本（`start.sh`），不含业务逻辑；支持默认端口与自定义端口启动，停止旧服务前会核验进程归属，不会误杀无关程序。
+提供 Windows 批处理（`setup.bat`、`start.bat`）与 macOS / Linux 启动脚本（`start.sh`），不含业务逻辑；支持默认端口与自定义端口启动，停止旧服务前会同时核验**本仓库根目录归属**与**具体服务入口（`uvicorn app.main:app` / `run.py` 或 `vite`）**，不会误杀同仓库的 `pytest` 或外部程序。
 
 ## Windows：`setup.bat` 初始化环境
 
@@ -24,19 +24,27 @@ scripts\start.bat
 scripts\start.bat 8001 5174
 ```
 
-- **严格归属校验后停止**：核验 `.run\*.pid` 与目标端口监听进程的命令行或可执行路径是否属于本项目根目录（`%ROOT%`）且为本项目服务进程，绝不仅凭泛化的 `vite`/`uvicorn` 关键词误杀其他项目进程；若端口被外部程序占用，直接报错提示占用进程并退出。
+- **严格归属与服务入口校验后停止**：核验 `.run\*.pid` 与目标端口监听进程既属于本项目根目录（`%ROOT%`），又匹配对应服务入口（后端 `uvicorn ... app.main:app` / `run.py`，前端 `vite`），绝不因泛化的 `python`/`node` 名称误停测试脚本或其他项目进程；若端口被外部程序占用，直接报错提示占用进程并退出。
 - **代理端口联动**：启动前端时传入 `VITE_API_PROXY_TARGET=http://127.0.0.1:<后端端口>`，使 [vite.config.ts](../frontend/vite.config.ts) 准确代理到对应后端实例。
 - **双端就绪探测**：依次验证后端 `/api/v1/time`、前端首页 `/` 与经前端代理的 `/api/v1/time` 均返回 `200`。
 
-## macOS / Linux：`start.sh` 一键启动
+## macOS / Linux：首次安装与 `start.sh` 一键启动
 
-```bash
-chmod +x scripts/start.sh
-./scripts/start.sh
-./scripts/start.sh 8001 5174
-```
+系统前置依赖：`bash`、`lsof`、`curl`、Python `3.11+`、Node.js `20.19+` 或 `22.12+`（推荐 Node 24）。
 
-以独立会话方式在后台启动前后端（绑定 `0.0.0.0`），同样具备 Node 版本校验、进程归属核验、`VITE_API_PROXY_TARGET` 联动与代理就绪检查。
+1. **首次克隆后初始化环境**（仅首次需要）：
+   ```bash
+   (cd backend && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt && cp -n .env.example .env)
+   (cd frontend && npm ci)
+   ```
+2. **一键启动或重启服务**：
+   ```bash
+   chmod +x scripts/start.sh
+   ./scripts/start.sh              # 默认 8000 / 5173
+   ./scripts/start.sh 8001 5174    # 自定义后端与前端端口
+   ```
+
+以独立会话方式在后台启动前后端（绑定 `0.0.0.0`），具备虚拟环境与 `node_modules` 检查、Node 版本校验、进程根目录+服务入口双重核验、`VITE_API_PROXY_TARGET` 联动与代理就绪检查。
 
 ## 进程与产物
 

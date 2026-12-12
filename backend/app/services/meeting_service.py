@@ -37,8 +37,17 @@ def minutes_row(session, mid):
     return session.scalar(select(Minutes).where(Minutes.meeting_id == mid))
 
 
-def active_doc(session, mid):
+def checked_document(session, mid, expected_id):
+    """调用方已锁住会议行。首次录音校对时允许尚无生效原文。"""
     doc = session.scalar(select(MeetingDocument).where(MeetingDocument.active_meeting_id == mid))
+    current_id = doc.id if doc else None
+    if expected_id is not None and expected_id != current_id:
+        raise AppError(409, 40901, "原文版本已更新", {"document_id": current_id})
+    return doc
+
+
+def active_doc(session, mid):
+    doc = checked_document(session, mid, None)
     if not doc:
         raise AppError(404, 40401, "会议没有生效原文")
     return doc
@@ -90,34 +99,50 @@ def _insert_document(session, meeting, raw, prepared, version):
     return doc
 
 
-def meeting_jobs(mid):
+def job_order():
     # 草稿可能先上传、后认领。按关联的原文版本排序，同一版本上的新上传优先于已确认稿。
     version_doc = func.coalesce(SpeechJob.confirmed_document_id, SpeechJob.base_document_id, 0)
-    return select(SpeechJob).where(SpeechJob.meeting_id == mid).order_by(
-        version_doc.desc(), SpeechJob.confirmed_document_id.is_(None).desc(), SpeechJob.id.desc())
+    return version_doc.desc(), SpeechJob.confirmed_document_id.is_(None).desc(), SpeechJob.id.desc()
+
+
+def meeting_jobs(mid):
+    return select(SpeechJob).where(SpeechJob.meeting_id == mid).order_by(*job_order())
 
 
 def latest_job(session, mid):
     return session.scalar(meeting_jobs(mid).limit(1))
 
 
-def meeting_out(session, meeting, include_candidates=True):
-    links = select(Project.id, Project.name, MeetingProject.relation_source).join(MeetingProject).where(
-        MeetingProject.meeting_id == meeting.id, Project.deleted.is_(False)).order_by(Project.id)
+def meeting_views(session, meetings, include_candidates=True):
+    views = {m.id: MeetingOut.model_validate(m) for m in meetings}
+    if not views:
+        return []
+    now = utcnow()
+    docs = select(MeetingDocument.active_meeting_id).where(MeetingDocument.active_meeting_id.in_(views))
+    for mid in session.scalars(docs):
+        views[mid].has_active_document = True
+    minutes = select(Minutes.meeting_id).where(
+        Minutes.meeting_id.in_(views),
+        or_(Minutes.document_id.is_not(None), (Minutes.status == "generating") & (Minutes.lease_expires_at > now)))
+    for mid in session.scalars(minutes):
+        views[mid].has_minutes = True
+    links = select(MeetingProject.meeting_id, Project.id, Project.name, MeetingProject.relation_source).join(Project).where(
+        MeetingProject.meeting_id.in_(views), Project.deleted.is_(False)).order_by(Project.id)
     if not include_candidates:
         links = links.where(MeetingProject.relation_source == "confirmed")
-    out = MeetingOut.model_validate(meeting)
-    has_doc = select(MeetingDocument.id).filter_by(active_meeting_id=meeting.id).exists()
-    has_minutes = select(Minutes.id).filter_by(meeting_id=meeting.id).where(
-        or_(Minutes.document_id.is_not(None), (Minutes.status == "generating") & (Minutes.lease_expires_at > utcnow()))
-    ).exists()
-    out.has_active_document, out.has_minutes = session.execute(select(has_doc, has_minutes)).one()
-    out.projects = [LinkedProjectSummary(**row) for row in session.execute(links).mappings()]
-    job = latest_job(session, meeting.id)
-    out.latest_speech_job_status = job.status if job else None
-    if job and job.status == "transcribing" and job.lease_expires_at <= utcnow():
-        out.latest_speech_job_status = "failed"
-    return out
+    for mid, pid, name, source in session.execute(links):
+        views[mid].projects.append(LinkedProjectSummary(id=pid, name=name, relation_source=source))
+    # 每场只取最新状态，不加载录音正文或转写分段。
+    rank = func.row_number().over(partition_by=SpeechJob.meeting_id, order_by=job_order()).label("position")
+    jobs = select(SpeechJob.meeting_id, SpeechJob.status, SpeechJob.lease_expires_at, rank).where(
+        SpeechJob.meeting_id.in_(views)).subquery()
+    for mid, status, expires, _ in session.execute(select(jobs).where(jobs.c.position == 1)):
+        views[mid].latest_speech_job_status = "failed" if status == "transcribing" and expires <= now else status
+    return list(views.values())
+
+
+def meeting_out(session, meeting):
+    return meeting_views(session, [meeting])[0]
 
 
 def confirm_job(job, doc, speaker_map):
@@ -213,7 +238,7 @@ def list_meetings(db, q, project_id=None, include_candidates=True):
                 query = query.where(MeetingProject.relation_source == "confirmed")
         if q and q.strip():
             query = query.where(Meeting.title.contains(q.strip(), autoescape=True))
-        return [meeting_out(session, row, include_candidates) for row in session.scalars(query.order_by(Meeting.id.desc()))]
+        return meeting_views(session, session.scalars(query.order_by(Meeting.id.desc())), include_candidates)
 
 
 def get(db, mid):
@@ -232,24 +257,32 @@ def delete(db, mid):
         return meeting_out(session, m)
 
 
+def checked_replacement(session, mid, body):
+    """调用方已锁定会议。仅编辑摘要也会使旧窗口的覆盖确认失效。"""
+    old = checked_document(session, mid, body.expected_document_id)
+    minutes = minutes_row(session, mid)
+    revision = minutes.revision_no if minutes and minutes.status == "saved" else 0
+    if body.expected_revision_no is not None and body.expected_revision_no != revision:
+        raise AppError(409, 40901, "纪要版本已更新", {"revision_no": revision})
+    return old, minutes
+
+
 def replace_document(db, config, mid, body):
     with db.write() as session:
         m = meeting_row(session, mid, lock=True)
-        doc = save_document(session, m, body.raw_text, config.t1_max_chars, body.confirm_overwrite,
-                            body.speaker_map, body.uncertain_segments)
+        old, minutes = checked_replacement(session, mid, body)
+        doc = save_document(session, m, old, minutes, body.raw_text, config.t1_max_chars, body)
         if body.speech_job_id is not None:
             claim_draft(session, body.speech_job_id, doc, body.speaker_map)
         return doc
 
 
-def save_document(session, m, raw, limit, confirm_overwrite, speaker_map=None, uncertain_segments=None):
+def save_document(session, m, old, minutes, raw, limit, body):
     mid = m.id
-    minutes = minutes_row(session, mid)
     require_unlocked(minutes)
-    if minutes and minutes.document_id is not None and not confirm_overwrite:
+    if minutes and minutes.document_id is not None and not body.confirm_overwrite:
         raise AppError(409, 40908, "已有保存的纪要，请确认修改原文")
-    raw, prepared = prepare_document(raw, limit, speaker_map, uncertain_segments)
-    old = session.scalar(select(MeetingDocument).where(MeetingDocument.active_meeting_id == mid))
+    raw, prepared = prepare_document(raw, limit, body.speaker_map, body.uncertain_segments)
     if old:
         old.active_meeting_id = None
     session.flush()

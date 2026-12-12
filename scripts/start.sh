@@ -20,20 +20,30 @@ mkdir -p "$LOG_DIR" "$RUN_DIR"
 
 is_project_process() {
   local pid="$1"
+  local role="${2:-any}"
   local cmd cwd
   cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
   [[ -z "$cmd" ]] && return 2
   cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
-  # Must match THIS project's canonical root (either cwd inside $ROOT or cmd referencing $ROOT) AND be backend/frontend server
+  # Must match THIS project's canonical root AND the expected server entrypoint (never match generic pytest/python/node jobs)
   local in_project=0
   if [[ -n "$cwd" && ( "$cwd" == "$ROOT" || "$cwd" == "$ROOT/"* ) ]]; then
     in_project=1
   elif [[ "$cmd" == *"$ROOT/"* || "$cmd" == *"$ROOT "* ]]; then
     in_project=1
   fi
-  if [[ "$in_project" -eq 1 ]] && ( [[ "$cmd" == *"uvicorn"*"app.main:app"* ]] || [[ "$cmd" == *"vite"* ]] || [[ "$cmd" == *"node"* ]] || [[ "$cmd" == *"python"* ]] ); then
-    return 0
-  fi
+  [[ "$in_project" -eq 1 ]] || return 1
+  case "$role" in
+    backend)
+      [[ "$cmd" == *"uvicorn"*"app.main:app"* || "$cmd" == *"run.py"* ]] && return 0
+      ;;
+    frontend)
+      [[ "$cmd" == *"vite"* ]] && return 0
+      ;;
+    *)
+      [[ "$cmd" == *"uvicorn"*"app.main:app"* || "$cmd" == *"run.py"* || "$cmd" == *"vite"* ]] && return 0
+      ;;
+  esac
   return 1
 }
 
@@ -45,13 +55,13 @@ stop_by_pidfile() {
   pid="$(head -n 1 "$file" | tr -d '[:space:]')"
   rm -f "$file"
   [[ -n "$pid" ]] || return 0
-  if is_project_process "$pid"; then
+  if is_project_process "$pid" "$label"; then
     echo "[..] stopping $label pid $pid"
     kill "$pid" 2>/dev/null || true
   else
     local rc=$?
     if [[ $rc -eq 1 ]]; then
-      echo "[WARN] pid $pid from $file does not belong to this project, skipping kill"
+      echo "[WARN] pid $pid from $file does not belong to this project's $label service, skipping kill"
     fi
   fi
 }
@@ -64,7 +74,7 @@ stop_by_port() {
   [[ -n "$pids" ]] || return 0
   local pid
   for pid in $pids; do
-    if is_project_process "$pid"; then
+    if is_project_process "$pid" "$label"; then
       echo "[..] stopping project $label listening on port $port (pid $pid)"
       kill "$pid" 2>/dev/null || true
     else
@@ -113,6 +123,11 @@ fi
 
 if ! node -e "const [M,m]=process.versions.node.split('.').map(Number); process.exit((M>22||(M===22&&m>=12)||(M===20&&m>=19))?0:1)"; then
   echo "[ERR] Node.js $(node --version) is too old for Vite 8. Install Node.js 20.19+ or 22.12+ (recommended Node 24)" >&2
+  exit 1
+fi
+
+if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+  echo "[ERR] frontend/node_modules not found. Run: cd frontend && npm ci" >&2
   exit 1
 fi
 

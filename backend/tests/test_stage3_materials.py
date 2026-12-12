@@ -280,3 +280,16 @@ def test_shared_upload_checks_preserve_each_word_representation(client, decision
         z.writestr("word/document.xml", "a" * (16 * 1024**2 + 1))
     for endpoint in (t1, t3):
         err(client.post(endpoint, files={"file": ("大文档.docx", packed.getvalue())}), 413, 41300)
+
+
+def test_deleted_source_hides_sync_but_keeps_snapshot(client, decision_topic):
+    mid, minutes = round_of(client)
+    url = decision_topic + "/materials"
+    snapshot = data(client.post(url, json={"source_format": "minutes", "source_minutes_id": minutes["id"]}))
+    version = f"{API}/materials/{snapshot['id']}/revisions/1"
+    old = data(client.get(version))
+    data(client.patch(f"{API}/minutes/{minutes['id']}", json={"revision_no": 1, "summary": "最新纪要"}))
+    assert data(client.get(url))[-1]["source_minutes_outdated"]
+    data(client.delete(f"{API}/meetings/{mid}"))
+    assert not data(client.get(url))[-1]["source_minutes_outdated"]
+    assert data(client.get(version)) == old

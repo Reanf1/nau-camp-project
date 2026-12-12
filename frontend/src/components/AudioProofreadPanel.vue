@@ -5,21 +5,25 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import { ApiError, errorText } from '../api/client'
 import { getDocument } from '../api/stage1'
 import { audioUrl, confirmJob, getBackgroundTask, getJob, listJobs, retryJob, uploadAudio } from '../api/stage2'
-import type { Document } from '../types/stage1'
+import type { Document, Minutes } from '../types/stage1'
 import type { BackgroundTaskOut, SpeechOut, SpeechTurn } from '../types/stage2'
 import { nextSpeakerLabel, proofState, replaceSpeakers, speakerLabels, speechLabels, timeLabel } from '../utils/audio'
 import { limitsKey } from '../utils/transcript'
+import { documentVersions } from '../utils/workbench'
 import { taskFailure, useBackgroundTask } from '../utils/backgroundTasks'
 import { ask } from '../utils/decisions'
 import AudioFileInput from './AudioFileInput.vue'
+import MeetingVersionReview from './MeetingVersionReview.vue'
 
-const props = defineProps<{ meetingId?: number; latest?: Document; taskId?: number }>()
+const props = defineProps<{ meetingId?: number; latest?: Document; minutes?: Minutes | null; taskId?: number }>()
 const limits = inject(limitsKey)
 const tracker = useBackgroundTask('speech_transcribe', props.meetingId)
 const uploading = ref(false), tracking = ref(false), historical = ref(false)
 let openedTask: number | undefined
 const draftMode = props.meetingId === undefined
-const emit = defineEmits<{ confirmed: [document: Document]; status: [status: SpeechOut['status']] }>()
+const emit = defineEmits<{ confirmed: [document: Document]; status: [status: SpeechOut['status']]; reviewed: [document: Document, minutes: Minutes | null] }>()
+const conflict = ref(false)
+let versions = documentVersions(props.latest, props.minutes)
 const job = ref<SpeechOut>(), finalText = ref(''), savedUncertain = ref<number[]>([]), names = ref<Record<string, string>>({})
 const applied = ref<Record<string, string>>({}), detected = ref<string[]>([]), player = ref<HTMLAudioElement>(), editor = ref<HTMLTextAreaElement>()
 const error = ref(''), message = ref(''), busy = ref(false), loading = ref(!draftMode), manual = ref(false)
@@ -269,8 +273,13 @@ function draftProof() {
   const body = proof()
   if (body) return { speech_job_id: job.value.id, raw_text: body.final_text, speaker_map: body.speaker_map, uncertain_segments: body.uncertain_segments }
 }
+function reviewed(doc: Document, minutes: Minutes | null) {
+  versions = documentVersions(doc, minutes)
+  conflict.value = false
+  emit('reviewed', doc, minutes)
+}
 async function confirm() {
-  if (historical.value || !props.meetingId || !job.value || busy.value || !finalText.value.trim()) return false
+  if (historical.value || !props.meetingId || !job.value || busy.value || conflict.value || !finalText.value.trim()) return false
   busy.value = true
   clearFeedback()
   try {
@@ -278,12 +287,13 @@ async function confirm() {
     if (!body) return false
     let doc: Document
     try {
-      doc = await confirmJob(props.meetingId, job.value.id, body)
+      doc = await confirmJob(props.meetingId, job.value.id, body, versions)
     } catch (cause) {
       if (!(cause instanceof ApiError && cause.code === 40908)) throw cause
       if (await ask({ title: '保存新版录音校对稿？', message: '当前原文已更新或已有纪要。确认后将使用这版校对稿作为新原文，旧版仍可按出处回查。', accept: '确认保存新版' }) !== 'accept') return false
-      doc = await confirmJob(props.meetingId, job.value.id, { ...body, confirm_overwrite: true })
+      doc = await confirmJob(props.meetingId, job.value.id, { ...body, confirm_overwrite: true }, versions)
     }
+    versions.expected_document_id = doc.id
     emit('confirmed', doc)
     // 父组件更新可能尚未传播；存疑标记必须从刚返回的原文恢复。
     const confirmed = { ...job.value, confirmed_document_id: doc.id, final_text: doc.raw_text, status: 'confirmed' as const, speaker_map_json: body.speaker_map }
@@ -297,7 +307,8 @@ async function confirm() {
     }
     return true
   } catch (cause) {
-    error.value = errorText(cause)
+    if (cause instanceof ApiError && cause.code === 40901) conflict.value = true
+    else error.value = errorText(cause)
     return false
   } finally {
     busy.value = false
@@ -348,7 +359,8 @@ defineExpose({ dirty, busy: processing, ready, hasFile: computed(() => !!file.va
             <textarea ref="editor" :readonly="historical" v-model="finalText" aria-label="会议原文" rows="8" placeholder="在此校正或粘贴逐字稿" @input="error = ''"></textarea>
           </label>
           <div class="counter">{{ count.toLocaleString() }} / {{ limits?.t1_max_chars.toLocaleString() ?? '上限待同步' }} 字</div>
-          <button v-if="!draftMode && !historical" class="primary" :disabled="!finalText.trim()" @click="confirm">{{ busy ? '正在处理…' : '确认校对稿' }}</button>
+          <MeetingVersionReview v-if="meetingId && !historical" :key="job.confirmed_document_id ?? 0" :meeting-id="meetingId" :conflict="conflict" @loaded="reviewed" />
+          <button v-if="!draftMode && !historical" class="primary" :disabled="conflict || !finalText.trim()" @click="confirm">{{ busy ? '正在处理…' : '确认校对稿' }}</button>
         </template>
       </template>
     </fieldset>

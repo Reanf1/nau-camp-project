@@ -2,6 +2,8 @@
 import logging.config
 from pathlib import Path
 
+from .trace import trace_id
+
 LOG_FILE = Path(__file__).resolve().parents[3] / "logs" / "backend.log"
 _console = False
 _level = "INFO"
@@ -25,3 +27,8 @@ def setup_logging(console: bool = False, level: str = "INFO") -> None:
     _console, _level = console, level.upper()
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     logging.config.dictConfig(uvicorn_log_config())
+
+
+def suppress_duplicate_access(record):
+    """TraceMiddleware 已覆盖的 HTTP 请求不再输出 Uvicorn 的默认访问行。"""
+    return not trace_id.get()

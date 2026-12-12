@@ -11,7 +11,7 @@ HAN = r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 LEAD_IN = r"注意|记住|提醒|比如|例如|补充|情况|问题|原因|结论|说明|重点|关键|方案|建议|不过|但是|另外|顺便|其实|首先|其次|最后|总结|举例|意思是|具体来说"
 NON_SPEAKER = rf"(?:{HAN}{{5,}}|(?:{LEAD_IN}){HAN}*|(?:请|再|小|新|一个|有个|一点|几点|我的|这个)(?:{LEAD_IN}))"
 PREFIX = re.compile(rf"^(?!{NON_SPEAKER}\s*[:：])" + COLON_LABEL.pattern.removeprefix("^"))
-HEADER = re.compile(rf"第.+(?:场|次|轮)会议.*|会议.*|{HAN}{{0,8}}(?:时间|日期|形式|地点|背景|主题|议程|标题)|参会人[员]?|记录人|备注|讨论内容|摘要|部门|主持人名单")
+HEADER = re.compile(rf"第.+(?:场|次|轮).*会议.*|会议.*|{HAN}{{0,8}}(?:时间|日期|形式|地点|背景|主题|议程|标题)|(?:参会|出席|与会|请假|缺席|未到场|未参会)(?:人员?)?(?:名单)?|记录人|备注|讨论内容|摘要|部门|主持人名单")
 SENTENCE = re.compile(r".+?(?:[。！？!?；;]+[”’」』\"]*|(?<!\d)\.(?=\s|$)|\.(?=\s+[A-Z]|$)|$)", re.M)
 
 
@@ -28,6 +28,50 @@ class Slice:
 def is_header(text):
     prefix = COLON_LABEL.match(text)
     return bool(prefix and HEADER.fullmatch(prefix["speaker"]))
+
+
+ANONYMOUS_SPEAKER = re.compile(r"(?:说话人|发言人|speaker)[\s_-]*\d+", re.I)
+ROSTER = re.compile(r"^(?:参会|出席|与会)(?:人员?(?:名单)?|名单)\s*[:：]\s*(.*)$")
+# 仅在两侧均可能是姓名时用连词分隔，保留姓名内部的字和英文全名。
+ROSTER_SEPARATOR = re.compile(rf"[、,，；;/]|(?<={HAN}{{2}})\s*和\s*(?={HAN}{{2}})|(?<={HAN})\s+(?={HAN})")
+
+
+ABSENCE = r"(?:请假|缺席|未到场|没(?:有)?来|未参会|未出席|未(?:能)?参加(?:本次)?会议)"
+ABSENT_LIST = re.compile(rf"{ABSENCE}(?:人员?)?(?:名单)?\s*[:：]\s*([^。！？；;\n]*)")
+
+
+def is_person_label(name):
+    return bool(name and len(name) <= 128 and not HEADER.fullmatch(name) and not re.search(rf"会议|议程|背景|地点|{ABSENCE}", name)
+                and not ANONYMOUS_SPEAKER.fullmatch(name)
+                and not re.fullmatch(r"主持人?|发言人|旁白|记录|总结|出席人[员]?|与会人[员]?|参会名单|[A-Z]", name, re.I))
+
+
+def metadata_participants(text, segments, candidates=(), *, supplied=()):
+    """分段器允许句中换人，参会证据仅采信真实行首、抬头名单和明确的出席陈述。"""
+    roster, signed = [], []
+    speakers = {s.speaker for s in segments if s.speaker}
+    for line in text.splitlines():
+        if match := ROSTER.match(line):
+            names = re.split(r"[。！？!?]", match[1], maxsplit=1)[0]
+            for part in ROSTER_SEPARATOR.split(names):
+                name = part.strip()
+                if COLON_LABEL.match(name):
+                    break
+                name = re.sub(rf"[（(][^()（）]*{ABSENCE}[^()（）]*[）)]$", "", name).strip()
+                if name not in ("无", "暂无", "不详", "未知", "待定", "未列出"):
+                    roster.append(name)
+        elif (prefix := PREFIX.match(line)) and prefix["speaker"] in speakers:
+            signed.append(prefix["speaker"])
+    if not speakers and not roster:
+        signed.extend(n for n in candidates if n and re.search(
+            rf"{re.escape(n)}\s*(?:参加|参会|出席|到场)", text))
+    absent = {part.strip() for m in ABSENT_LIST.finditer(text) for part in ROSTER_SEPARATOR.split(m[1])}
+    # “甲、乙均缺席”等并列主语共用出席状态，不能把句首转述人的署名算入其中。
+    for match in re.finditer(rf"([^：:，,。；;！？\n]{{1,128}}?)(?:均|都){ABSENCE}", text):
+        absent.update(part.strip() for part in ROSTER_SEPARATOR.split(match[1]))
+    names = dict.fromkeys([*roster, *signed, *supplied])
+    return [n for n in names if is_person_label(n) and n not in absent and not re.search(
+        rf"{re.escape(n)}\s*[（(]?(?:今天|本次会议|本次|这次)?(?:因[^，,。；;：:\n]{{1,8}}|已|临时|有事|未能)?{ABSENCE}", text)]
 
 
 def previous_turn(segments, index):

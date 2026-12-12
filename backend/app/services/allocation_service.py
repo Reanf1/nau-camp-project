@@ -220,39 +220,24 @@ def finish_suggestion(db, config, mid, rid, token, context, attempt):
         return output(session, meeting, fresh_suggestions=fresh)
 
 
-def live_draft_project(session, mid, key):
+def draft_targets(session, mid, choices, drafts):
+    """命名锁先于项目锁，版本校验完成前只读取草稿映射。"""
+    keys = {c.draft_key for c in choices if c.draft_key} | drafts.keys()
+    if not keys:
+        return {}, []
     query = select(MeetingDraftProject, Project.deleted).outerjoin(Project).where(
-        MeetingDraftProject.meeting_id == mid, MeetingDraftProject.draft_key == key
+        MeetingDraftProject.meeting_id == mid, MeetingDraftProject.draft_key.in_(keys)
     )
-    match = session.execute(query).one_or_none()
-    if match:
-        mapping, deleted = match
+    resolved, obsolete = {}, []
+    for mapping, deleted in session.execute(query):
         if deleted is False:
-            return mapping.project_id
-        # 兼容旧库中失效的映射。新项目取得 ID 时会一并释放草稿唯一键。
-        session.delete(mapping)
-    return None
-
-
-def destinations(session, mid, choices, drafts):
+            resolved[mapping.draft_key] = mapping.project_id
+        else:
+            obsolete.append(mapping)
     if drafts:
-        reused = [d.name for key, d in drafts.items() if live_draft_project(session, mid, key) is not None]
+        reused = [d.name for key, d in drafts.items() if key in resolved]
         check_project_names(session, [d.name for d in drafts.values()], reused=reused)
-
-    resolved = {}
-    for key in dict.fromkeys(c.draft_key for c in choices if c.decision == "assign_new"):
-        pid = live_draft_project(session, mid, key)
-        if pid is None:
-            draft = drafts.get(key)
-            if not draft:
-                raise invalid("请提供新建项目的名称及建议编号")
-            project = Project(name=draft.name, description=draft.description)
-            session.add(project)
-            session.flush()
-            pid = project.id
-            session.add(MeetingDraftProject(meeting_id=mid, draft_key=key, project_id=pid))
-        resolved[key] = pid
-    return [resolved[c.draft_key] if c.decision == "assign_new" else c.project_id for c in choices]
+    return resolved, obsolete
 
 
 def _target_action(item, choice, project):
@@ -388,7 +373,8 @@ def confirm(db, mid, body):
         drafts = {d.draft_key: d for d in body.new_projects}
         if len(set(ids)) != len(ids) or set(ids) - items.keys() or len(drafts) != len(body.new_projects):
             raise invalid("条目越界或编号重复")
-        target_ids = destinations(session, mid, body.allocations, drafts)
+        resolved, obsolete = draft_targets(session, mid, body.allocations, drafts)
+        target_ids = [resolved.get(c.draft_key, c.project_id) for c in body.allocations]
         events = session.scalars(
             select(ProjectEvent)
             .where(
@@ -410,15 +396,37 @@ def confirm(db, mid, body):
         for choice, pid in zip(body.allocations, target_ids):
             if pid is None:
                 continue
-            if choice.target_task_id is not None:
-                ledger.get_entity(session, projects[pid], "task", choice.target_task_id)
-            if choice.target_conclusion_id is not None:
-                ledger.get_entity(session, projects[pid], "conclusion", choice.target_conclusion_id)
+            for kind, eid in (("task", choice.target_task_id), ("conclusion", choice.target_conclusion_id)):
+                if eid is None:
+                    continue
+                expected = choice.expected_target_revision if choice.target_action == "update_" + kind else None
+                target = ledger.get_entity(session, projects[pid], kind, eid, allow_deleted=expected is not None)
+                if expected is not None and expected != target.revision_no:
+                    raise AppError(409, 40901, "项目条目版本已更新", {"revision_no": target.revision_no})
+                if target.deleted:
+                    raise AppError(404, 40401, "该项目中找不到对应条目")
+        # 兼容旧库的失效映射。先释放唯一键，再按首次出现顺序建项目。
+        for mapping in obsolete:
+            session.delete(mapping)
+        for choice in body.allocations:
+            key = choice.draft_key
+            if key is None or key in resolved:
+                continue
+            if key not in drafts:
+                raise invalid("请提供新建项目的名称及建议编号")
+            draft = drafts[key]
+            project = Project(name=draft.name, description=draft.description)
+            session.add(project)
+            session.flush()
+            projects[project.id] = project
+            resolved[key] = project.id
+            session.add(MeetingDraftProject(meeting_id=mid, draft_key=key, project_id=project.id))
         by_item = defaultdict(list)
         for event in events:
             by_item[event.source_minutes_item_id].append(event)
         allocation = entries(session, mid)
-        for choice, pid in zip(body.allocations, target_ids):
+        for choice in body.allocations:
+            pid = resolved.get(choice.draft_key, choice.project_id)
             iid = choice.minutes_item_id
             row = allocation.get(iid) or MeetingItemAllocation(meeting_id=mid, minutes_item_id=iid)
             apply_choice(session, meeting, items[iid], row, choice, projects.get(pid), by_item[iid], projects)

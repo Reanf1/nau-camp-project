@@ -21,6 +21,7 @@
 | PATCH /meetings/{meeting_id} | MeetingEdit | MeetingOut |
 | DELETE /meetings/{meeting_id} | 无 | MeetingOut，同事务撤回该会议对项目的贡献 |
 | POST /meetings/{meeting_id}/documents | DocumentCreate 或 multipart | DocumentOut，新生效版本 |
+| POST /meetings/{meeting_id}/documents/upload | multipart，必填 file，可选 confirm_overwrite、expected_document_id、expected_revision_no | DocumentOut，新生效版本 |
 | GET /meetings/{meeting_id}/document | 无 | DocumentOut，当前版本 |
 | GET /meetings/{meeting_id}/documents/{document_id} | 无 | DocumentOut，含 is_deleted，会议已删仍可回查 |
 | GET /meetings/{meeting_id}/audit-logs | 无 | AuditOut[] |
@@ -34,13 +35,21 @@
 
 文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。TXT 含空字节或 PDF、ZIP 文件头以及 DOCX 缺少有效 Word 正文结构时返回 422/42200。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
 
-提取参会人时，对话稿只采用明确的参会名单和行首真实姓名。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
+提取元数据和生成纪要回填空白参会名单时，对话稿只采用明确的参会名单和行首真实姓名，排除行内转述和已知请假或缺席人员。用户已填写的名单保持不变。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
 
 建会前转写的录音存放于 `storage/audio/drafts/{job_id}.{ext}`，任务的 `meeting_id` 为 null。可直接查询任务、按 Range 回听和按任务编号重试转写。建会时在 JSON 中提交 `raw_text` 与 `speech_job_id`，可同时提供 `speaker_map` 和从零开始的 `uncertain_segments`。一次事务内将待校对的草稿绑定至新会议、保存第一版原文及存疑段落，并将任务标记为 confirmed、设置 confirmed_document_id。重复认领或任务未就绪返回 409/40903，可查询会议列表或任务状态核对结果。
 
 已有会议通过 `POST /meetings/{mid}/documents` 提交同样的录音校对字段和最终原文。若已有保存的纪要，须在用户确认后传 `confirm_overwrite: true`，否则返回 409/40908，草稿仍可继续编辑。保存成功后，录音归属、确认状态、新原文版本与纪要的 `needs_regenerate` 在同一事务内更新，历史出处仍可回查。
 
 兼容的录音会议壳请求示例为 `{"title":"周例会","meeting_date":"2026-12-03","meeting_hour":"09:00","input_mode":"audio"}`。可选 `project_id` 创建候选关联。按项目筛选时默认仅含已确认会议，传 `include_candidates=true` 可显示候选关系。全局列表默认返回所有有效项目关联，显式传 `false` 会隐藏结果内的候选关联。会议壳的 `has_active_document` 为 false，此时查当前原文返回 40401。
+
+替换原文（JSON、multipart 和上传入口）、确认已绑定会议的录音及生成纪要均可传 `expected_document_id` 和 `expected_revision_no`。两个字段可分别省略或传 null，跳过对应校验。服务端锁定会议后核对版本，即使明确同意覆盖也会校验。
+
+- 生效原文 ID 不一致时返回 409/40901 和 `data.document_id`（没有生效原文时为 null）。
+- 纪要版本不一致时返回 409/40901 和 `data.revision_no`。替换原文和确认录音时，取 `status == "saved"` 的纪要版本，尚无已保存纪要时记为 0。即使原文未变，其他窗口保存摘要后也须按最新版本重新确认。
+- 同步、后台生成、复用及 `scope` 为 `all`、`summary`、`items` 的重生成均在占用生成租约和创建任务前校验，冲突时不入队。
+
+编辑纪要可省略未修改字段。显式传 null 时，`summary`、`content` 返回 422/42210，`summary_source_refs`、`source_refs` 返回 422/42212，`item_type`、`owner_status`、`due_date_status`、`status` 返回 422/42200。
 
 纪要保存、分项重生成及 T1 出处的其余字段规则见[阶段一契约](stage1-api.md)。
 
@@ -50,7 +59,7 @@
 
 修改会议标题、日期或时间时，若已保存纪要的系统抬头随之改变，服务端同步递增 `revision_no` 并记录审计。旧版本保存返回 409/40901，自写摘要未发生变化时保留原版本。
 
-修改会议日期后，`MinutesOut.date_change_warnings` 返回需核对的相对期限。每条含行动项编号、正文、原时间表达式、卡片上保存的截止时间和按新会议日期计算的建议时间。同一周内改期时，按星期推算的建议时间可能与原值一致。绝对日期和未明确的期限跳过。卡片继续显示原截止时间。编辑并保存对应条目可消除该条提醒，成功重生成纪要或调用清除接口可消除全部提醒。
+修改会议日期后，`MinutesOut.date_change_warnings` 返回需核对的相对期限。每条含行动项编号、正文、原时间表达式、卡片上保存的截止时间和按新会议日期计算的建议时间。同一周内改期时，按星期推算的建议时间可能与原值一致。绝对日期和未明确的期限跳过。卡片继续显示原截止时间。实质修改、明确确认或删除条目会消除该条提醒。仅传编号、传 confirm=false 或原样回传字段时，保留确认状态、人工编辑标记和提醒。仅重生成摘要（scope=summary）保留未处理的提醒。请求也接受 regenerate_scope 作为 scope 的别名，两者只传其一。成功重生成全部或事项（scope=all 或 items），或调用清除接口后，清除全部提醒。
 
 ### 后台任务与长会议
 
@@ -76,6 +85,7 @@
 | GET /speech/jobs/{job_id}/audio | 可选 Range 请求头 | 音频字节，完整 200，范围 206，Range 格式错误 400，范围越界 416 |
 | POST /speech/jobs/{job_id}:transcribe | 无请求体，可选查询参数 background | BackgroundTaskOut 或 SpeechOut，重试失败或租约过期的任务 |
 | POST /meetings/{meeting_id}/audio/{job_id}:confirm | SpeechConfirm | DocumentOut，新生效版本 |
+| POST /speech/jobs/{job_id}:confirm | SpeechConfirm，限已关联会议的录音 | DocumentOut，同上 |
 
 默认限制为 100 MiB、3600 秒，整次录音转写默认最多等待 600 秒，界面读取 capabilities 的实际值。允许 mp3、wav、m4a、ogg、flac、aac、webm。上传端能取得时长时传秒数，可包含小数。服务端核对七种格式的容器文件头，对 WAV 还校验帧数、实际数据及采样率并计算时长。损坏或伪装的录音在转写前返回 422/42200。服务端在保存音频前检查转写配置，缺少配置返回 503/50301。音频已保存后的上游授权失败返回 503/50301，限流返回 429/42901，这些错误带 `data.job_id` 可用于重试。播放时使用返回的 MIME 类型和 `Content-Range`。同编号、同会议、同文件名及内容重发可查询同一任务。
 
@@ -129,7 +139,7 @@
 
 模型输入包括本场会议的生效原文全文、正式行动项和结论及其引文，以及所有有效项目的有效任务和结论。服务端逐组在事项内容、引文和本场生效原文中查证建议的项目全称。全称只在开场出现、后续用简称时也可通过。仅在会议标题出现或完全缺少依据的名称会清空，该组事项显示为暂不归属。建议可以选择已有项目、以 draft_key 分组的新项目，或暂不归属。建议接口只保存推荐，台账在用户确认后写入。行动项可用 create_task 或 update_task；结论可用 create_conclusion、update_conclusion，也可用 update_task 推进已有任务。模型建议更新时须给出对应目标 ID 和有依据的修改字段，新建时省略目标 ID。项目与目标不匹配会导致整批回滚。
 
-人工确认 `update_task` 或 `update_conclusion` 须传对应的目标 ID。`progress_note` 与 `note` 均可省略。本场会议仅再次确认同一条目时，可传空的 `task_payload: {}` 或 `conclusion_payload: {}`，也可省略该载荷。条目保留其业务字段，修订号递增，历史记录本场事项、引文及变更前后快照。
+人工确认 `update_task` 或 `update_conclusion` 须传对应的目标 ID。动作字段使用 `target_action`，也接受别名 `write_mode`，两者只传其一。可选传入该行的 `expected_target_revision`，取自目标任务或结论的 `revision_no`。取得项目写锁后统一核对，任一行不符返回 409/40901 并撤销整批操作。省略或传 null 则跳过对应校验。同一请求编号和请求体优先重放成功结果。`progress_note` 与 `note` 均可省略。本场会议仅再次确认同一条目时，可传空的 `task_payload: {}` 或 `conclusion_payload: {}`，也可省略该载荷。条目保留其业务字段，修订号递增，历史记录本场事项、引文及变更前后快照。
 
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
@@ -172,14 +182,14 @@ T1 卡片的状态、负责人、期限、正文、引文、会议原文和摘�
 
 ### 数据库升级
 
-启动时自动核对 001 至 005 的登记与校验和，再升级 SQLite 或 MySQL 8.0。003 保留已有任务、结论、会议和文档 ID，放宽会议分钟约束，并从旧批次快照与已确认关系回填历史事件。旧原型如果只保存过部分字段，升级仅能回填留存的字段；历史上已写入 T1 的卡片值作为既有会议记录保留。004 将既有删除会议的级联撤回事件来源更正为 system。005 新增后台任务、会议归属识别占位、相对期限提醒和失源贡献保留记录，沿用原有会议、项目及事件编号。
+启动时自动核对 001 至 005（完整应用含阶段三 006，见 [../db/README.md](../db/README.md)）的登记与校验和，再升级 SQLite 或 MySQL 8.0。003 保留已有任务、结论、会议和文档 ID，放宽会议分钟约束，并从旧批次快照与已确认关系回填历史事件。旧原型如果只保存过部分字段，升级仅能回填留存的字段；历史上已写入 T1 的卡片值作为既有会议记录保留。004 将既有删除会议的级联撤回事件来源更正为 system。005 新增后台任务、会议归属识别占位、相对期限提醒和失源贡献保留记录，沿用原有会议、项目及事件编号。
 
 ### 错误与重试
 
 | HTTP / code | 前端处理 |
 | --- | --- |
 | 404 / 40401 | 资源已删除、尚无纪要或对应原文不存在。历史出处走指定版本的文档接口 |
-| 409 / 40901 | 纪要、项目任务或项目结论编辑版本冲突，保留草稿并刷新 revision_no |
+| 409 / 40901 | 原文、纪要、归属目标或项目条目版本冲突，保留草稿并刷新 document_id 或 revision_no |
 | 409 / 40902 | 有效生成或转写租约占用，稍后查询 |
 | 409 / 40903 | 获取最新纪要与归属版本再提交；已直接入账的事项在归属页面修改 |
 | 409 / 40905 | 生成纪要前须确认最新录音校对稿。新建、重命名项目或确认归属时表示项目重名，请更换名称或归入已有项目 |
@@ -224,6 +234,8 @@ interface MeetingEdit {
 }
 
 interface DocumentCreate {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
   raw_text: string
   confirm_overwrite?: boolean
   speech_job_id?: number | null
@@ -232,6 +244,8 @@ interface DocumentCreate {
 }
 
 interface Generate {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
   mode?: "ensure" | "regenerate"
   scope?: "all" | "summary" | "items"
   confirm_overwrite?: boolean
@@ -240,24 +254,24 @@ interface Generate {
 
 interface ItemEdit {
   id?: number | null
-  item_type?: "conclusion" | "question" | "action_item" | null
-  content?: string | null
+  item_type?: "conclusion" | "question" | "action_item"
+  content?: string
   owner?: string | null
-  owner_status?: "explicit" | "tbd" | "unmentioned" | null
+  owner_status?: "explicit" | "tbd" | "unmentioned"
   due_date?: string | null
   due_date_raw?: string | null
-  due_date_status?: "explicit" | "tbd" | "unmentioned" | null
+  due_date_status?: "explicit" | "tbd" | "unmentioned"
   due_time_display?: string | null
   confirm?: boolean
   confirmation_source?: "manual_confirmed" | "unconfirmed" | null
-  status?: string | null
-  source_refs?: Array<Ref> | null
+  status?: string
+  source_refs?: Array<Ref>
 }
 
 interface MinutesEdit {
   revision_no: number
-  summary?: string | null
-  summary_source_refs?: Array<Ref> | null
+  summary?: string
+  summary_source_refs?: Array<Ref>
   items?: Array<ItemEdit>
   delete_item_ids?: Array<number>
 }
@@ -279,6 +293,7 @@ interface NewProject {
 }
 
 interface Assignment {
+  expected_target_revision?: number | null
   minutes_item_id: number
   decision: "assign_existing" | "assign_new" | "unassign"
   project_id?: number | null
@@ -321,6 +336,8 @@ interface LinkMeeting {
 }
 
 interface SpeechConfirm {
+  expected_document_id?: number | null
+  expected_revision_no?: number | null
   speaker_map?: Record<string, string>
   uncertain_segments?: Array<number>
   final_text: string

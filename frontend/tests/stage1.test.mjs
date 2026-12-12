@@ -6,7 +6,7 @@ import { beginItemEdit, buildSubmission, confirmDraftEntry, draftFrom, emptyMess
 import { isBackdropPointer } from '../src/utils/dialogPointer.ts'
 import { exportFilename } from '../src/utils/exportFilename.ts'
 import { answer, decision, useSavedMinutes } from '../src/utils/decisions.ts'
-import { applyRegeneratedSection } from '../src/utils/workbench.ts'
+import { applyRegeneratedSection, documentVersions } from '../src/utils/workbench.ts'
 import { auditChanges, draftChanges, historyEntries } from '../src/utils/auditChanges.ts'
 import { userErrorText } from '../src/utils/errorText.ts'
 import { calendarDate, currentMeetingTime, hours, localMinute, meetingTime, parseMeetingDate, parseMeetingHour, serverFieldErrors, validateMeeting } from '../src/utils/meetingForm.ts'
@@ -55,6 +55,15 @@ function fixture() {
     ],
   }
 }
+
+test('替换原文和录音重校只取已保存的纪要版本，其余状态即使有旧稿也传 0', () => {
+  const doc = { id: 3 }
+  assert.deepEqual(documentVersions(undefined, null), { expected_document_id: null, expected_revision_no: 0 })
+  for (const status of ['pending', 'generating', 'failed', 'saved']) {
+    assert.deepEqual(documentVersions(doc, { status, revision_no: 4, document_id: 2 }),
+      { expected_document_id: 3, expected_revision_no: status === 'saved' ? 4 : 0 })
+  }
+})
 
 test('用已保存事项生成摘要时，先保存成功才可继续，也可保留草稿或返回编辑', async () => {
   for (const [choice, saved, proceed] of [['accept', true, true], ['accept', false, false], ['discard', false, true], ['cancel', false, false]]) {

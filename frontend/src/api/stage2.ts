@@ -1,5 +1,5 @@
 import { get, request } from './client'
-import type { Document } from '../types/stage1'
+import type { Document, DocumentVersions } from '../types/stage1'
 import type { BackgroundTaskDetail, BackgroundTaskOut, BackgroundTasksOut, TaskResults, StaleResolution, TaskEdit, ConclusionEdit, AllocationConfirm, AllocationsOut, ConclusionOut, ConclusionPayload, EventOut, ProjectCreate,
   ProjectDetail, ProjectEdit, ProjectOut, ProjectProgress, SpeechConfirm, SpeechOut, TaskOut, TaskPayload } from '../types/stage2'
 
@@ -38,7 +38,8 @@ export const listJobs = (mid: number) => get<SpeechOut[]>(meeting(mid) + '/audio
 export const getJob = (jid: number) => get<SpeechOut>('/v1/speech/jobs/' + jid)
 export const audioUrl = (jid: number) => '/api/v1/speech/jobs/' + jid + '/audio'
 export const retryJob = (jid: number) => enqueue('/v1/speech/jobs/' + jid + ':transcribe')
-export const confirmJob = (mid: number, jid: number, data: SpeechConfirm) => post<Document>(meeting(mid) + '/audio/' + jid + ':confirm', data)
+export const confirmJob = (mid: number, jid: number, data: SpeechConfirm, versions: DocumentVersions) =>
+  post<Document>(meeting(mid) + '/audio/' + jid + ':confirm', { ...data, ...versions })
 export function uploadAudio(mid: number | undefined, file: File, requestId: string, duration?: number) {
   const data = new FormData()
   data.append('file', file)

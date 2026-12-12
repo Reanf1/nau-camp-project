@@ -50,7 +50,7 @@ def test_p1_01_required_metadata_and_upload(client):
 
 def test_p1_02_task_owners_dates_do_not_bleed(client):
     m = create(client, "主持：王悦负责整理材料，陈晨负责明天提交预算。\nAlice: Bob will prepare slides by next Friday.",
-               meeting_date="2026-11-30")
+               meeting_date="2026-11-30", participants=["王悦", "陈晨", "Alice", "Bob"])
     out = data(gen(client, m["id"]))
     tasks = out["action_items"]
     assert len(tasks) == 3, out
@@ -269,7 +269,7 @@ def test_upgrade_registered_legacy_database(tmp_path):
 
 def test_all_export_formats_include_saved_time_confidence_and_confirmation(client):
     raw = "陈晨：赵宁，你明天下午五点前确认一下。\n王悦：我提议加茶歇，今天不定。"
-    mid = create(client, raw, meeting_date="2026-12-01", meeting_hour="09:00")["id"]
+    mid = create(client, raw, meeting_date="2026-12-01", meeting_hour="09:00", participants=["陈晨", "王悦", "赵宁"])["id"]
     minutes = data(gen(client, mid))
     url = f"/api/v1/minutes/{minutes['id']}"
     saved = data(client.patch(url, json={"revision_no":1, "items":[{"item_type":"action_item",
