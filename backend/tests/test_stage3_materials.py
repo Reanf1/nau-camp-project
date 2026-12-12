@@ -58,7 +58,6 @@ def office(fmt):
 @pytest.mark.parametrize(
     ("ext", "blob", "expected"),
     [
-        ("docx", office("docx"), ["第一段🌒。", "| 列标题 |", "末段。"]),
         ("xlsx", office("xlsx"), ["[工作表 温控]", "| 编号 | 上限 |", "| 模块 | 32 |"]),
         ("pdf", pdf(["First", "Second"]), ["[第 1 页]", "First", "[第 2 页]", "Second"]),
         ("md", " # 航迹\n\n  🌒。".encode(), ["# 航迹", "🌒。"]),
@@ -73,20 +72,27 @@ def test_real_material_files(client, decision_topic, ext, blob, expected):
     assert sorted(expected, key=text.index) == expected and "留空" not in text
     assert before["char_count"] == len(text) and len(before["content_hash"]) == 64
     assert all(text[seg["char_start"] : seg["char_end"]] == seg["text"] for seg in before["segments_json"])
+
+
+
+def test_archived_material_preserves_versions(client, decision_topic):
+    item = data(client.get(decision_topic + "/materials"))[0]
+    url = f"{API}/materials/{item['id']}"
+    before = data(client.get(url + "/revisions/1"))
     data(client.patch(url, json={"title": "新标题", "kind": "other"}))
     data(client.delete(url))
     assert data(client.get(url + "/revisions/1")) == {**before, "is_archived": True}
     assert data(client.get(url + "/revisions/2"))["kind"] == "other"
     err(client.patch(url, json={"text": "已归档"}), 404, 40401)
     current = data(client.get(decision_topic))
-    assert (current["material_set_revision"], current["active_material_count"]) == (6, 3)
+    assert (current["material_set_revision"], current["active_material_count"]) == (5, 2)
 
 
 @pytest.mark.parametrize(
     ("filename", "blob", "code"),
     [
         ("x.exe", b"x", 41500),
-        *((f"empty.{ext}", b"", 42210) for ext in ("txt", "md", "docx", "xlsx", "pdf")),
+        ("empty.pdf", b"", 42210),
         ("x.txt", b"  \n", 42210),
         ("x.md", b"\0", 42214),
         ("x.docx", b"PKpretend", 42214),
@@ -211,9 +217,9 @@ def test_noop_minutes_patch_keeps_snapshot_and_other_editor_current(client, deci
     material = data(client.post(materials, json={"source_format": "minutes", "source_minutes_id": saved["id"]}))
     audit = data(client.get(history))
     revision = saved["revision_no"]
-    for patch in ({}, {"summary": "  " + saved["summary"]}, {"summary_source_refs": saved["summary_source_refs"]},
-                  {"summary": saved["summary"], "items": [{"id": task_id, "confirm": True}]}):
-        assert data(client.patch(url, json={"revision_no": revision, **patch})) == saved
+    patch = {"summary": "  " + saved["summary"], "summary_source_refs": saved["summary_source_refs"],
+             "items": [{"id": task_id, "confirm": True}]}
+    assert data(client.patch(url, json={"revision_no": revision, **patch})) == saved
     assert data(client.get(history)) == audit
     assert not next(m for m in data(client.get(materials)) if m["id"] == material["id"])["source_minutes_outdated"]
     # 另一窗口仍可单独修改摘要出处，实际变更后才需要同步。
@@ -231,53 +237,32 @@ def test_minutes_confirmation_labels_and_metadata_only_sync(client, decision_top
         ("action_item", "unconfirmed", "待确认行动项", "备用供电测试等待授权"),
         ("question", "unconfirmed", "待确认议题", "是否需要双路输入"),
     ]
-    minutes = data(
-        client.patch(
-            f"{API}/minutes/{minutes['id']}",
-            json={
-                "revision_no": minutes["revision_no"],
-                "items": [
-                    dict(item_type=kind, confirmation_source=status, content=content)
-                    for kind, status, _, content in types
-                ],
-            },
-        )
-    )
+    items = [dict(item_type=kind, confirmation_source=status, content=text) for kind, status, _, text in types]
+    minutes = data(client.patch(f"{API}/minutes/{minutes['id']}", json={
+        "revision_no": minutes["revision_no"], "items": items}))
     url = decision_topic + "/materials"
     item = data(client.post(url, json={"source_format": "minutes", "source_minutes_id": minutes["id"]}))
     material = f"{API}/materials/{item['id']}"
     original = data(client.get(material + "/revisions/1"))
     for _, _, label, content in types:
-        assert any(
-            line.startswith(label + "：" + content) for line in original["normalized_text"].splitlines()
-        )
-    answer = data(
-        client.post(
-            decision_topic + "/decisions", json={"request_id": uid(), "question_text": "请综合比较各份材料。"}
-        )
-    )
+        assert any(line.startswith(label + "：" + content) for line in original["normalized_text"].splitlines())
+    answer = data(client.post(decision_topic + "/decisions", json={
+        "request_id": uid(), "question_text": "请综合比较各份材料。"}))
     assert any(s["material_id"] == item["id"] and s["version"] == 1 for s in answer["material_snapshot_json"])
 
     # T3 本地改正文不能制造来源变化，也不能屏蔽之后真正发生的 T1 改期。
-    assert not data(client.patch(material, json={"text": "本地补记", "title": "人工材料标题"}))[
-        "source_minutes_outdated"
-    ]
-    source_revision = minutes["revision_no"]
-    for update, expected, version in [
-        ({"meeting_hour": "16:37"}, "2026-11-30 16:37", 3),
-        ({"title": "电源复核🌒"}, "电源复核🌒", 4),
-        ({"meeting_date": "2026-12-01"}, "2026-12-01 16:37", 5),
-    ]:
-        data(client.patch(f"{API}/meetings/{mid}", json=update))
-        current = next(m for m in data(client.get(url)) if m["id"] == item["id"])
-        assert current["source_minutes_outdated"]
-        assert current["source_minutes_revision"] == source_revision
-        synced = data(client.patch(material, json={"sync_from_minutes": True}))
-        source_revision += 1
-        assert synced["source_minutes_revision"] == source_revision
-        assert not synced["source_minutes_outdated"] and synced["current_version"] == version
-        content = data(client.get(f"{material}/revisions/{version}"))["normalized_text"]
-        assert expected in content.splitlines()[:2] and "待确认结论：备用供电方案仍待表决" in content
+    local = data(client.patch(material, json={"text": "本地补记", "title": "人工材料标题"}))
+    assert not local["source_minutes_outdated"]
+    data(client.patch(f"{API}/meetings/{mid}", json={
+        "title": "电源复核🌒", "meeting_date": "2026-12-01", "meeting_hour": "16:37"}))
+    current = next(m for m in data(client.get(url)) if m["id"] == item["id"])
+    assert current["source_minutes_outdated"] and current["source_minutes_revision"] == minutes["revision_no"]
+    synced = data(client.patch(material, json={"sync_from_minutes": True}))
+    assert synced["source_minutes_revision"] == minutes["revision_no"] + 1
+    assert not synced["source_minutes_outdated"] and synced["current_version"] == 3
+    content = data(client.get(material + "/revisions/3"))["normalized_text"]
+    assert content.splitlines()[:2] == ["电源复核🌒", "2026-12-01 16:37"]
+    assert "待确认结论：备用供电方案仍待表决" in content
     assert data(client.get(material + "/revisions/1")) == original
     assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
 

@@ -1,29 +1,27 @@
 # 后端测试
 
-当前 14 个测试模块共收集 **583 项 pytest 用例**（含参数化场景）。[conftest.py](conftest.py) 提供隔离配置、FastAPI 客户端和公共操作。模型相关用例使用离线实现或替换网络传输，保留业务校验与数据库写入。
+14 个模块共收集 **391 项 pytest 用例**（含参数化）。[conftest.py](conftest.py) 提供隔离数据库、临时存储和常用 API 操作。模型和语音使用离线模式或模拟网络传输，不访问真实云端。
 
-从仓库根目录运行，pytest 将临时 SQLite 数据库和录音存储放在 `/tmp` 下。
+从仓库根目录运行。MySQL 迁移使用临时实例，需让 PATH 中的 mysqld 指向 MySQL 8.0，否则这两项会跳过。
 
 ```sh
 cd backend
 TMPDIR=/tmp .venv/bin/python -m pytest -q
 ```
 
-## 用例索引
-
-| 测试文件 | 用例数 | 主要覆盖 |
+| 模块 | 用例 | 核对重点 |
 | --- | ---: | --- |
-| [test_stage1.py](test_stage1.py) | 47 | 建会、输入限额、原文版本、纪要抬头同步、旧版本保存冲突与审计、负责人和截止时间、三种导出格式。 |
-| [test_generation.py](test_generation.py) | 14 | 并发生成、迟到结果、失败后保留保存稿、全量与分项重生成、单窗和跨窗摘要保留已保存卡片、摘要引用及待复核条目。 |
-| [test_grounding.py](test_grounding.py) | 100 | 发言人和指派关系、同义否定与反义、数量、口述月日、概数、无年份依据时的处理、中英文相对期限与跨年换算、Unicode 引文定位、旧稿出处合并回显与空保存、共用出处时的待确认卡隔离。 |
-| [test_provider.py](test_provider.py) | 87 | 参会名单、括号请假时态、单列缺席名单及代读转述的两种模型核验、模型协议与用量、截断后二分与重试、元数据和摘要、完工事件与会中问答提示、跨窗归并多组错误反馈、合写旧案与独立限定、会末拍板摘要优先级、上游拒绝、超时和格式失败回退。 |
-| [test_stage2_speech.py](test_stage2_speech.py) | 56 | 原文替换、录音确认与生成的租约及版本一致性、并发替换、TXT、DOCX 预解析与上传，录音草稿、转写配置预检、授权与限流错误映射、说话人轮次、Range 回听、校对门禁与存疑段落。 |
-| [test_project_ledger.py](test_project_ledger.py) | 46 | 退回待确认及正式类型互换、整组失源凭据与旧版重放、重新归属默认值和同会议多事项增量同步，整批目标版本核验、跨会议并发更新和撤回后的字段状态、项目与条目管理、结论推进任务、一步归属、仅再次确认出处、创建来源撤回后的标题和进度、草稿键重用、幂等与事务回滚、按会议时间截断的进度。 |
-| [test_cross_domain_allocations.py](test_cross_domain_allocations.py) | 9 | 跨行业归属、无字段变化时再次确认任务与结论、语义不明时暂不归属、项目全称出处、多项目分组、同键复用及创建、改名、批量确认的重名冲突。 |
-| [test_background_and_guards.py](test_background_and_guards.py) | 31 | 显式确认与幂等重试、出处核验和新旧期限优先级、会议信息同字段冲突与异字段并发保存、同步与后台生成前的版本校验、未编辑事项和仅重新生成摘要时保留改期提醒、两类列表查询次数、后台进度与重启恢复、草稿录音认领后的队列跳转、分段超时、音频容器与时长、失源处置、改期提醒与条目版本冲突。 |
-| [test_stage2_migration.py](test_stage2_migration.py) | 7 | SQLite 与 MySQL 8.0 的空库和旧库升级、重复迁移、校验和、外键、历史回填、并发命名、删项目锁序与并发关联会议。MySQL 用例启动临时服务，缺少 MySQL 8.0 服务端时跳过。 |
-| [test_stage3_materials.py](test_stage3_materials.py) | 25 | 纪要无变化时保留版本、审计与材料同步状态，删除来源会议后保留快照并隐藏同步提示、各格式真实文件、零字节上传、损坏与扫描页、五份上限、纪要确认标签、会议信息变更与快照同步、跨入口文件校验、公式缓存百分比、编辑与重传并发版本校验、归档后查询历史。 |
-| [test_stage3_decisions.py](test_stage3_decisions.py) | 42 | 离线研判、请求幂等、模型扩展字段过滤、按字段反馈修复 JSON、思考降级、超时与脱敏日志、出处归并与段落定位、历史兼容、双边冲突核验与发布降级、观察日和审批约束提示、租约与版本保护、语音提问、口播标点与完整冲突数值、朗读限流与缓存清理、WAV 缓存时长与损坏后重新合成。 |
-| [test_stage3_realtime.py](test_stage3_realtime.py) | 18 | WebSocket 来源与本机握手、轮次互斥与超时、等待中断开、长会话去重、40 毫秒插话与自动轮次切换、取消回包乱序、播放完成回执、语音工具与答案落库。 |
-| [test_offline.py](test_offline.py) | 91 | 历史请假与代读、暂定与正式决定、进展汇报与交付承诺、同日不同任务、条件取消、项目名边界、分阶段与全量工期及双边上下限。新版样例 01–04 核对纪要和 Word 上传，05 用实际录音及核听参考稿验证回听、匿名校对、口述期限、切换结论和归属建议，06–09 核对分组立项、用有出处的结论推进原任务、延期后完成、取消和快照时序，10–14 核对五份材料、公式缓存及双侧出处，15 核对语音提问。音频均走模拟转写。 |
-| [test_startup.py](test_startup.py) | 10 | 直接启动与启动器的单条追踪日志、8 个可选非空字段的业务错误码和类型契约、真实健康响应、OpenAPI 与接口文档的路径和类型字段。 |
+| [test_stage1.py](test_stage1.py) | 29 | 建会、输入限制、缺失字段、原文版本、编辑审计、重启和三种导出。 |
+| [test_generation.py](test_generation.py) | 13 | 生成并发与迟到结果、失败保稿、置信度、人工确认、局部重生成。 |
+| [test_grounding.py](test_grounding.py) | 68 | 行首发言、指派与改派、否定和数量、相对与口述日期、Unicode 引文及旧稿定位。 |
+| [test_provider.py](test_provider.py) | 48 | 参会核验、模型请求与用量、截断拆分、跨段归并、错误反馈、重试与回退。 |
+| [test_stage2_speech.py](test_stage2_speech.py) | 32 | 文档上传、转写协议、草稿认领、分段回听、存疑校对、替换冲突与租约。 |
+| [test_project_ledger.py](test_project_ledger.py) | 36 | 逐条同步、退回与类型互换、整组失源核对、重归属、幂等与回滚、跨会时间线。 |
+| [test_cross_domain_allocations.py](test_cross_domain_allocations.py) | 7 | 研发和设备运维归属、空更新、歧义、项目名出处、分组建项与重名。 |
+| [test_background_and_guards.py](test_background_and_guards.py) | 23 | 队列恢复、超时、会议并发、原样保存、改期提醒、失源处置、列表查询次数。 |
+| [test_stage2_migration.py](test_stage2_migration.py) | 7 | SQLite 与 MySQL 8.0 新旧库迁移、校验和、外键、历史回填、并发锁序。 |
+| [test_stage3_materials.py](test_stage3_materials.py) | 21 | 文件解析、损坏与容量、公式缓存、归档、并发版本、纪要快照与同步。 |
+| [test_stage3_decisions.py](test_stage3_decisions.py) | 32 | 证据版本、双侧出处、证据不足、模型修复与脱敏、发布租约、语音提问与朗读缓存。 |
+| [test_stage3_realtime.py](test_stage3_realtime.py) | 17 | 本机 WebSocket 握手、来源限制、插话与回执、乱序、超时和去重。 |
+| [test_offline.py](test_offline.py) | 48 | [样例 01–15](../../samples/README.md) 的纪要、Word、录音核听、跨会延期、完成与取消、材料冲突和语音提问，另测历史缺席、暂定与进展边界。 |
+| [test_startup.py](test_startup.py) | 10 | 两种启动入口的请求日志、健康检查、OpenAPI 与文档字段、可选非空字段错误码。 |

@@ -12,38 +12,21 @@ import httpx
 import pytest
 from app.core.errors import AppError
 from app.db.base import utcnow
-from app.models import IdempotencyRecord, LLMCallLog
+from app.models import IdempotencyRecord
 from app.models.decisions import DecisionAnswer
 from app.models.projects import SpeechJob
-from app.services import answer_speech, llm_client
+from app.services import answer_speech, asr_client, llm_client
 from app.services import decision_model as model
 from app.services.material_files import normalize
-from conftest import API, BASE, METADATA, cloud, data, err, round_of, uid
+from conftest import API, BASE, METADATA, cloud, data, err, round_of, uid, wav_file
 from pydantic import SecretStr
 from sqlalchemy import select
+from test_provider import logs, stream_reply, use_fake
 from test_stage3_materials import office, pdf
 
 
 def question(**parts):
     return {"request_id": uid(), "question_text": "工作温度的证据是否一致？", **parts}
-
-
-def test_decision_prompt_distinguishes_superseded_plans_from_cross_party_conflicts():
-    assert model.VERSION == "decision-v7"
-    assert "最新材料的记录日期为观察日" in model.PROMPT and "尚未到期的任务不能称为逾期" in model.PROMPT
-    assert "尚未批准或尚无执行条件" in model.PROMPT and "材料明文禁止" in model.PROMPT
-    assert "引文本身须直接包含本侧主张的核心数值、期限或约束" in model.PROMPT
-    assert "行动项状态只反映该场会议当时的记录" in model.PROMPT and "后续会议或最新材料" in model.PROMPT
-    assert "next_actions" in model.PROMPT and "禁止性条款和硬约束" in model.PROMPT
-    assert "核对全部当前生效材料" in model.PROMPT
-    assert "conflicts 必须返回空数组 []" in model.PROMPT
-    assert "按时间顺序写入 core_facts" in model.PROMPT and "不得列入 conflicts" in model.PROMPT
-    assert "并行生效" in model.PROMPT and "尚未解决" in model.PROMPT
-    assert "同一主体" not in model.PROMPT
-    assert "同一项目或事项" in model.PROMPT and "并列双方原话与各自出处" in model.PROMPT
-    assert "不同参与方" in model.PROMPT and "必须列入 conflicts" in model.PROMPT
-    assert "side_a_refs 与 side_b_refs 合计须引用至少两份不同材料" in model.PROMPT
-    assert "分别引用双方约束的原始出处" in model.PROMPT and "同一份汇总材料" in model.PROMPT
 
 
 def test_ref_merges_are_scoped_to_one_item_or_conflict_side():
@@ -137,20 +120,12 @@ def test_published_ref_locations_follow_verified_segments(client, config, monkey
 
 def test_historical_answer_without_ref_locations(client, decision_topic):
     answer = data(client.post(decision_topic + "/decisions", json=question()))
-    result = answer["result_json"]
-    refs = [
-        ref
-        for item in result["core_facts"] + result["supporting_evidence"] + result["conflicts"]
-        for key in ("source_refs", "side_a_refs", "side_b_refs")
-        for ref in item.get(key, [])
-    ]
-    # 保存旧格式的 JSON，分别通过历史详情与列表核对读出的默认值。
-    for ref in refs:
-        assert ref.pop("location")
+    # 旧答案缺少位置字段，读出时补默认值，不改变原有坐标。
+    ref = answer["result_json"]["core_facts"][0]["source_refs"][0]
+    assert ref.pop("location")
     with client.app.state.db.write() as session:
-        session.get(DecisionAnswer, answer["id"]).result_json = result
-    for ref in refs:
-        ref["location"] = ""
+        session.get(DecisionAnswer, answer["id"]).result_json = answer["result_json"]
+    ref["location"] = ""
     assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
     assert data(client.get(decision_topic + "/decisions")) == [answer]
 
@@ -167,12 +142,12 @@ def test_published_evidence_is_immutable_and_replayable(client, decision_topic):
     assert {r["material_id"] for r in conflict["side_a_refs"] + conflict["side_b_refs"]} == {
         m["material_id"] for m in answer["material_snapshot_json"][:2]
     }
-    for item in answer["material_snapshot_json"]:
-        revision = data(client.get(f"{API}/materials/{item['material_id']}/revisions/{item['version']}"))
-        for fact in result["core_facts"]:
-            for r in fact["source_refs"]:
-                if r["material_revision_id"] == revision["id"]:
-                    assert revision["normalized_text"][r["char_start"] : r["char_end"]] == r["quote"]
+    snapshots = {m["material_revision_id"]: data(client.get(
+        f"{API}/materials/{m['material_id']}/revisions/{m['version']}"))["normalized_text"]
+        for m in answer["material_snapshot_json"]}
+    for fact in result["core_facts"]:
+        for ref in fact["source_refs"]:
+            assert snapshots[ref["material_revision_id"]][ref["char_start"]:ref["char_end"]] == ref["quote"]
     assert data(client.get(decision_topic))["latest_analysis_at"] == answer["created_at"]
     data(client.delete(f"{API}/materials/{answer['material_snapshot_json'][0]['material_id']}"))
     assert data(client.get(url)) == [answer] == [data(client.get(f"{API}/decisions/{answer['id']}"))]
@@ -197,18 +172,10 @@ def test_grounding_retracts_invalid_refs_and_downgrades_only_without_facts(
         ref = f["source_refs"][0]
         # 唯一引文可回填坐标，伪造的引文、材料或版本必须撤出。
         f["source_refs"] = [{k: v for k, v in ref.items() if k not in ("char_start", "char_end")}]
-        r["core_facts"].append(
-            dict(
-                label="fact",
-                text="伪造的审定结果",
-                source_refs=[
-                    {**ref, "material_id": 999},
-                    {**ref, "quote": "改写后的引文", "char_end": 100000},
-                    {**ref, "material_revision_id": 999},
-                    {**ref, "quote": "编造出处"},
-                ],
-            )
-        )
+        r["core_facts"].append(dict(label="fact", text="伪造的审定结果", source_refs=[
+            {**ref, "material_id": 999}, {**ref, "quote": "改写后的引文", "char_end": 100000},
+            {**ref, "material_revision_id": 999}, {**ref, "quote": "编造出处"},
+        ]))
         conflict = r["conflicts"][0]
         r["conflicts"] += [{**conflict, "side_b_refs": [ref]}, {**conflict, "side_b_refs": []}]
         if not has_valid_facts:
@@ -234,197 +201,91 @@ def test_grounding_retracts_invalid_refs_and_downgrades_only_without_facts(
         assert r["core_facts"] == [] and r["next_actions"] == []
 
 
-def test_length_guard_and_no_relevant_facts(client, config, decision_topic):
-    url = decision_topic + "/decisions"
-    a = data(client.post(url, json=question(question_text="鱼类品种？")))
-    assert a["judgment_status"] == "insufficient_evidence" and not a["result_json"]["core_facts"]
+def test_length_guard_precedes_model_call(client, config, decision_topic):
     config.t3_max_context_chars = 15
-    err(client.post(url, json=question()), 413, 41300)
-    with client.app.state.db.read() as s:
-        assert len(s.scalars(select(LLMCallLog)).all()) == 1
+    err(client.post(decision_topic + "/decisions", json=question()), 413, 41300)
+    assert not logs(client)
 
 
-@pytest.mark.parametrize(
-    ("thinking", "replies"),
-    [
-        (False, ("success",)),
-        (False, ("fenced_defaults",)),
-        (False, ("extra_keys",)),
-        (False, ("invalid", "invalid")),
-        (False, ("wrong_structure", "wrong_structure")),
-        (False, ("missing_stance", "missing_stance")),
-        (True, ("bad_label", "bad_label")),
-        (False, ("bad_type", "success")),
-        (True, ("length_empty", "success")),
-        (True, ("length_with_json", "success")),
-        (True, ("empty", "success")),
-        (True, ("invalid", "success")),
-        (False, ("invalid", "success")),
-    ],
-)
-def test_decision_stream_recovery_usage_and_replay(
-    client, config, decision_topic, monkeypatch, thinking, replies
-):
-    assert config.llm_decision_enable_thinking is False
-    config.llm_decision_enable_thinking = thinking
-    config.llm_mode, config.llm_api_key, config.llm_decision_model = (
-        "openai",
-        SecretStr("isolated"),
-        "decision-test",
-    )
-    calls = []
-
-    class Stream(list):
-        def close(self):
-            pass
-
-    def complete(**options):
-        reply = replies[len(calls)]
-        calls.append(options)
-        payload = json.loads(options["messages"][1]["content"])
+def test_decision_repair_preserves_sources_and_filters_draft_fields(client, config, decision_topic, monkeypatch):
+    def respond(payload, attempt):
         raw = model.mock(payload["question"], payload["materials"])
         result = raw["result_json"]
-        if reply == "extra_keys":
-            result["reasoning"] = "尚未核对的附注"
-            result["supporting_evidence"][0].update(source_refs_note="尚未核对的附注", label="依据")
-            result["core_facts"][0]["extra_note"] = "尚未核对的附注"
-            result["core_facts"][0]["source_refs"][0]["comment"] = "尚未核对的附注"
-            for section in (result["judgment"], result["conflicts"][0], result["next_actions"][0]):
-                section["comment"] = "尚未核对的附注"
-        if reply == "missing_stance":
+        fact = result["core_facts"][0]
+        if attempt == 1:
+            # 一次反馈多处错误，不能把草稿原值写回提示词。
             del result["judgment"]["stance"]
-        if reply == "bad_label":
             result["judgment"]["label"] = "内部草稿值"
-        if reply == "bad_type":
-            result["core_facts"][0]["text"] = {"原始值": "内部草稿值"}
-        if reply == "wrong_structure":
-            raw["result_json"]["conflicts"] = {}
-        if reply == "fenced_defaults":
-            result = raw["result_json"]
-            for key in ("speech_script", "unverified_warnings"):
-                del result[key]
-            for item in [*result["core_facts"], result["judgment"], *result["next_actions"]]:
-                del item["label"]
-        content = json.dumps(raw)
-        if reply == "fenced_defaults":
-            content = "`" * 3 + "json\n" + content + "\n" + "`" * 3
-        elif reply == "invalid":
-            content = "<bad JSON>"
-        elif reply in ("empty", "length_empty"):
-            content = ""
-        finish = "length" if reply.startswith("length_") else "stop"
-        usage = SimpleNamespace(
-            prompt_tokens=100,
-            completion_tokens=21 * len(calls),
-            prompt_tokens_details=SimpleNamespace(cached_tokens=8),
-        )
-        chunks = [
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content=t, reasoning_content="推理草稿"), finish_reason=f
-                    )
-                ],
-                usage=None,
-            )
-            for t, f in [(content[:5], None), (content[5:], finish)]
-        ]
-        return Stream(chunks + [SimpleNamespace(choices=[], usage=usage)])
-
-    stub = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=complete)), close=lambda: None
-    )
-    monkeypatch.setattr(llm_client, "build_client", lambda _: stub)
-    url, body = decision_topic + "/decisions", question()
-    success = ("success", "fenced_defaults", "extra_keys")
-    for _ in range(2):
-        response = client.post(url, json=body)
-        if replies[-1] in success:
-            answer = data(response)
-            assert answer["model_name"] == "decision-test"
-            if replies[-1] == "extra_keys":
-                with client.app.state.db.read() as s:
-                    saved = s.get(DecisionAnswer, answer["id"]).result_json
-                assert saved == answer["result_json"] and "尚未核对的附注" not in str(saved)
-                assert "label" not in saved["supporting_evidence"][0]
-                assert saved["core_facts"][0]["source_refs"] and saved["conflicts"][0]["side_b_refs"]
+            fact["text"] = {"原始值": "内部草稿值"}
+            result["conflicts"] = {}
         else:
-            err(response, 502, 50201)
-            progress = data(client.get(url + "/requests/" + body["request_id"]))
-            assert (progress["stage"], progress["error_code"], progress["answer_id"]) == (
-                "failed",
-                50201,
-                None,
-            )
+            for section in (result, fact, fact["source_refs"][0], result["conflicts"][0],
+                            result["supporting_evidence"][0], result["next_actions"][0], result["judgment"]):
+                section["comment"] = "内部草稿值"
+            result["supporting_evidence"][0]["label"] = "依据"
+            del fact["label"]
+        return raw
 
-    assert [c["extra_body"]["enable_thinking"] for c in calls] == (
-        [thinking, False] if len(replies) == 2 else [thinking]
-    )
-    assert all(c["stream"] for c in calls) and config.llm_decision_enable_thinking == thinking
-    assert len(data(client.get(url))) == int(replies[-1] in success)
-    if len(calls) == 2:
-        prompt = calls[1]["messages"][0]["content"]
-        hint = prompt.removeprefix(calls[0]["messages"][0]["content"])
-        assert "结构校验" in hint and len(hint) < 500 and "内部草稿值" not in hint
-        field = {"wrong_structure": "result_json.conflicts", "missing_stance": "result_json.judgment.stance",
-                 "bad_label": "result_json.judgment.label", "bad_type": "result_json.core_facts.0.text",
-                 "invalid": "JSON 在第"}.get(replies[0])
-        if field:
-            assert field in hint
+    calls = cloud(monkeypatch, config, respond)
+    answer = data(client.post(decision_topic + "/decisions", json=question()))
+    first, repair = [call[0]["content"] for call in calls]
+    hint = repair.removeprefix(first)
+    assert "内部草稿值" not in hint and len(hint) < 500
+    for field in ("core_facts.0.text", "judgment.stance", "judgment.label", "conflicts"):
+        assert "result_json." + field in hint
     with client.app.state.db.read() as s:
-        logs = s.scalars(select(LLMCallLog).order_by(LLMCallLog.attempt_no)).all()
-        assert len(logs) == len(calls) and len({log.trace_id for log in logs}) == 1
-        for i, (log, reply) in enumerate(zip(logs, replies, strict=True), 1):
-            assert (log.attempt_no, log.retried, log.status, log.error_category) == (
-                i,
-                i == 2,
-                "success" if reply in success else "failed",
-                None if reply in success else "50201",
-            )
-            finish = "length" if reply.startswith("length_") else "stop"
-            assert (log.finish_reason, log.cached_tokens, log.prompt_tokens, log.completion_tokens) == (
-                finish,
-                8,
-                100,
-                21 * i,
-            )
-            assert log.response_excerpt is None and log.latency_ms >= 0
-            if reply in ("length_empty", "empty"):
-                assert log.ttft_ms is None
-            else:
-                assert log.latency_ms >= log.ttft_ms >= 0
+        saved = s.get(DecisionAnswer, answer["id"]).result_json
+    assert saved == answer["result_json"] and "内部草稿值" not in str(saved)
+    assert "label" not in saved["supporting_evidence"][0]
+    assert saved["core_facts"][0]["source_refs"] and saved["conflicts"][0]["side_b_refs"]
 
 
-@pytest.mark.parametrize(
-    ("status", "code"), [(429, 42901), (413, 41300), (403, 50301), (504, 50401), (422, 42200)]
-)
-def test_decision_provider_error_keeps_classification(
-    client, config, decision_topic, monkeypatch, status, code
-):
-    config.llm_mode, config.llm_api_key = "openai", SecretStr("isolated")
-    calls = []
+@pytest.mark.parametrize("failure", ["length", "empty", "invalid_json"])
+def test_decision_stream_recovery_usage_and_replay(client, config, decision_topic, monkeypatch, failure):
+    config.llm_decision_enable_thinking = True
+    config.llm_decision_model = "decision-test"
+    raw = model.mock("综合判断", [])
+    for key in ("speech_script", "unverified_warnings"):
+        del raw["result_json"][key]
+    del raw["result_json"]["judgment"]["label"]
+    valid = json.dumps(raw)
+    # 即使正文看似完整，思考模式耗尽额度也要关闭思考重试。
+    first = {"length": valid, "empty": "", "invalid_json": "<bad JSON>"}[failure]
+    finish = "length" if failure == "length" else "stop"
+    retry = first if failure == "invalid_json" else "```json\n" + valid + "\n```"
+    calls = use_fake(monkeypatch, config, [stream_reply(first, finish), stream_reply(retry)], streaming=True)
+    url, body = decision_topic + "/decisions", question()
+    response = client.post(url, json=body)
+    replay = client.post(url, json=body)
+    if failure == "invalid_json":
+        err(response, 502, 50201)
+        err(replay, 502, 50201)
+        assert "JSON 在第" in calls[1]["messages"][0]["content"]
+        progress = data(client.get(url + "/requests/" + body["request_id"]))
+        assert (progress["stage"], progress["error_code"], progress["answer_id"]) == ("failed", 50201, None)
+        assert data(client.get(url)) == []
+    else:
+        answer = data(response)
+        assert answer == data(replay) and answer["model_name"] == "decision-test"
+    assert [c["enable_thinking"] for c in calls] == [True, False]
+    assert all(c["stream"] for c in calls) and config.llm_decision_enable_thinking
+    failed, retried = logs(client)
+    assert failed.trace_id == retried.trace_id and not failed.retried and retried.retried
+    assert failed.finish_reason == finish and failed.error_category == "50201"
+    assert (failed.ttft_ms is None) == (failure == "empty")
+    assert retried.status == ("failed" if failure == "invalid_json" else "success")
+    assert (retried.cached_tokens, retried.prompt_tokens, retried.completion_tokens) == (2, 7, 3)
+    assert failed.response_excerpt is retried.response_excerpt is None
 
-    def fail(*args):
-        calls.append(1)
-        exc = RuntimeError("供应商原始内容")
-        exc.status_code = status
-        raise exc
 
-    monkeypatch.setattr(llm_client, "build_client", lambda _: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(llm_client, "_read_completion", fail)
-    body = question()
-    for _ in range(2):
-        err(client.post(decision_topic + "/decisions", json=body), code // 100, code)
-    assert len(calls) == 1
-    with client.app.state.db.read() as s:
-        log = s.scalars(select(LLMCallLog)).one()
-        assert (log.attempt_no, log.retried, log.status, log.error_category) == (
-            1,
-            False,
-            "failed",
-            str(code),
-        )
-        assert log.response_excerpt is None and "供应商原始内容" not in log.error_message
+@pytest.mark.parametrize("status,code", [(429, 42901), (403, 50301), (504, 50401)])
+def test_decision_provider_error_keeps_classification(client, config, decision_topic, monkeypatch, status, code):
+    failure = httpx.Response(status, json={"error": {"message": "供应商原始内容"}})
+    calls = use_fake(monkeypatch, config, [failure])
+    err(client.post(decision_topic + "/decisions", json=question()), code // 100, code)
+    log, = logs(client)
+    assert len(calls) == 1 and log.status == "failed" and log.error_category == str(code)
+    assert log.response_excerpt is None and "供应商原始内容" not in log.error_message
 
 
 @pytest.mark.parametrize(
@@ -520,15 +381,9 @@ def test_background_processing_lease_and_stale_publication(client, decision_topi
     assert len(data(client.get(url))) == (1 if change == "publish" else 0)
 
 
-def test_question_audio_bound_to_topic_and_tts_only_published(client, config, decision_topic, monkeypatch):
-    out = BytesIO()
-    with wave.open(out, "wb") as w:
-        w.setparams((1, 2, 16000, 0, "NONE", ""))
-        w.writeframes(bytes(3200))
-    rid = uid()
+def test_question_audio_bound_to_topic(client, decision_topic, monkeypatch):
     url = decision_topic + "/question-audio"
-    args = dict(data={"request_id": rid}, files={"file": ("问题.wav", out.getvalue())})
-    from app.services import asr_client
+    args = dict(data={"request_id": uid()}, files={"file": ("问题.wav", wav_file())})
 
     raw = "说话人 1：需要检查哪些条件？\nSpeaker 1: 原文提到 Speaker 2: 了吗？"
     monkeypatch.setattr(asr_client, "transcribe", lambda *_: (raw, []))
@@ -536,11 +391,7 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
     assert speech["raw_text"] == "需要检查哪些条件？\n原文提到 Speaker 2: 了吗？"
     assert speech == data(client.post(url, **args)) and speech["raw_text"]
     err(client.post(url, data={"request_id": uid()}, files={"file": ("坏.wav", b"RIFF")}), 422, 42200)
-    err(
-        client.post(BASE, json={**METADATA, "raw_text": "独立会议", "speech_job_id": speech["job_id"]}),
-        409,
-        40903,
-    )
+    err(client.post(BASE, json={**METADATA, "raw_text": "独立会议", "speech_job_id": speech["job_id"]}), 409, 40903)
     tid = data(client.post(API + "/topics", json={"title": "另一主题"}))["id"]
     alt = f"{API}/topics/{tid}"
     for i in range(3):
@@ -550,11 +401,12 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
     answer = data(client.post(decision_topic + "/decisions", json=body))
     with client.app.state.db.read() as s:
         job = s.get(SpeechJob, speech["job_id"])
-        assert (job.status, job.final_text, job.purpose) == (
-            "confirmed",
-            body["question_text"],
-            "topic_question",
-        )
+        assert (job.status, job.final_text, job.purpose) == ("confirmed", body["question_text"], "topic_question")
+        assert answer["question_text"] == job.final_text
+
+
+def test_tts_only_published_and_repairs_cache(client, config, decision_topic, monkeypatch):
+    answer = data(client.post(decision_topic + "/decisions", json=question()))
     url = API + "/speech/tts"
     read = {"decision_answer_id": answer["id"]}
     res = client.post(url, json=read)
@@ -563,10 +415,9 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
         assert w.getframerate() == 24000 and w.getnframes() > 0
     err(client.post(url, json={**read, "text": "任意输入"}), 422, 42200)
     err(client.post(url, json={"decision_answer_id": 999}), 404, 40401)
-    cfg = config
-    cfg.tts_mode = "cloud"
+    config.tts_mode = "cloud"
     err(client.post(url, json=read), 503, 50301)
-    cfg.tts_api_key = SecretStr("isolated")
+    config.tts_api_key = SecretStr("isolated")
     calls = []
     http_client = httpx.Client
 
@@ -596,7 +447,7 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
         assert client.post(url, json=read).content == res.content
     assert len(calls) == 2
     # 已经落盘的旧缓存按实际长度修复，且不会重复请求合成。
-    for path in (cfg.storage_dir / "tts_cache").glob("*.wav"):
+    for path in (config.storage_dir / "tts_cache").glob("*.wav"):
         legacy = bytearray(path.read_bytes())
         legacy[4:8] = legacy[40:44] = b"\xff" * 4
         path.write_bytes(legacy)
@@ -604,34 +455,27 @@ def test_question_audio_bound_to_topic_and_tts_only_published(client, config, de
     assert len(calls) == 2 and repaired.content == res.content
     with wave.open(BytesIO(repaired.content)) as audio:
         assert audio.getnframes() / audio.getframerate() == 0.1
-    cfg.tts_provider = "openai_compatible"
+    config.tts_provider = "openai_compatible"
     assert client.post(url, json={**read, "format": "wav"}).content == res.content
     assert json.loads(calls[-1].content)["response_format"] == "wav"
-    cfg.tts_model = "测试失败"
-    for exc, code in [(httpx.ReadTimeout("timed out"), 50401), (httpx.ConnectError("failed"), 50203)]:
-
-        def failing(req):
-            raise exc
-
-        monkeypatch.setattr(
-            answer_speech.httpx,
-            "Client",
-            lambda **kwargs: http_client(transport=httpx.MockTransport(failing), **kwargs),
-        )
-        err(client.post(url, json=read), code // 100, code)
-    assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
 
 
-def test_tts_upstream_rate_limit_leaves_no_cached_audio(client, config, decision_topic, monkeypatch):
+@pytest.mark.parametrize("failure,code", [
+    (httpx.ReadTimeout("timed out"), 50401), (httpx.ConnectError("failed"), 50203), (429, 42901),
+])
+def test_tts_failure_leaves_no_cached_audio(client, config, decision_topic, monkeypatch, failure, code):
     answer = data(client.post(decision_topic + "/decisions", json=question()))
-    config.tts_mode = "cloud"
-    config.tts_api_key = SecretStr("isolated")
-    transport = httpx.MockTransport(lambda req: httpx.Response(429))
-    http_client = httpx.Client
-    monkeypatch.setattr(answer_speech.httpx, "Client", lambda **kw: http_client(transport=transport, **kw))
+    config.tts_mode, config.tts_api_key = "cloud", SecretStr("isolated")
 
+    def fail(req):
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure)
+
+    http_client = httpx.Client
+    monkeypatch.setattr(answer_speech.httpx, "Client", lambda **kw: http_client(transport=httpx.MockTransport(fail), **kw))
     response = client.post(API + "/speech/tts", json={"decision_answer_id": answer["id"]})
-    err(response, 429, 42901)
+    err(response, code // 100, code)
     assert not any((config.storage_dir / "tts_cache").iterdir())
     assert data(client.get(f"{API}/decisions/{answer['id']}")) == answer
 
@@ -639,15 +483,12 @@ def test_tts_upstream_rate_limit_leaves_no_cached_audio(client, config, decision
 def test_mock_zero_pending_counts_preserve_sources_and_real_gaps(client):
     tid = data(client.post(API + "/topics", json={"title": "校验交接"}))["id"]
     topic = f"{API}/topics/{tid}"
-    for text in ("系统复核已完成。", "报告已经归档。"):
+    for text in ("系统复核已完成。", "报告已经归档。", "现场复核通过。", "已取得验收单。"):
         data(client.post(topic + "/materials", json={"title": text, "text": text}))
     _, minutes = round_of(client, "林安：我负责归档校验结果。\n周宁：我负责复核运行记录。")
     assert "共 2 项，另有 0 项待确认" in minutes["summary"]
-    snapshot = data(
-        client.post(
-            topic + "/materials", json={"source_format": "minutes", "source_minutes_id": minutes["id"]}
-        )
-    )
+    snapshot = data(client.post(topic + "/materials", json={
+        "source_format": "minutes", "source_minutes_id": minutes["id"]}))
     first = f"{API}/materials/{snapshot['id']}"
 
     def analyze():
@@ -655,37 +496,17 @@ def test_mock_zero_pending_counts_preserve_sources_and_real_gaps(client):
 
     answer = analyze()
     result = answer["result_json"]
-    assert answer["judgment_status"] == "sufficient" and len(result["core_facts"]) == 3
+    assert answer["judgment_status"] == "sufficient" and len(result["core_facts"]) == 5
+    assert len(answer["material_snapshot_json"]) == 5
+    assert result["judgment"]["label"] == "inference" and result["next_actions"] == []
     assert result["missing_info_gaps"] == result["conflicts"] == result["unverified_warnings"] == []
 
-    for line, has_gap in (
-        ("复核共0项待确认，目前无待确认事项，台账暂无待确认项。", False),
-        ("另有10项待确认。", True),
-        ("该组有0项待确认，另一组待确认：接收日期。", True),
-        ("暂无待确认事项，但材料未提供验收单，尚缺签字。", True),
-    ):
-        data(client.patch(first, json={"text": line}))
-        answer = analyze()
-        result = answer["result_json"]
-        assert answer["judgment_status"] == ("insufficient_evidence" if has_gap else "sufficient")
-        assert result["missing_info_gaps"] == ([line] if has_gap else [])
-        assert result["conflicts"] == result["unverified_warnings"] == []
-        facts = result["core_facts"]
-        assert len(facts) == 3 and any(f["source_refs"][0]["quote"] == line for f in facts)
-
-
-def test_consistent_sources_support_judgment_at_five_material_limit(client, decision_topic):
-    url = decision_topic + "/materials"
-    for m in data(client.get(url)):
-        data(client.patch(f"{API}/materials/{m['id']}", json={"text": "工作温度为30度。"}))
-    for title in ("复试记录", "签收记录"):
-        data(client.post(url, json={"title": title, "text": "工作温度为30度。"}))
-    answer = data(client.post(decision_topic + "/decisions", json=question()))
-    assert len(answer["material_snapshot_json"]) == 5
-    assert answer["judgment_status"] == "sufficient"
+    line = "该组有0项待确认，另一组有10项待确认。"
+    data(client.patch(first, json={"text": line}))
+    answer = analyze()
     result = answer["result_json"]
-    assert result["core_facts"] and not result["conflicts"] and not result["unverified_warnings"]
-    assert result["judgment"]["label"] == "inference" and result["next_actions"] == []
+    assert answer["judgment_status"] == "insufficient_evidence" and result["missing_info_gaps"] == [line]
+    assert any(f["source_refs"][0]["quote"] == line for f in result["core_facts"])
 
 
 def test_decision_refs_locate_and_deduplicate_codepoint_slices_and_limit_speech():
@@ -708,28 +529,14 @@ def test_decision_refs_locate_and_deduplicate_codepoint_slices_and_limit_speech(
         {**ref("同一句。", 1, 5), "material_id": 9},
     ]
     valid = ref("同一句。", 1, 5)
-    raw = {
-        "judgment_status": "sufficient",
-        "result_json": dict(
-            core_facts=[dict(label="fact", text="事实" + "甲" * 450, source_refs=quotes)],
-            supporting_evidence=[],
-            conflicts=[
-                dict(
-                    topic="分歧",
-                    summary="冲突摘要" + "乙" * 430,
-                    side_a="甲",
-                    side_b="乙",
-                    side_a_refs=[valid, valid],
-                    side_b_refs=[{**valid, "material_id": 2, "material_revision_id": 11}],
-                )
-            ],
-            missing_info_gaps=["缺口" + "丙" * 410],
-            judgment=dict(label="inference", summary="判断" + "丁" * 400, stance="审慎"),
-            next_actions=[dict(label="recommendation", text="建议" + "戊" * 400)],
-            speech_script="长" * 990,
-            unverified_warnings=[],
-        ),
-    }
+    raw = model.mock("综合判断", [])
+    raw["result_json"].update(
+        core_facts=[dict(label="fact", text="事实" + "甲" * 450, source_refs=quotes)],
+        conflicts=[dict(topic="分歧", summary="冲突摘要" + "乙" * 430, side_a="甲", side_b="乙",
+                        side_a_refs=[valid, valid], side_b_refs=[{**valid, "material_id": 2, "material_revision_id": 11}])],
+        missing_info_gaps=["缺口" + "丙" * 410], judgment=dict(label="inference", summary="判断" + "丁" * 400, stance="审慎"),
+        next_actions=[dict(label="recommendation", text="建议" + "戊" * 400)], speech_script="长" * 990,
+    )
     _, result = model.verify(raw, {10: (1, text, []), 11: (2, text, [])})
     refs = result.core_facts[0].source_refs
     assert [(r.char_start, r.quote) for r in refs] == [

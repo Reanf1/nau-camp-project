@@ -1,6 +1,8 @@
 """所有 API 用例显式传入隔离配置，在临时数据库运行。"""
 import json
 import sys
+import wave
+from io import BytesIO
 from uuid import uuid4
 
 from pydantic import SecretStr
@@ -69,8 +71,8 @@ def project(c, name="活动筹备"):
     return data(c.post(PROJECTS, json={"name": name}))["id"]
 
 
-def round_of(c, raw=FIRST, pid=None):
-    m = create(c, raw, project_id=pid)
+def round_of(c, raw=FIRST, pid=None, **metadata):
+    m = create(c, raw, project_id=pid, **metadata)
     mid = m["id"]
     return mid, data(gen(c, mid))
 
@@ -112,6 +114,21 @@ def choice(iid, pid, action, *, target=None, **patch):
 
 def apply(c, mid, *choices):
     return data(c.post(f"{BASE}/{mid}/allocations:confirm", json=confirm_body(c, mid, *choices)))
+
+
+def wav_file(frames=100, rate=8000):
+    buf = BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((1, 2, rate, frames, "NONE", ""))
+        f.writeframes(bytes(2 * frames))
+    return buf.getvalue()
+
+
+def resolve_stale(client, pid, item, decision):
+    """用页面读到的整组事件核对这次处置。"""
+    body = {k: item[k] for k in ("entity_type", "entity_id", "source_meeting_id")}
+    body.update(expected_event_ids=item["event_ids"], decision=decision)
+    return data(client.post(f"{PROJECTS}/{pid}/stale-items:resolve", json=body))
 
 
 @pytest.fixture

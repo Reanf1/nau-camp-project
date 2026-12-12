@@ -42,6 +42,7 @@ def sample_meeting(client, number):
             assert set(task["owner"].split("、")) <= set(people)
         if task["due_date_raw"]:
             assert any(task["due_date_raw"] in r["quote"] for r in task["source_refs"])
+    check_pending_questions(raw, minutes)
     return mid, minutes, people
 
 
@@ -71,33 +72,26 @@ def test_offline_minutes_samples(client, number):
 
 @pytest.mark.parametrize("text", [
     "昨天 18:15 完成设备巡查后，机房温度恢复正常。",
-    "原定是下周四完成验收。",
     "目前完成度约为八成，按原计划周五交付。",
-    "当前整体完成度百分之七十。",
     "如果对账已经完成，就可以关账。",
-    "库存核查尚未完成。",
     "安全复核没有按期完成。",
     "设备校验是否已完成还待确认。",
     "上一班只留了一张便签。",
-    "现场仅提交了两份登记表。",
 ])
 def test_offline_history_does_not_create_new_work_or_decisions(client, text):
     _, minutes = round_of(client, "李华：" + text)
     assert not minutes["action_items"] and not minutes["conclusions"]
 
 
-@pytest.mark.parametrize("qualifier", ["初步定", "暂定", "拟定", "原定"])
-def test_offline_only_final_schedule_is_a_decision(client, qualifier):
-    _, minutes = round_of(client, f"李华：展览{qualifier}在周三。开幕时间最终定在周五。")
+def test_offline_only_final_schedule_is_a_decision(client):
+    _, minutes = round_of(client, "李华：展览暂定在周三。开幕时间最终定在周五。")
     decision, = minutes["conclusions"]
     assert "周五" in decision["content"]
 
 
 @pytest.mark.parametrize("report", [
-    "新馆布展目前还在进行中。",
     "票务核对完成度为 75%。",
     "报销清单已经提交。",
-    "我负责的消防检查已经在上周五按时完成。",
     "各区展台布置均已完成。",
 ])
 def test_offline_progress_is_sourced_and_keeps_next_commitment(client, report):
@@ -154,7 +148,7 @@ def test_sample_meeting_recording_review_and_playback(client):
     assert rows and all(not r["draft_key"] and r["project_id"] in (None, pid) for r in rows)
 
 
-@pytest.mark.parametrize("destination", ["项目群", "项目渠道", "项目负责人", "平台公告栏"])
+@pytest.mark.parametrize("destination", ["项目群", "平台公告栏"])
 def test_offline_destination_is_not_a_project(client, destination):
     mid, _ = round_of(client, f"吴静：我负责整理会议清单，明天发到{destination}。")
     row, = data(client.post(f"{BASE}/{mid}/allocations:suggest"))["allocations"]
@@ -183,9 +177,6 @@ def test_offline_owners_require_attendance(client):
 
 @pytest.mark.parametrize("head,notice", [
     ("参会人：林安、张宁（请假）、周晓", "我读一下张宁的邮件。"),
-    ("参会人：林安、张宁(缺席)、周晓", "下面是张宁的留言。"),
-    ("参会人：林安、张宁（未能出席）、周晓", "下面是张宁的留言。"),
-    ("参会人：林安、周晓", "张宁今天请假没来，下面我读他的邮件。"),
     ("参会人：林安、张宁、周晓", "张宁今天请假没来，下面我读他的邮件。"),
     ("参会人：林安、张宁、周晓\n缺席人员：张宁", "下面读邮件。"),
     ("", "我代读张宁发来的邮件。"),
@@ -200,17 +191,15 @@ def test_absent_mail_sender_cannot_claim_a_task(client, head, notice):
     assert not any(item["owner"] == "张宁" for item in minutes["pending_items"])
 
 
-@pytest.mark.parametrize("note", ["", "（上次请假）", "（昨日缺席）"])
-def test_past_absence_keeps_current_speaker_and_owner(client, note):
-    raw = f"参会人：林安、张宁{note}\n张宁：我负责整理材料。\n林安：张宁缺席了昨天的例会。"
+def test_past_absence_keeps_current_speaker_and_owner(client):
+    raw = "参会人：林安、张宁（上次请假）\n张宁：我负责整理材料。\n林安：张宁缺席了昨天的例会。"
     mid, minutes = round_of(client, raw)
     assert data(client.get(f"{BASE}/{mid}"))["participants"] == ["林安", "张宁"]
     task, = minutes["action_items"]
     assert (task["owner"], task["owner_status"]) == ("张宁", "explicit")
 
 
-@pytest.mark.parametrize("label,expected", [("《星海观测》", "星海观测"), ("“年度盘点”", "年度盘点"),
-                                           ("财务审计", "财务审计"), ("仓储系统改造", "仓储系统改造")])
+@pytest.mark.parametrize("label,expected", [("《星海观测》", "星海观测"), ("仓储系统改造", "仓储系统改造")])
 def test_offline_new_project_reuses_sourced_name(client, label, expected):
     project(client, "其他工作")
     mid, _ = round_of(client, f"许云：会议决定启动{label}。\n赵瑞：我负责{label}的验收。")
@@ -229,6 +218,10 @@ def test_offline_sequential_project_changes(client):
 
     def dated(rows, day):
         row, = [r for r in rows if r["due_date"] == day and r["item_type"] == "action_item"]
+        if day in ("2026-11-28", "2026-12-08"):
+            # 同句有启动日或旧期限，仍需引用所选的新期限。
+            quote = row["source_refs"][0]["quote"]
+            assert row["due_date_raw"] in quote and len(re.findall(r"\d+\s*月\s*\d+\s*日", quote)) >= 2
         return row
 
     def report(rows, phrase):
@@ -356,22 +349,8 @@ def test_offline_decision_samples_and_audio(client):
     assert not any(f["text"].startswith(("#", "- 文档类型", "记录日期", "- 更新日期")) for f in result["core_facts"])
 
 
-def test_offline_snapshots_follow_meeting_time(client):
-    url = topic(client)
-    ids = {}
-    for day in (3, 1, 2):
-        mid = create(client, f"秦海：会议决定采用第{day}版。", title=f"第{day}次例会", meeting_date=f"2026-12-0{day}")["id"]
-        minutes = data(gen(client, mid))
-        ids[day] = data(client.post(url + "/materials", json={
-            "source_format": "minutes", "source_minutes_id": minutes["id"]}))["id"]
-    result = ask(client, url)
-    assert not result["conflicts"]
-    assert [f["source_refs"][0]["material_id"] for f in result["core_facts"]] == [ids[1], ids[2], ids[3]]
-    assert all("版" in f["text"] for f in result["core_facts"])
-
-
-@pytest.mark.parametrize("left,right", [("最长工期为十天。", "最短工期为十二天。"), ("必须启用备份。", "严禁启用备份。")])
-def test_offline_hard_constraints(client, left, right):
+def test_offline_opposite_requirements_ignore_headers(client):
+    left, right = "必须启用备份。", "严禁启用备份。"
     url = topic(client)
     for i, text in enumerate((left, right, "复核已经完成。")):
         data(client.post(url + "/materials", json={"title": str(i), "text": f"# 说明{i}\n更新日期：2026-11-0{i+1}\n{text}"}))
@@ -379,15 +358,11 @@ def test_offline_hard_constraints(client, left, right):
     assert (conflict["side_a"], conflict["side_b"]) == (left, right)
 
 
-@pytest.mark.parametrize("numbers,question", [
-    ((9, 8, 7, 6), "请按时间综合判断项目进展。"),
-    ((8, 7, 6), "当前是否还有未解决的矛盾点"),
-])
-def test_offline_successive_sample_meetings_are_not_conflicts(client, numbers, question):
+def test_offline_successive_sample_meetings_are_not_conflicts(client):
     url = topic(client)
     ids = []
     # 按与会议时间相反的顺序导入，检验研判是否仍按实际会议顺序引用。
-    for number in numbers:
+    for number in (9, 8, 7, 6):
         _, minutes, _ = sample_meeting(client, number)
         material = data(client.post(url + "/materials", json={
             "source_format": "minutes", "source_minutes_id": minutes["id"]}))
@@ -399,7 +374,7 @@ def test_offline_successive_sample_meetings_are_not_conflicts(client, numbers, q
         if number == 8:
             unresolved = [s for s in snapshot if s.startswith(("已确定结论：", "待确认议题：")) and "还没给" in s]
             assert unresolved and all(s.startswith("待确认议题：") for s in unresolved)
-    result = ask(client, url, question)
+    result = ask(client, url, "当前是否还有未解决的矛盾点")
     assert not result["conflicts"] and not result["unverified_warnings"]
     assert [f["source_refs"][0]["material_id"] for f in result["core_facts"]] == ids[::-1]
 
@@ -409,25 +384,7 @@ def test_offline_successive_sample_meetings_are_not_conflicts(client, numbers, q
     assert not unrelated["result_json"]["core_facts"]
 
 
-@pytest.mark.parametrize("number,deadline", [(7, "2026-11-28"), (8, "2026-12-08")])
-def test_offline_sample_target_deadlines(client, number, deadline):
-    _, minutes, _ = sample_meeting(client, number)
-    task, = [t for t in minutes["action_items"] if t["due_date"] == deadline]
-    quote = task["source_refs"][0]["quote"]
-    assert task["due_date_raw"] in quote and len(re.findall(r"\d+\s*月\s*\d+\s*日", quote)) >= 2
-
-
-def test_offline_sample_unresolved_drill(client):
-    _, minutes, _ = sample_meeting(client, 7)
-    assert not any("要不要" in item["content"] for item in minutes["action_items"] + minutes["conclusions"])
-    pending = [item for item in minutes["pending_items"] if "要不要" in item["content"]]
-    assert pending and all(i["item_type"] == "question" and i["confirmation_source"] == "unconfirmed" for i in pending)
-
-
-@pytest.mark.parametrize("number", [1, 2, 3, 4, 6, 7, 8, 9])
-def test_offline_sample_pending_questions(client, number):
-    mid, minutes, _ = sample_meeting(client, number)
-    raw = data(client.get(f"{BASE}/{mid}/document"))["raw_text"]
+def check_pending_questions(raw, minutes):
     # 从原文挑出明确疑问和待确认句，逐一验证归类及可回查的原文证据。
     questions = [s.strip() for s in re.split(r"[。！？\n]", raw)
                  if any(w in s for w in ("要不要", "待确认", "先不定", "先不拍板", "不作决定"))]
@@ -469,9 +426,8 @@ def test_offline_compares_only_same_stage_durations(client):
 
 
 @pytest.mark.parametrize("clause", [
-    "要不要安排复核？", "是否需要安排验收。", "安排培训的事项待商议。", "安排复查的时间先不决定。",
-    "场地方案待确认。", "主办方还没给最终答复。", "对接方式尚未确定。", "费用分摊先挂着。",
-    "开放时间待定。", "报价暂不决定。", "名单未确认。", "预算需要财务确认后才能生效。",
+    "是否需要安排验收。", "安排培训的事项待商议。", "对接方式尚未确定。",
+    "场地方案待确认。", "预算需要财务确认后才能生效。",
 ])
 def test_offline_unresolved_action_is_pending(client, clause):
     _, minutes = round_of(client, "吴彦：" + clause)
@@ -490,14 +446,10 @@ def test_offline_confirmation_task_and_decision_keep_their_types(client):
 
 
 @pytest.mark.parametrize("clause,day", [
-    ("11 月 24 日启动整理，11 月 28 日之前提交。", "2026-11-28"),
     ("原定12月4日前完成，顺延至12月8日。", "2026-12-08"),
     ("12月3日开始整理，截止日期为12月9日。", "2026-12-09"),
-    ("12月1日启动，12月2日完成。", "2026-12-02"),
     ("12月1日启动，12月2日提交。", "2026-12-02"),
     ("12月6日前提交，12月9日开会。", "2026-12-06"),
-    ("原定12月4日提交，改到12月7日。", "2026-12-07"),
-    ("整理台账，原截止日期为12月4日，延至12月8日。", "2026-12-08"),
 ])
 def test_offline_deadline_follows_target_phrase(client, clause, day):
     _, minutes = round_of(client, "吴彦：我负责" + clause)

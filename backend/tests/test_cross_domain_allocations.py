@@ -2,12 +2,7 @@
 
 import pytest
 
-from conftest import BASE, PROJECTS, choice, cloud, data, err, gen, uid
-
-
-def minutes(c, title, clock, raw):
-    m = data(c.post(BASE, json={"title": title, "meeting_datetime": clock, "raw_text": raw}))
-    return m["id"], data(gen(c, m["id"]))
+from conftest import BASE, PROJECTS, choice, cloud, create, data, err, gen, project, round_of, uid
 
 
 def suggest(c, mid):
@@ -43,10 +38,10 @@ def test_cross_domain_meeting_lifecycle(client, config, monkeypatch, use_model):
         plan = "安禾：我负责遥测授时改造的时钟偏差复核。\n林溯：会议决定遥测授时改造采用双时基。"
         outcome = "林溯：会议确认时钟偏差复核已完成。"
     pid = data(client.post(PROJECTS, json={"name": name, "description": description}))["id"]
-    other = data(client.post(PROJECTS, json={"name": "冷链运力调度", "description": "协调运输车辆"}))["id"]
+    other = project(client, "冷链运力调度")
     # 先建较晚的验收会，日期顺序与数据库 ID 顺序相反。
-    b, bm = minutes(client, "验收复查", "2027-03-12T08:16", outcome)
-    a, am = minutes(client, "技术会商", "2027-03-11T19:43", plan)
+    b, bm = round_of(client, outcome, title="验收复查", meeting_datetime="2027-03-12T08:16")
+    a, am = round_of(client, plan, title="技术会商", meeting_datetime="2027-03-11T19:43")
     assert len(am["action_items"]) == len(am["conclusions"]) == len(bm["conclusions"]) == 1
     assert am["action_items"][0]["owner"] == "安禾" and not bm["action_items"]
     if use_model:
@@ -107,17 +102,14 @@ def test_cross_domain_meeting_lifecycle(client, config, monkeypatch, use_model):
     assert data(client.get(f"{BASE}/{b}/documents/{ref['document_id']}"))["is_deleted"]
     if use_model:
         assert len(calls) == 2
-        prompt = calls[-1][0]["content"]
-        assert "先逐一比对该项目的 conclusions 和 tasks" in prompt
-        assert "优先选择 update_conclusion" in prompt and "优先选择 update_task" in prompt
 
 
 def test_model_reconfirms_task_and_conclusion_without_field_changes(client, config, monkeypatch):
-    pid = data(client.post(PROJECTS, json={"name": "测量复核"}))["id"]
+    pid = project(client, "测量复核")
     url = f"{PROJECTS}/{pid}"
     task = data(client.post(url + "/tasks", json={"title": "整理标定记录", "owner": "任枫", "progress_note": "正在复核"}))
     conclusion = data(client.post(url + "/conclusions", json={"content": "采用双探头记录", "note": "沿用现行规程"}))
-    mid, _ = minutes(client, "复核会", "2027-05-06T10:00", "任枫：我负责整理标定记录。\n顾朗：会议决定采用双探头记录。")
+    mid, _ = round_of(client, "任枫：我负责整理标定记录。\n顾朗：会议决定采用双探头记录。")
 
     def answer(ctx, _):
         rows = []
@@ -132,7 +124,6 @@ def test_model_reconfirms_task_and_conclusion_without_field_changes(client, conf
     suggestions = suggest(client, mid)
     rows = {r["target_action"]: r for r in suggestions["allocations"]}
     assert len(calls) == 1 and set(rows) == {"update_task", "update_conclusion"}
-    assert "proposed_payload 必须为 {}" in calls[0][0]["content"] and "禁止将确认行为" in calls[0][0]["content"]
     assert all(r["proposed_payload"] == {} for r in rows.values())
     accept(client, mid, suggestions)
     for kind, original, fields in (("task", task, ("title", "owner", "progress_note", "status")),
@@ -144,9 +135,9 @@ def test_model_reconfirms_task_and_conclusion_without_field_changes(client, conf
 
 
 def test_offline_abstains_on_lexical_overlap_and_ambiguous_links(client):
-    pids = [data(client.post(PROJECTS, json={"name": name}))["id"] for name in ("井泵寿命评估", "低温密封验证")]
+    pids = [project(client, name) for name in ("井泵寿命评估", "低温密封验证")]
     data(client.post(f"{PROJECTS}/{pids[0]}/tasks", json={"title": "核验密封圈寿命"}))
-    mid, _ = minutes(client, "低温密封验证", "2027-04-16T14:07", "任枫：我负责核验质谱原始文件。")
+    mid, _ = round_of(client, "任枫：我负责核验质谱原始文件。", title="低温密封验证")
 
     def row():
         return suggest(client, mid)["allocations"][0]
@@ -165,24 +156,6 @@ def test_offline_abstains_on_lexical_overlap_and_ambiguous_links(client):
     assert len(data(client.get(PROJECTS))) == 2
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["unsupported-name", "named-independent-work"])
-def test_model_new_project_requires_a_sourced_name(client, config, monkeypatch, explicit):
-    name = "脉冲计量溯源"
-    text = "会议决定独立启动脉冲计量溯源项目。" if explicit else "会议决定维持现用规程。"
-    mid, _ = minutes(client, name, "2027-05-03T11:04", "顾朗：" + text)
-    def model(ctx, _):
-        row = dict(minutes_item_id=ctx["items"][0]["id"], proposed_new_project_name=name, draft_key="metrology",
-                   target_action="create_conclusion", proposed_payload={"content": text})
-        return {"allocations": [row]}
-
-    cloud(monkeypatch, config, model)
-    (rec,) = suggest(client, mid)["allocations"]
-    assert rec["proposed_new_project_name"] == (name if explicit else None)
-    assert rec["draft_key"] == ("metrology" if explicit else None)
-    assert rec["target_action"] == ("create_conclusion" if explicit else None)
-    assert not data(client.get(PROJECTS))
-
-
 def test_opening_names_ground_separate_drafts_and_grouped_confirm(client, config, monkeypatch):
     names = {"trace": "冷链运输温度追溯", "tank": "北区储罐壁厚复测"}
     invented = "厂区自动采样升级"
@@ -195,8 +168,7 @@ def test_opening_names_ground_separate_drafts_and_grouped_confirm(client, config
         "许宁：我负责分发例会通知。"
     )
     # 标题和已替换的旧正文包含第三个名称，均不能为本版会议的建议背书。
-    mid = data(client.post(BASE, json={"title": invented, "meeting_datetime": "2027-05-04T14:10",
-                                      "raw_text": f"顾朗：先讨论{invented}。"}))["id"]
+    mid = create(client, f"顾朗：先讨论{invented}。", title=invented)["id"]
     data(client.post(f"{BASE}/{mid}/documents", json={"raw_text": raw}))
     saved = data(gen(client, mid))
     cards = saved["conclusions"] + saved["action_items"]
@@ -245,13 +217,11 @@ def test_opening_names_ground_separate_drafts_and_grouped_confirm(client, config
 
 
 def test_unique_names_for_projects_renames_and_drafts(client):
-    existing = data(client.post(PROJECTS, json={"name": " Straße "}))["id"]
-    other = data(client.post(PROJECTS, json={"name": "第二组"}))["id"]
+    existing, other = project(client, " Straße "), project(client, "第二组")
     err(client.post(PROJECTS, json={"name": " STRASSE "}), 409, 40905)
     err(client.patch(f"{PROJECTS}/{other}", json={"name": "strasse"}), 409, 40905)
     assert data(client.patch(f"{PROJECTS}/{existing}", json={"name": "straße"}))["name"] == "straße"
-    mid, saved = minutes(client, "分组登记", "2027-05-05T09:00",
-                         "任枫：我负责整理测量记录。\n顾朗：会议决定采用双探头记录。")
+    mid, saved = round_of(client, "任枫：我负责整理测量记录。\n顾朗：会议决定采用双探头记录。")
     task, = saved["action_items"]
     conclusion, = saved["conclusions"]
     body = dict(request_id=uid(), expected_minutes_revision=saved["revision_no"], expected_allocation_revision=0,

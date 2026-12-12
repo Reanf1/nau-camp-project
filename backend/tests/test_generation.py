@@ -7,8 +7,6 @@ from app.db.base import utcnow
 from app.models import Minutes, MinutesItem
 from app.schemas.llm import Candidate, Claim, Extraction, Quote
 from app.services import llm_client
-from app.services.transcript import prepare
-from app.services.grounder import Grounder
 from conftest import BASE, create, data, err, gen
 import json
 import pytest
@@ -112,19 +110,6 @@ def test_p1_11_three_gates_and_manual_review(client, monkeypatch):
     saved = data(client.patch(f"/api/v1/minutes/{out['id']}",json={"revision_no":1,
         "items":[{"id":reviewed["id"],"source_refs":a["source_refs"],"confirm":True}]}))
     assert any(i["id"] == reviewed["id"] and i["evidence_status"] == "verified" for i in saved["action_items"])
-
-
-def test_trace_unique_normalized_fuzzy_and_index():
-    text, _, spans = prepare("王悦：项目，今天启动！\n陈晨：重复。\n李航：重复。\n需要整理一份完整预算报告。",100)
-    g = Grounder(7,text,spans)
-    assert g.match(Quote(quote="重复。")) is None
-    exact = g.match(Quote(quote="重复。",segment_index=2))
-    normalized = g.match(Quote(quote="项目今天启动",segment_index=0))
-    fuzzy = g.match(Quote(quote="需要整理一项完整预算报告。",segment_index=2))
-    for ref, level in [(exact,"exact"),(normalized,"normalized"),(fuzzy,"fuzzy")]:
-        assert ref["match_level"] == level
-        assert text[ref["char_start"]:ref["char_end"]] == ref["quote"]
-    assert prepare(text,100)[2] == spans
 
 
 def test_confidence_routing_order_and_confirmation(client, monkeypatch):

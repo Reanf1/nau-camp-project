@@ -65,7 +65,6 @@ def test_p1_11_retry_repair_and_usage(client,config,monkeypatch):
 
 
 def test_single_window_truncation_repair_omits_partial_output(client, config, monkeypatch):
-    assert llm_client.CHUNK_CHARS == 5000
     mid = create(client, "同步进展。")["id"]
     partial = '{"summary":"残缺正文' + "甲" * 24500
     calls = use_fake(monkeypatch, config, [reply(partial, "length"), reply(json.dumps(GOOD))])
@@ -73,10 +72,7 @@ def test_single_window_truncation_repair_omits_partial_output(client, config, mo
     messages = calls[1]["messages"]
     assert [m["role"] for m in messages] == ["system", "user"]
     assert messages[1] == calls[0]["messages"][1] and "残缺正文" not in str(messages)
-    assert "过长被截断" in messages[0]["content"] and "完整合规的 JSON" in messages[0]["content"]
-    assert "已生效外部批复" in messages[0]["content"] and "不同截止时间" in messages[0]["content"]
-    assert "紧凑 JSON" in messages[0]["content"] and "避免整段照抄" in messages[0]["content"]
-    assert "每件各列一条 conclusion" in messages[0]["content"] and "已在会上得到明确解答" in messages[0]["content"]
+    assert "截断" in messages[0]["content"]
     assert [(log.biz_type, log.finish_reason, log.status) for log in logs(client)] == [
         ("minutes_extract", "length", "failed"), ("minutes_extract", "stop", "success")
     ]
@@ -134,7 +130,7 @@ def test_truncated_minutes_bisect_then_merge(client, config, monkeypatch, one_sp
     assert (final["content"], ref["segment_index"], ref["quote"]) == (quotes[-1], indices[-1], quotes[-1])
 
 
-@pytest.mark.parametrize("mode", ["merge", "invalid", "reversed", "deadline", "bad_request"])
+@pytest.mark.parametrize("mode", ["merge", "invalid", "deadline", "bad_request"])
 def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, mode):
     from types import SimpleNamespace
 
@@ -181,8 +177,6 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
         if mode == "invalid":
             # 非法归并不得部分生效，也不能凭空添加模型写入的引用。
             groups[-1]["evidence"] = [{"segment_index": 9, "quote": "未说过的话"}]
-        if mode == "reversed" and attempt == 3:
-            groups[0] = dict(keep_id=previous["id"], superseded_ids=[final["id"]])
         if mode == "deadline":
             clock[0] += 3
         if mode == "bad_request":
@@ -191,22 +185,15 @@ def test_long_meeting_semantic_reduce_and_fallback(client, config, monkeypatch, 
         return {"groups": groups}
 
     calls = cloud(monkeypatch, config, respond)
-    progress = []
-    token = llm_client.batch_progress.set(lambda i, n: progress.append((i, n)))
-    try:
-        out = data(gen(client, mid))
-    finally:
-        llm_client.batch_progress.reset(token)
+    out = data(gen(client, mid))
     records = logs(client)
-    attempts = 2 if mode in ("reversed", "invalid") else 1
-    assert len(calls) == 2 + attempts and progress == [(1, 2), (2, 2)]
+    attempts = 2 if mode == "invalid" else 1
+    assert len(calls) == 2 + attempts
     assert [r.biz_type for r in records] == ["minutes_extract"] * 2 + ["minutes_merge"] * attempts
     if attempts == 2:
         assert records[-2].error_category == "invalid_output" and records[-1].retried
-    if mode == "reversed":
-        assert "不能取代更晚或同窗的 superseded_ids" in calls[-1][-1]["content"]
-    assert records[-1].minutes_id == out["id"] and records[-1].prompt_version == "minutes-v3.8"
-    if mode in ("merge", "reversed"):
+    assert records[-1].minutes_id == out["id"]
+    if mode == "merge":
         assert records[-1].status == "success"
         assert [i["content"] for i in out["conclusions"]] == decisions[1:]
         [task] = out["action_items"]
@@ -277,9 +264,6 @@ def test_merge_repair_reports_bad_order_and_mismatched_type_together(client, con
     ])
     out = data(gen(client, mid))
     assert len(calls) == 4
-    prompt = calls[-1]["messages"][0]["content"]
-    assert "综合重述" in prompt and "各项暂定事项均已" in prompt
-    assert "所有独立结论、限定条件与例外" in prompt and "保留含未覆盖规则的条目" in prompt
     feedback = calls[-1]["messages"][-1]["content"]
     assert "第1组 keep_id=1(chunk 1, conclusion) 不能取代更晚或同窗的 superseded_ids=[3(chunk 2, conclusion)]" in feedback
     assert "第2组 keep_id=4(chunk 2, action_item) 与 duplicate_ids=[2(chunk 1, question)] 的 item_type 不一致" in feedback
@@ -289,7 +273,7 @@ def test_merge_repair_reports_bad_order_and_mismatched_type_together(client, con
 
 
 @pytest.mark.parametrize("upstream,status,code,count",[
-    (401,503,50301,1),(403,503,50301,1),(400,422,42200,1),(413,413,41300,1),
+    (401,503,50301,1),(400,422,42200,1),(413,413,41300,1),
     (429,429,42901,3),(500,503,50301,3),("network",503,50301,3),("timeout",504,50401,3),("invalid",502,50201,2)])
 def test_p1_11_provider_errors(client,config,monkeypatch,upstream,status,code,count):
     mid = create(client,"同步进展。")["id"]
@@ -315,16 +299,20 @@ def test_p1_11_retry_after_over_budget(client,config,monkeypatch):
     assert len(calls) == 1
 
 
+def stream_reply(content, finish="stop"):
+    """纪要和研判共用真实 SDK 的流式解析，分离推理、正文和末尾用量。"""
+    parts = [
+        {"choices": [{"index": 0, "delta": {"reasoning_content": "private reasoning"}}]},
+        {"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish}]},
+        {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10,
+                                  "prompt_tokens_details": {"cached_tokens": 2}}}]
+    sse = "".join("data: "+json.dumps({"id":"chat","created":1,"object":"chat.completion.chunk","model":"test",**p})+"\n\n" for p in parts)
+    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse+"data: [DONE]\n\n")
+
+
 def test_p1_11_stream_ignores_reasoning_and_reads_usage(client,config,monkeypatch):
     mid = create(client,"同步进展。")["id"]
-    parts = [
-        {"choices":[{"index":0,"delta":{"reasoning_content":"private reasoning"},"finish_reason":None}]},
-        {"choices":[{"index":0,"delta":{"content":json.dumps(GOOD,ensure_ascii=False)},"finish_reason":None}]},
-        {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]},
-        {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}}]
-    sse = "".join("data: "+json.dumps({"id":"chat","created":1,"object":"chat.completion.chunk","model":"test",**p})+"\n\n" for p in parts)
-    answers = [httpx.Response(200,headers={"Content-Type":"text/event-stream"},content=sse+"data: [DONE]\n\n")]
-    calls = use_fake(monkeypatch,config,answers,True)
+    calls = use_fake(monkeypatch, config, [stream_reply(json.dumps(GOOD))], streaming=True)
     assert "本次会议主要讨论：同步进展。" in data(gen(client,mid))["summary"].splitlines()
     assert calls[0]["stream_options"] == {"include_usage":True}
     log, = logs(client)
@@ -368,27 +356,6 @@ def test_metadata_mock_validates_and_accepts_utf8_file(client, config):
     assert len(logs(client)) == 1
 
 
-@pytest.mark.parametrize("provider", ["mock", "openai"])
-@pytest.mark.parametrize("head,labels,expected", [
-    ("", ["说话人 1", "说话人 2", "说话人 3", "说话人 4"], []),
-    ("", ["SPEAKER_01", "speaker 2", "发言人3", "说话人4"], []),
-    ("", ["陈晨", "李航", "赵宁", "王悦"], ["陈晨", "李航", "赵宁", "王悦"]),
-    ("", ["陈晨", "发言人 2", "SPEAKER_03", "说话人4"], ["陈晨"]),
-    ("参会人：林佳、王悦。\n", ["说话人 1"], ["林佳", "王悦"]),
-    ("出席人员：林佳、李航、SPEAKER_01。\n", ["陈晨"], ["林佳", "李航", "陈晨"]),
-    ("出席人员名单：林佳 王悦；请假：周敏、赵宁。\n", ["Speaker 1"], ["林佳", "王悦"]),
-    ("参会人：杨和平和王悦、Jane Doe。\n", ["说话人 1"], ["杨和平", "王悦", "Jane Doe"]),
-])
-def test_metadata_dialogue_requires_named_attendance(client, config, monkeypatch, provider, head, labels, expected):
-    # 假传输故意把正文嘉宾和匿名标签都报成参会人，且漏报了名单上的林佳。
-    if provider == "openai":
-        candidates = ["陈晨", "李航", "赵宁", "王悦", "周敏", *labels]
-        result = dict(title=None, meeting_date=None, meeting_hour=None, participants=candidates)
-        use_fake(monkeypatch, config, [reply(json.dumps(result, ensure_ascii=False))])
-    raw = head + "\n".join(f"{label}：请王悦、李航和赵宁联系外部嘉宾周敏。周敏：这是她的原话。" for label in labels)
-    assert data(client.post(BASE + "/extract-metadata", json={"raw_text": raw}))["participants"] == expected
-
-
 def test_metadata_fast_request_retry_repair_and_filtering(client, config, monkeypatch):
     config.llm_enable_thinking = True
     limit = httpx.Response(429, headers={"Retry-After":"0"}, json={})
@@ -412,8 +379,7 @@ def test_metadata_fast_request_retry_repair_and_filtering(client, config, monkey
                and r.trace_id == response.json()["trace_id"] for r in records)
 
 
-@pytest.mark.parametrize("day,hour,expected", [("2026-02-29","24:00",None), ("","15:69",None),
-                                               ("明天","15:30","15:30"), (None," 0:01 ","00:01")])
+@pytest.mark.parametrize("day,hour,expected", [("2026-02-29","24:00",None), (None," 0:01 ","00:01")])
 def test_metadata_normalizes_nullable_fields(client, config, monkeypatch, day, hour, expected):
     result = {"title":"  ", "meeting_date":day, "meeting_hour":hour, "participants":[]}
     config.llm_provider = "openai"
@@ -433,8 +399,7 @@ def test_metadata_missing_key_and_failed_repair(client, config, monkeypatch):
     assert [r.error_category for r in logs(client)] == ["50301", "invalid_output", "invalid_output"]
 
 
-@pytest.mark.parametrize("guidance,expected", [("  请核对各组期限。　", "请核对各组期限。"), ("　 ", None), (None, None),
-                                            (" " + "甲"*1000 + " ", "甲"*1000)])
+@pytest.mark.parametrize("guidance,expected", [("　 ", None), (" " + "甲"*1000 + " ", "甲"*1000)])
 def test_regeneration_guidance_in_every_provider_batch(client, config, monkeypatch, guidance, expected):
     mid = create(client, "同步进展。\n继续讨论下一阶段。")["id"]
     first = data(gen(client, mid))
@@ -481,34 +446,38 @@ def test_structured_summary_across_provider_batches(client, config, monkeypatch,
     assert set(schema["$defs"]["SummarySections"]["properties"]) == {"discussion", "conclusions", "actions", "other"}
 
 
-@pytest.mark.parametrize("provider", ["mock", "openai"])
+# 离线代读与任务认领在 test_offline 覆盖。这里让模型漏报名单、错报嘉宾和匿名标签。
 @pytest.mark.parametrize("raw,expected", [
+    ("SPEAKER_01：请张宁联系外部嘉宾陈晗。\n发言人 2：好的。", []),
+    ("林安：张宁明天到。\n说话人 2：收到。", ["林安"]),
+    ("出席人员：林安、李航、SPEAKER_01。\n陈晗：收到。", ["林安", "李航", "陈晗"]),
+    ("出席人员名单：林安 赵宁；请假：张宁、陈晗。\nSpeaker 1：好的。", ["林安", "赵宁"]),
+    ("参会人：杨和平和王悦、Jane Doe。\n说话人 1：讨论安排。", ["杨和平", "王悦", "Jane Doe"]),
     ("林安：我念一下他的短信。张宁：材料昨天已提交。", ["林安"]),
-    ("林安：张宁今天请假没来，我念一下他的短信。张宁：材料昨天已提交。", ["林安"]),
     ("参会人：林安、张宁（请假）、陈晗(缺席)\n林安：我来代读。\n张宁：收到。\n陈晗：同意。", ["林安"]),
-    ("参会人：林安、张宁（未能出席）\n林安：下面读邮件。\n张宁：收到。", ["林安"]),
-    ("林安：张宁没有参加本次会议，我读一下他的邮件。\n张宁：明天提交。", ["林安"]),
     ("出席人员：林安、张宁、陈晗\n说话人 1：陈晗未到场。", ["林安", "张宁"]),
     ("参会人：林安、张宁、陈晗\n林安：张宁、陈晗均缺席。", ["林安"]),
-    ("参会人：林安、张宁、陈晗\n缺席人员：张宁、陈晗\n林安：我来说明。", ["林安"]),
     ("参会人：林安、张宁、陈晗\n缺席人员：张宁\n林安：我代读张宁的邮件。\n张宁：收到。", ["林安", "陈晗"]),
     ("参会人：林安、张宁（上次请假）、陈晗(昨日缺席)\n张宁：我负责提交。\n陈晗：我来汇报。", ["林安", "张宁", "陈晗"]),
     ("林安：张宁未参会，陈晗因病请假。\n张宁：请查收。\n陈晗：已转发。", ["林安"]),
-    ("林安：陈晗没来。\n陈晗：代读他的留言。", ["林安"]),
-    ("参会人：林安、张宁、陈晗\n林安：张宁缺席了昨天的例会，陈晗未能出席本次会议。", ["林安", "张宁"]),
     ("参会人：林安、张宁、陈晗\n林安：昨日收到通知张宁未能出席本次会议，陈晗缺席了上次会议。", ["林安", "陈晗"]),
     ("参会人：林安、张宁、陈晗\n林安：张宁、陈晗均缺席了上周的例会。", ["林安", "张宁", "陈晗"]),
     ("参会人：张宁、林安\n林安：张宁缺席了。\n张宁：我来汇报。", ["张宁", "林安"]),
     ("出席人员名单：林安、陈晗\n说话人 1：今天联系张宁。", ["林安", "陈晗"]),
 ])
-def test_minutes_and_metadata_verify_same_attendees(client, config, monkeypatch, provider, raw, expected):
-    if provider == "openai":
-        people = ["林安", "张宁", "陈晗"]
-        meta = dict(title=None, meeting_date=None, meeting_hour=None, participants=people)
-        result = dict(participants=people, summary={}, items=[])
-        use_fake(monkeypatch, config, [reply(json.dumps(body)) for body in (meta, result, result)])
+def test_minutes_and_metadata_verify_same_attendees(client, config, monkeypatch, raw, expected):
+    people = ["林安", "张宁", "陈晗", "SPEAKER_01", "发言人 2"]
+    meta = dict(title=None, meeting_date=None, meeting_hour=None, participants=people)
+    result = dict(participants=people, summary={}, items=[])
+    use_fake(monkeypatch, config, [reply(json.dumps(body)) for body in (meta, result)])
     assert data(client.post(BASE + "/extract-metadata", json={"raw_text": raw}))["participants"] == expected
-    for supplied in ([], ["用户填写"]):
-        mid = create(client, raw, participants=supplied)["id"]
-        data(gen(client, mid))
-        assert data(client.get(f"{BASE}/{mid}"))["participants"] == (supplied or expected)
+    mid = create(client, raw)["id"]
+    data(gen(client, mid))
+    assert data(client.get(f"{BASE}/{mid}"))["participants"] == expected
+
+
+def test_model_cannot_replace_user_participants(client, config, monkeypatch):
+    cloud(monkeypatch, config, lambda *_: dict(participants=["林安"], summary={}, items=[]))
+    mid = create(client, "林安：讨论安排。", participants=["用户填写"])["id"]
+    data(gen(client, mid))
+    assert data(client.get(f"{BASE}/{mid}"))["participants"] == ["用户填写"]

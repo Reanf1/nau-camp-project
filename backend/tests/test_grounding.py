@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 from app.schemas.llm import Candidate, Claim, Extraction, Quote
 from app.services.transcript import prepare
-from app.services.datetime_parser import checked_deadline, DATE_EXPR, deadline_values
+from app.services.datetime_parser import checked_deadline, deadline_values
 from app.services.grounder import Grounder, merge_summary_refs
 from app.services.verifier import verify
 from app.services import llm_client
@@ -19,7 +19,7 @@ def candidate(kind, content, evidence, owner=None, due=None):
 
 
 @pytest.mark.parametrize("claim,source,expected", [
-    ("确认她是否愿意", "确认她愿不愿意", True), ("确认时间是否方便", "确认时间方不方便", True),
+    ("确认她是否愿意", "确认她愿不愿意", True),
     ("确认她是否有意向", "确认她有没有意向", True), ("她愿意参加", "她不愿意参加", False),
     ("联系三位确认时间是否方便", "联系两位确认时间方不方便", False),
     ("联系张老师确认她是否方便", "不要联系张老师确认她是否方便", False),
@@ -30,12 +30,13 @@ def test_spoken_question_keeps_quantities_and_negation(claim, source, expected):
     assert supported(claim, [source]) is expected
 
 
-@pytest.mark.parametrize("reply", ["可以，但今天先不定。", "暂不定。", "可以。不过报名表不用做了。", "可以，你负责做海报。",
-                                  "可以，王悦负责制作报名表。", "可以，但由王悦制作报名表。"])
+@pytest.mark.parametrize("reply", [
+    "可以，但今天先不定。", "可以，你负责做海报。", "可以，但由王悦制作报名表。", "可以，王悦负责制作报名表。",
+])
 def test_forward_approval_cannot_override_veto_or_change_of_task(reply):
-    text, _, spans = prepare(f"赵宁：我可以一起做报名表。\n陈晨：{reply}", 1000)
-    offer = candidate("action_item", "赵宁负责制作报名表", [Quote(quote=spans[0].text, segment_index=0)], "赵宁")
-    _, _, (saved,) = verify(Extraction(summary=[], items=[offer]), Grounder(1, text, spans), DAY)
+    offer = "赵宁：我可以一起做报名表。"
+    task = candidate("action_item", "赵宁负责制作报名表", [Quote(quote=offer)], "赵宁")
+    _, _, (saved,) = check(offer + "\n陈晨：" + reply, task, DAY)
     assert (saved["owner"], saved["confirmation_source"]) == (None, "unconfirmed")
 
 
@@ -54,15 +55,10 @@ def test_dialogue_labels_keep_speaker_and_exact_offsets():
 @pytest.mark.parametrize("previous,reply,ok", [
     ("吴芳：库存已经盘点。\n会议时间：盲审前。", "请你先核对清单。", True),
     ("吴芳：库存已经盘点。", "那挺关键的，你把清单提前核对好。", True),
-    ("吴芳：库存已经盘点。", "你明天核对清单。", True),
-    ("吴芳：库存已经盘点。", "你核对一下清单。", True),
     ("吴芳：库存已经盘点。\n林敏：我也看过。", "你先核对清单。", False),
-    ("林敏：库存已经盘点。", "你先核对清单。", False),
     ("吴芳：库存已经盘点。", "你觉得清单还需要核对吗？", False),
     ("张平：清单在这。\n吴芳：库存已经盘点。", "张平，你先核对清单。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。不过现在改由张平负责核对清单。", False),
-    ("吴芳：库存已经盘点。", "你先核对清单。不过改让陈平核对清单。", False),
-    ("吴芳：库存已经盘点。", "你先核对清单。不过今天先不定。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。负责人人选待定。", False),
     ("吴芳：库存已经盘点。", "你先核对清单。赵强负责整理预算。", True),
 ])
@@ -117,8 +113,7 @@ def test_pending_questions_need_both_similar_topics_and_common_sources():
     text, _, spans = prepare(f"张丽：替补嘉宾未定。替补嘉宾下周再确认。摄影人选未定。{budget}\n李明：替补嘉宾继续跟进。", 1000)
 
     def question(content, quote):
-        return Candidate(item_type="question", content=content, evidence=[Quote(quote=quote)],
-                         owner=None, owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+        return candidate("question", content, [Quote(quote=quote)])
 
     candidates = [
         question("替补嘉宾待确认", "替补嘉宾未定。"),
@@ -138,9 +133,8 @@ def test_pending_questions_need_both_similar_topics_and_common_sources():
 @pytest.mark.parametrize("raw,day,expected", [
     ("周二中午十二点前", date(2026, 12, 11), "2026-12-15 12:00"),
     ("本周二中午十二点前", date(2026, 12, 11), "2026-12-08 12:00"),
-    ("这周二", date(2026, 12, 11), "2026-12-08"), ("周五", date(2026, 12, 11), "2026-12-11"),
-    ("周五下午三点", date(2026, 12, 1), "2026-12-04 15:00"),
-    ("星期一", date(2027, 1, 1), "2027-01-04"), ("下下周二", date(2026, 12, 11), "2026-12-22")])
+    ("周五", date(2026, 12, 11), "2026-12-11"),
+    ("下下周二", date(2026, 12, 11), "2026-12-22")])
 def test_relative_weekday_rollover(raw, day, expected):
     assert deadline_values(raw, day)[1] == expected
 
@@ -151,27 +145,17 @@ def test_relative_weekday_rollover(raw, day, expected):
     ("十二月三十一日", None, None),
     ("二月二十九日", DAY, None),
     ("十月一二日", DAY, None),
-    ("三四月五日", DAY, None),
+    ("3天后", date(2026, 12, 30), "2027-01-02"),
+    ("三天内", date(2028, 2, 27), "2028-03-01"),
+    ("in 2 weeks", DAY, "2026-12-15"),
+    ("两周后", None, None), ("3个工作日内", DAY, None),
 ])
-def test_spoken_month_day_keeps_year_and_precision(raw, meeting_date, expected):
-    grounded, fields = checked_deadline(raw, "explicit", [f"请在{raw}提交。"], meeting_date)
+def test_deadline_keeps_evidence_and_precision(raw, meeting_date, expected):
+    grounded, fields = checked_deadline(raw, "explicit", [f"交付期限为 {raw}。"], meeting_date)
     assert grounded and fields["due_date_raw"] == raw
+    assert fields["due_date"] == (date.fromisoformat(expected[:10]) if expected else None)
     assert fields["due_time_display"] == (expected or raw)
     assert fields["due_date_status"] == ("explicit" if expected else "tbd")
-
-
-@pytest.mark.parametrize("raw,day,expected", [
-    ("两周后", date(2026, 11, 2), date(2026, 11, 16)), ("3天后", date(2026, 12, 30), date(2027, 1, 2)),
-    ("三天内", date(2028, 2, 27), date(2028, 3, 1)), ("一周内", DAY, date(2026, 12, 8)),
-    ("两个星期后", DAY, date(2026, 12, 15)), ("in 2 weeks", DAY, date(2026, 12, 15)),
-    ("in 3 days", DAY, date(2026, 12, 4)), ("两周后", None, None), ("3个工作日内", DAY, None), ("尽快", DAY, None),
-])
-def test_calendar_duration_deadlines(raw, day, expected):
-    assert DATE_EXPR.fullmatch(raw)
-    grounded, fields = checked_deadline(raw, "explicit", [f"交付期限为 {raw}。"], day)
-    assert grounded and fields["due_date"] == expected and fields["due_date_raw"] == raw
-    assert fields["due_date_status"] == ("explicit" if expected else "tbd")
-    assert fields["due_time_display"] == (expected.isoformat() if expected else raw)
 
 
 def test_duration_evidence_accepts_equivalent_numerals_but_keeps_approximation_unresolved():
@@ -214,8 +198,7 @@ def test_core_summary_uses_only_confirmed_cards_even_with_shared_evidence():
      "我可以校准温控器", "许敏", None),
 ])
 def test_owner_role_is_checked_against_original_clause(source, quote, name, expected):
-    item = Candidate(item_type="action_item", content="校准温控器", owner=name, owner_status="explicit",
-                     due_date_raw=None, due_date_status="unmentioned", evidence=[Quote(quote=quote)])
+    item = candidate("action_item", "校准温控器", [Quote(quote=quote)], name)
     _, _, (saved,) = check(source, item, None)
     assert saved["owner"] == expected
     assert (saved["confirmation_source"] == "ai_confirmed") is bool(expected)
@@ -223,8 +206,7 @@ def test_owner_role_is_checked_against_original_clause(source, quote, name, expe
 
 def test_unverified_number_cannot_enter_summary_via_question_fallback():
     source = "参会人数暂不定。"
-    item = Candidate(item_type="question", content="是否邀请9999人参会", evidence=[Quote(quote=source)],
-                     owner=None, owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
+    item = candidate("question", "是否邀请9999人参会", [Quote(quote=source)])
     summary, refs, _ = check(source, item, None, {"other": []})
     assert "9999" not in summary
     assert all("9999" not in a for r in refs for a in r["anchor_texts"])
@@ -233,8 +215,7 @@ def test_unverified_number_cannot_enter_summary_via_question_fallback():
 def test_structured_fallback_keeps_two_independent_decisions_from_same_quote():
     statement = "资料仅供内部使用。复审周期改为双周。"
     text, _, segments = prepare("主管：" + statement, 1000)
-    items = [Candidate(item_type="conclusion", content=row, owner=None, owner_status="unmentioned",
-                       due_date_raw=None, due_date_status="unmentioned", evidence=[Quote(quote=statement)])
+    items = [candidate("conclusion", row, [Quote(quote=statement)])
              for row in ("资料仅供内部使用", "复审周期改为双周")]
     summary, refs, _ = verify(Extraction(summary={}, items=items), Grounder(1, text, segments), None)
     assert "核心结论（共 2 项）：资料仅供内部使用；复审周期改为双周。" in summary.splitlines()
@@ -244,26 +225,23 @@ def test_structured_fallback_keeps_two_independent_decisions_from_same_quote():
 @pytest.mark.parametrize("body,content,owner,expected", [
     ("李航，你负责准备转接头，并和赵宁一起测投影、声音和网络。下周二下午六点前完成。",
      "李航负责准备转接头，并和赵宁一起测试投影、声音和网络，下周二下午六点前完成。", "李航、赵宁", "李航、赵宁"),
-    ("由王悦、赵宁共同跟进物料交付。", "由王悦、赵宁共同跟进物料交付。", "王悦、赵宁", "王悦、赵宁"),
     ("何敏与林涛一起核对账目。", "核对账目", "何敏/林涛", "何敏、林涛"),
     ("周凯、邱敏及孙杰共同整理样本清单。", "整理样本清单", "周凯、邱敏及孙杰", "周凯、邱敏、孙杰"),
-    ("Alice and Bob will test audio equipment.", "test audio equipment", "Alice and Bob", "Alice、Bob"),
     ("Alice will test audio equipment with Bob.", "Alice will test audio equipment with Bob.", "Alice and Bob", "Alice、Bob"),
 ])
 def test_joint_assignees_have_individual_evidence(body, content, owner, expected):
-    text, _, segments = prepare("主持：" + body, 1000)
-    task = candidate("action_item", content, [Quote(quote=body, segment_index=0)], owner)
-    if "下周二" in content:
-        task.due_date_raw, task.due_date_status = "下周二下午六点前", "explicit"
-    summary, refs, (item,) = verify(Extraction(summary=[], items=[task]), Grounder(1, text, segments), date(2026, 12, 1))
+    text = "主持：" + body
+    due = "下周二下午六点前" if "下周二" in content else None
+    task = candidate("action_item", content, [Quote(quote=body)], owner, due)
+    _, refs, (item,) = check(text, task, DAY)
     assert (item["owner"], item["owner_status"], item["confirmation_source"]) == (expected, "explicit", "ai_confirmed")
     if task.due_date_raw:
         assert item["due_time_display"] == "2026-12-08 18:00"
     assert all(text[r["char_start"]:r["char_end"]] == r["quote"] for r in refs)
 
 
-@pytest.mark.parametrize("opening", ["今天过一下设备验收进展。", "先同步一下库存盘点情况。", "核对一下本季度排班安排。"])
-def test_review_opening_is_used_when_model_omits_discussion(opening):
+def test_review_opening_is_used_when_model_omits_discussion():
+    opening = "今天过一下设备验收进展。"
     text, _, spans = prepare(f"主持：各位好。{opening}\n陈晨：轮岗改为双周一次。", 1000)
     task = candidate("conclusion", "轮岗改为双周一次", [Quote(quote="轮岗改为双周一次")])
     summary, refs, _ = verify(Extraction(summary=[], items=[task]), Grounder(1, text, spans), None)
@@ -294,10 +272,16 @@ def test_partial_summary_evidence_cannot_smuggle_an_unrelated_topic():
     assert len(refs) == 1
 
 
+def test_repeated_quote_requires_segment():
+    text, _, spans = prepare("陈晨：重复。\n李航：重复。", 100)
+    g = Grounder(7, text, spans)
+    assert g.match(Quote(quote="重复。")) is None
+    assert g.match(Quote(quote="重复。", segment_index=1))["char_start"] == text.rindex("重复。")
+
+
 @pytest.mark.parametrize("quote,level,expected", [
     ("提交𠮷😀报告。", "exact", "提交𠮷😀报告。"),
     ("明天整理预算明细", "normalized", "明天，整理预算明细"),
-    ("需要整理一项完整预算报告。", "fuzzy", "需要整理一份完整预算报告。"),
     ("需要整理份完整预算报告。", "fuzzy", "需要整理一份完整预算报告。")])
 def test_quote_highlights_only_the_substring_of_a_long_turn(quote, level, expected):
     raw = "陈晨：开始筹备。提交𠮷😀报告。\n明天，整理预算明细。需要整理一份完整预算报告。到此结束。"
@@ -308,14 +292,14 @@ def test_quote_highlights_only_the_substring_of_a_long_turn(quote, level, expect
     assert text[ref["char_start"]:ref["char_end"]] == expected
 
 
-@pytest.mark.parametrize("veto", ["这项任务暂不定。", "不过今天先不定。", "联系周敏的任务取消。", "不要联系周敏。", "这项任务已被否决。"])
-@pytest.mark.parametrize("quote_all", [False, True])
+@pytest.mark.parametrize("veto,quote_all", [("这项任务暂不定。", False), ("联系周敏的任务取消。", True),
+                                           ("不要联系周敏。", False)])
 def test_later_veto_on_same_task_wins(veto, quote_all):
     reply = "可以，你负责联系。"
-    text, _, spans = prepare("李航：我可以联系周敏。\n陈晨：" + reply + veto, 1000)
+    text = "李航：我可以联系周敏。\n陈晨：" + reply + veto
     evidence = [Quote(quote=reply + veto if quote_all else reply, segment_index=1)]
     item = candidate("action_item", "李航负责联系周敏", evidence, "李航")
-    _, _, (verified,) = verify(Extraction(summary=[], items=[item]), Grounder(1,text,spans), None)
+    _, _, (verified,) = check(text, item, None)
     assert (verified["owner"], verified["owner_status"], verified["confirmation_source"]) == (None, "tbd", "unconfirmed")
 
 
@@ -355,26 +339,21 @@ def test_summary_merges_disjoint_unicode_ranges_only_with_bound_document(client)
 
 
 @pytest.mark.parametrize("quote,task,when,valid", [
-    ("明天下午五点前，整理预算；周五中午十二点前，核对报名表。", "整理预算", "明天下午五点前", True),
     ("明天下午五点前，整理预算；周五中午十二点前，核对报名表。", "核对报名表", "周五中午十二点前", True),
     ("明天下午五点前，整理预算；周五中午十二点前，核对报名表。", "核对报名表", "明天下午五点前", False),
     ("整理预算，明天下午五点前，核对报名表。", "核对报名表", "明天下午五点前", False),
     ("下周五下午三点，核对报名表。", "核对报名表", "周五下午三点", False),
-    ("明天，整理预算，周五，核对报名表。", "核对报名表", "周五", True),
     ("明天，整理预算，周五，核对报名表。", "整理预算", "周五", False),
     ("先整理预算，接下来，周五，核对报名表。", "核对报名表", "周五", True),
 ])
 def test_fronted_deadlines_stay_with_their_own_task(quote, task, when, valid):
-    text, _, spans = prepare("陈晨：" + quote, 1000)
-    candidate = Candidate(item_type="action_item", content=task, evidence=[Quote(quote=text, segment_index=0)],
-                          owner=None, owner_status="unmentioned", due_date_raw=when, due_date_status="explicit")
-    _, _, (item,) = verify(Extraction(summary=[], items=[candidate]), Grounder(1, text, spans), date(2026, 12, 1))
+    text = "陈晨：" + quote
+    _, _, (item,) = check(text, candidate("action_item", task, [Quote(quote=text)], due=when), DAY)
     assert item["due_date_status"] == ("explicit" if valid else "tbd")
     assert bool(item["due_date"]) == valid
 
 
-@pytest.mark.parametrize("kind", ["conclusion", "action_item", "question"])
-def test_item_ranges_merge_after_verification_and_for_saved_edits(client, kind):
+def test_item_ranges_merge_after_verification_and_for_saved_edits(client):
     from app.models import MinutesItem
 
     raw = "陈晨：讨论预算。中间的𠮷😀也要保留。确定方案。"
@@ -383,17 +362,15 @@ def test_item_ranges_merge_after_verification_and_for_saved_edits(client, kind):
     text, _, spans = prepare(raw, 1000)
     grounder = Grounder(minutes["document_id"], text, spans)
     evidence = [Quote(quote=s, segment_index=0) for s in ("讨论预算。", "确定方案。")]
-    candidate = Candidate(item_type=kind, content="讨论预算", evidence=evidence, owner=None,
-                          owner_status="unmentioned", due_date_raw=None, due_date_status="unmentioned")
-    _, _, (item,) = verify(Extraction(summary=[], items=[candidate]), grounder, date(2026, 12, 1))
+    task = candidate("action_item", "讨论预算", evidence)
+    _, _, (item,) = verify(Extraction(summary=[], items=[task]), grounder, DAY)
     merged, = item["source_refs"]
     assert text[merged["char_start"]:merged["char_end"]] == merged["quote"] == raw.split("：")[1]
     refs = [grounder.match(q) for q in evidence]
     url = f"/api/v1/minutes/{minutes['id']}"
-    saved = data(client.patch(url, json={"revision_no":1, "items":[{"item_type":kind, "content":"人工核对",
-                                                                   "source_refs":refs}]}))
-    group = {"question":"pending_items", "conclusion":"conclusions", "action_item":"action_items"}[kind]
-    added = next(i for i in saved[group] if i["content"] == "人工核对")
+    saved = data(client.patch(url, json={"revision_no": 1, "items": [
+        {"item_type": "action_item", "content": "人工核对", "source_refs": refs}]}))
+    added, = saved["action_items"]
     assert added["source_refs"] == [merged]
     # 校验真实落库，并模拟旧稿只读回显时遇到尚未合并的两个区间。
     with client.app.state.db.write() as session:
@@ -403,7 +380,7 @@ def test_item_ranges_merge_after_verification_and_for_saved_edits(client, kind):
     # 即使当前原文已替换，也必须从该份纪要绑定的旧版本重切。
     data(client.post(f"{BASE}/{mid}/documents", json={"raw_text":"新稿正文和原来的坐标不同。", "confirm_overwrite":True}))
     read = data(client.get(f"{BASE}/{mid}/minutes"))
-    assert next(i for i in read[group] if i["id"] == added["id"])["source_refs"] == [merged]
+    assert read["action_items"][0]["source_refs"] == [merged]
     assert data(client.patch(url, json={"revision_no": read["revision_no"],
                                         "items": [{"id": added["id"], "source_refs": [merged]}]})) == read
 

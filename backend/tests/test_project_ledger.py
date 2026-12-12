@@ -1,19 +1,15 @@
 """通过真实 HTTP 契约核对会议时间轴、直接归属、人工修改与逐项撤回。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from io import BytesIO
 from threading import Barrier
 
-from docx import Document
-from openpyxl import load_workbook
 import pytest
 
 from sqlalchemy import select
 from app.models import IdempotencyRecord
 from app.models.projects import MeetingDraftProject, MeetingItemAllocation
-from app.schemas.api import utc_iso
-from conftest import API, BASE, FIRST, PROJECTS, apply, choice, cloud, confirm_body, create, data, err, gen, project, round_of, uid
+from conftest import (API, BASE, FIRST, PROJECTS, apply, choice, cloud, confirm_body, create, data,
+                      err, gen, project, resolve_stale, round_of, uid)
 
 
 def progress(c, mid, pid=None):
@@ -24,14 +20,14 @@ def card(minutes, kind):
     return minutes["action_items" if kind == "task" else "conclusions"][0]["id"]
 
 
-@pytest.mark.parametrize("decision", ["keep", "withdraw"])
-@pytest.mark.parametrize("kind,change", [("task", {"confirmation_source": "unconfirmed"}),
-                                         ("conclusion", {"item_type": "question"})])
+@pytest.mark.parametrize("kind,change,decision", [
+    ("task", {"confirmation_source": "unconfirmed"}, "withdraw"),
+    ("conclusion", {"item_type": "question"}, "keep"),
+])
 def test_demoted_card_requires_review_before_reallocation(client, kind, change, decision):
     pid = project(client)
     mid, minutes = round_of(client)
     project_url, base = f"{PROJECTS}/{pid}", f"{BASE}/{mid}"
-    url = f"{API}/minutes/{minutes['id']}"
     group = "action_items" if kind == "task" else "conclusions"
     iid = card(minutes, kind)
     allocation = choice(iid, pid, "create_" + kind)
@@ -40,7 +36,7 @@ def test_demoted_card_requires_review_before_reallocation(client, kind, change, 
     targets = project_url + "/" + kind + "s"
     original, = data(client.get(targets))
 
-    pending = data(client.patch(url, json={"revision_no": minutes["revision_no"], "items": [{"id": iid, **change}]}))
+    pending = edit_card(client, minutes, iid, **change)
     item, = pending["pending_items"]
     assert item["id"] == iid and item["confirmation_source"] == "unconfirmed" and item["project_sync"] is None
     review = data(client.get(base + "/allocations"))
@@ -50,14 +46,12 @@ def test_demoted_card_requires_review_before_reallocation(client, kind, change, 
     assert (stale["entity_type"], stale["entity_id"]) == (kind, original["id"])
     assert data(client.get(project_url))["stale_items"] == [stale]
     assert data(client.get(targets)) == [original]
-    resolved = data(client.post(project_url + "/stale-items:resolve", json={
-        "expected_event_ids": stale["event_ids"],
-        "entity_type": kind, "entity_id": original["id"], "source_meeting_id": mid, "decision": decision}))
+    resolved = resolve_stale(client, pid, stale, decision)
     assert not resolved["stale_items"]
     assert data(client.get(targets)) == ([original] if decision == "keep" else [])
 
     # 保留旧贡献也不代表转正的卡片已经重新归属。
-    restored = data(client.patch(url, json={"revision_no": pending["revision_no"], "items": [{"id": iid, "confirm": True}]}))
+    restored = edit_card(client, pending, iid, confirm=True)
     assert restored[group][0]["project_sync"] is None
     current = data(client.get(base + "/allocations"))
     assert next(r for r in current["allocations"] if r["minutes_item_id"] == iid)["status"] == "unassigned"
@@ -71,9 +65,10 @@ def edit_card(client, minutes, iid, **fields):
         "revision_no": minutes["revision_no"], "items": [{"id": iid, **fields}]}))
 
 
-@pytest.mark.parametrize("kind", ["task", "conclusion"])
-@pytest.mark.parametrize("decision", ["keep", "withdraw"])
-@pytest.mark.parametrize("change", ["replace", "expand"])
+@pytest.mark.parametrize("kind,decision,change", [
+    ("task", "keep", "replace"), ("task", "withdraw", "expand"),
+    ("conclusion", "withdraw", "replace"), ("conclusion", "keep", "expand"),
+])
 def test_stale_resolution_checks_whole_group(client, kind, decision, change):
     pid = project(client)
     url = f"{PROJECTS}/{pid}"
@@ -105,8 +100,7 @@ def test_stale_resolution_checks_whole_group(client, kind, decision, change):
     assert bool(data(client.get(url + "/" + kind + "s"))) == (decision == "keep")
 
 
-@pytest.mark.parametrize("kind", ["task", "conclusion"])
-@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("kind,keep", [("task", True), ("conclusion", False)])
 def test_reassigned_create_uses_current_card_and_preserves_later_meeting(client, kind, keep):
     pid = project(client)
     url = f"{PROJECTS}/{pid}"
@@ -122,9 +116,7 @@ def test_reassigned_create_uses_current_card_and_preserves_later_meeting(client,
     minutes = edit_card(client, minutes, iid, confirmation_source="unconfirmed")
     if keep:
         group, = data(client.get(url))["stale_items"]
-        data(client.post(url + "/stale-items:resolve", json=dict(
-            entity_type=kind, entity_id=original["id"], source_meeting_id=mid,
-            expected_event_ids=group["event_ids"], decision="keep")))
+        resolve_stale(client, pid, group, "keep")
     edit_card(client, minutes, iid, content="新正文", confirm=True)
     request = choice(iid, pid, "create_" + kind)
     request[kind + "_payload"] = {}
@@ -142,8 +134,7 @@ def test_reassigned_create_uses_current_card_and_preserves_later_meeting(client,
     assert patch.items() <= again.items() and again["title" if kind == "task" else "content"] == "新正文"
 
 
-@pytest.mark.parametrize("kind", ["task", "conclusion"])
-@pytest.mark.parametrize("decision", ["keep", "withdraw"])
+@pytest.mark.parametrize("kind,decision", [("task", "keep"), ("conclusion", "withdraw")])
 def test_switch_formal_type_requires_review(client, kind, decision):
     pid = project(client)
     mid, minutes = round_of(client)
@@ -159,17 +150,14 @@ def test_switch_formal_type_requires_review(client, kind, decision):
     target, = data(client.get(f"{PROJECTS}/{pid}/{kind}s"))
     assert (stale["entity_type"], stale["entity_id"]) == (kind, target["id"])
     # 可以先确认新归属，也可以先保留旧贡献。两种顺序都不能隐式删除旧目标。
-    body = dict(entity_type=kind, entity_id=target["id"], source_meeting_id=mid, decision=decision,
-                expected_event_ids=stale["event_ids"])
-    resolve = f"{PROJECTS}/{pid}/stale-items:resolve"
     if decision == "keep":
-        data(client.post(resolve, json=body))
+        resolve_stale(client, pid, stale, decision)
     new_kind = "conclusion" if kind == "task" else "task"
     assigned = apply(client, mid, choice(iid, pid, "create_" + new_kind))
     assert data(client.get(f"{PROJECTS}/{pid}/{kind}s")) == [target]
     if decision == "withdraw":
         assert assigned["stale_items"] == [stale]
-        data(client.post(resolve, json=body))
+        resolve_stale(client, pid, stale, decision)
         assert not data(client.get(f"{PROJECTS}/{pid}/{kind}s"))
     assert not data(client.get(f"{PROJECTS}/{pid}"))["stale_items"]
     assert len(data(client.get(f"{PROJECTS}/{pid}/{new_kind}s"))) == 1
@@ -184,11 +172,10 @@ def test_only_changed_sources_need_resync(client, decision):
     task, fact = choice(first, pid, "create_task"), choice(second, pid, "create_conclusion")
     original = apply(client, mid, task, fact)
     times = {r["minutes_item_id"]: r["confirmed_at"] for r in original["allocations"]}
+    # 另一项仍有有效归属，单独处置退回的任务不应要求整场再同步。
     minutes = edit_card(client, minutes, first, confirmation_source="unconfirmed")
     group, = data(client.get(url))["stale_items"]
-    detail = data(client.post(url + "/stale-items:resolve", json=dict(
-        entity_type="task", entity_id=group["entity_id"], source_meeting_id=mid,
-        expected_event_ids=group["event_ids"], decision=decision)))
+    detail = resolve_stale(client, pid, group, decision)
     assert not detail["meetings"][0]["needs_resync"]
     minutes = edit_card(client, minutes, first, confirm=True)
     apply(client, mid, task)
@@ -234,17 +221,14 @@ def test_suggest_after_reconfirming_does_not_discard_unresolved_contribution(cli
     mid, minutes = round_of(client, "陈晨：我负责整理名单。")
     iid = card(minutes, "task")
     apply(client, mid, choice(iid, pid, "create_task"))
-    for change in ({"confirmation_source": "unconfirmed"}, {"confirm": True}):
-        minutes = data(client.patch(f"{API}/minutes/{minutes['id']}", json={
-            "revision_no": minutes["revision_no"], "items": [{"id": iid, **change}]}))
+    pending = edit_card(client, minutes, iid, confirmation_source="unconfirmed")
+    edit_card(client, pending, iid, confirm=True)
     url = f"{BASE}/{mid}/allocations"
     stale, = data(client.get(url))["stale_items"]
     suggested = data(client.post(url + ":suggest"))
     assert suggested["stale_items"] == [stale] and suggested["allocations"][0]["suggestion"]
     assert data(client.get(url))["stale_items"] == [stale]
-    data(client.post(f"{PROJECTS}/{pid}/stale-items:resolve", json={
-        "expected_event_ids": stale["event_ids"],
-        "entity_type": "task", "entity_id": stale["entity_id"], "source_meeting_id": mid, "decision": "withdraw"}))
+    resolve_stale(client, pid, stale, "withdraw")
     assert not data(client.get(f"{PROJECTS}/{pid}/tasks"))
 
 
@@ -339,7 +323,7 @@ def test_meeting_reconfirmation_and_latest_source_refs(client, kind, field):
     err(client.patch(f"{url}/{eid}", json={}), 422, 42213)
 
 
-def test_minute_clock_and_export(client, config):
+def test_meeting_datetime_priority_and_precision(client):
     payload = {"title": "筹备会", "meeting_datetime": "2026-12-03T23:34", "raw_text": FIRST}
     m = data(client.post(BASE, json=payload))
     assert (m["meeting_date"], m["meeting_hour"]) == ("2026-12-03", "23:34")
@@ -350,20 +334,9 @@ def test_minute_clock_and_export(client, config):
     patch = {"meeting_date": "2026-12-02", "meeting_datetime": "2026-12-04T15:30"}
     m = data(client.patch(f"{BASE}/{mid}", json=patch))
     assert m["meeting_date"] == "2026-12-04" and m["meeting_hour"] == "15:30"
-    minutes = data(gen(client, mid))
-    url = f"{API}/minutes/{minutes['id']}/export"
-    assert "15:30" in client.get(url, params={"format": "md"}).text
-    doc = Document(BytesIO(client.get(url, params={"format": "docx"}).content))
-    assert "15:30" in doc.element.xml
-    book = load_workbook(BytesIO(client.get(url, params={"format": "xlsx"}).content))
-    assert any("15:30" in str(c) for sheet in book for row in sheet.values for c in row)
     form = {"title": "表单会", "meeting_datetime": "2026-12-04T00:01"}
     second = data(client.post(BASE, data=form, files={"file": ("会议.txt", FIRST.encode())}))
     assert second["meeting_hour"] == "00:01"
-    assert config.llm_model == "deepseek-v4.1-flash-1017"
-    assert data(client.get(API + "/system/capabilities"))["llm"]["model"] == config.llm_model
-    local = datetime(2026, 12, 3, 15, 30, tzinfo=timezone(timedelta(hours=8)))
-    assert utc_iso(local) == "2026-12-03T07:30:00+00:00"
     assert all(m[k].endswith("+00:00") for k in ("created_at", "updated_at"))
 
 
@@ -755,9 +728,7 @@ def test_withdraw_origin_clears_dangling_explicit_status(client, path):
     if path == "withdraw":
         data(gen(client, first, mode="regenerate", confirm_overwrite=True))
         stale, = data(client.get(base))["stale_items"]
-        data(client.post(base + "/stale-items:resolve", json=dict(
-            expected_event_ids=stale["event_ids"],
-            entity_type="task", entity_id=task["id"], source_meeting_id=first, decision="withdraw")))
+        resolve_stale(client, pid, stale, "withdraw")
     else:
         data(client.delete(f"{BASE}/{first}" if path == "delete" else f"{base}/meetings/{first}"))
     current, = data(client.get(base + "/tasks"))

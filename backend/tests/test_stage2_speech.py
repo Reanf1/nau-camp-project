@@ -4,7 +4,6 @@ from datetime import timedelta
 from io import BytesIO
 from uuid import uuid4
 import json
-import wave
 
 from docx import Document
 import httpx
@@ -17,7 +16,7 @@ from app.db.base import utcnow
 from app.models import Minutes
 from app.models.projects import SpeechJob
 from app.services import asr_client
-from conftest import BASE, METADATA, create, data, err, gen
+from conftest import BASE, METADATA, create, data, err, gen, wav_file
 
 
 def word(empty=False):
@@ -32,37 +31,19 @@ def word(empty=False):
     return file.getvalue()
 
 
-@pytest.mark.parametrize("endpoint", ["create", "metadata", "replace", "parse"])
-@pytest.mark.parametrize("variant", ["normal", "empty", "broken", "large"])
-def test_word_inputs(client, config, endpoint, variant):
-    blob = word() if variant == "normal" else word(True) if variant == "empty" else b"broken"
-    if variant == "large":
-        config.max_doc_upload_mb = 1
-        blob = b"0" * (1024**2 + 1)
-    args = {"files": {"file": ("会议.DOCX", blob)}}
-    if endpoint == "create":
-        url = BASE
-        args["data"] = METADATA
-    elif endpoint in ("metadata", "parse"):
-        url = BASE + ("/parse-document" if endpoint == "parse" else "/extract-metadata")
-    else:
-        mid = create(client, "旧文")["id"]
-        url = f"{BASE}/{mid}/documents"
-    response = client.post(url, **args)
-    if variant != "normal":
-        code = {"empty": 42210, "broken": 42200, "large": 41300}[variant]
-        err(response, code // 100, code)
-    else:
-        result = data(response)
-        if endpoint == "create":
-            result = data(client.get(f"{BASE}/{result['id']}/document"))
-        if endpoint == "parse":
-            assert result["char_count"] == len(result["raw_text"]) and result["filename"] == "会议.DOCX"
-            assert data(client.get(BASE)) == []
-        if endpoint == "metadata":
-            assert result["title"]
-        else:
-            assert result["raw_text"].splitlines() == ["会议主题：活动筹备", "王悦： 确定预算。", "陈晨：收到。"]
+def test_replace_word_preserves_table_order(client):
+    mid = create(client, "旧文")["id"]
+    response = client.post(f"{BASE}/{mid}/documents", files={"file": ("会议.DOCX", word())})
+    assert data(response)["raw_text"].splitlines() == ["会议主题：活动筹备", "王悦： 确定预算。", "陈晨：收到。"]
+
+
+def test_invalid_word_uploads(client, config):
+    # 正常解析、提取与建会由真实 Word 样例覆盖，三个入口分别验证不同的上传错误。
+    err(client.post(BASE, data=METADATA, files={"file": ("空.docx", word(True))}), 422, 42210)
+    err(client.post(BASE + "/extract-metadata", files={"file": ("坏.docx", b"broken")}), 422, 42200)
+    config.max_doc_upload_mb = 1
+    err(client.post(BASE + "/parse-document", files={"file": ("大.docx", bytes(1024**2 + 1))}), 413, 41300)
+    assert data(client.get(BASE)) == []
 
 
 MP3 = b"\xff\xfb\x90\x00" + bytes(413)
@@ -90,8 +71,8 @@ def test_upload_without_asr_configuration_creates_no_job_or_file(client, config)
     assert not (config.storage_dir / "audio").exists()
 
 
-@pytest.mark.parametrize(("status", "code"), [(401, 50301), (403, 50301), (429, 42901), (500, 50202)])
-def test_asr_upstream_status_preserves_retryable_job(client, config, monkeypatch, status, code):
+@pytest.mark.parametrize("status,code", [(401, 50301), (429, 42901), (500, 50202), ("pending", 50401)])
+def test_asr_upstream_failure_keeps_recording(client, config, monkeypatch, status, code):
     original = httpx.Client
     def upstream(req):
         if req.url.path.endswith("/uploads"):
@@ -99,13 +80,22 @@ def test_asr_upstream_status_preserves_retryable_job(client, config, monkeypatch
                 policy="p", signature="s", oss_access_key_id="id", x_oss_forbid_overwrite="true", x_oss_object_acl="private")})
         if req.url.host == "files.test":
             return httpx.Response(204)
-        return httpx.Response(status, content=b"upstream error")
+        if status != "pending":
+            return httpx.Response(status, content=b"upstream error")
+        if req.url.path.endswith("/transcription"):
+            return httpx.Response(200, json={"output": {"task_id": "pending"}})
+        return httpx.Response(200, json={"output": {"task_status": "PENDING"}})
+
     config.asr_mode, config.asr_api_key = "cloud", SecretStr("fake")
+    if status == "pending":
+        config.asr_timeout_seconds = .05
     monkeypatch.setattr(asr_client.httpx, "Client", lambda: original(transport=httpx.MockTransport(upstream)))
-    response = upload(client, None)
+    response = upload(client, shell(client) if status == "pending" else None)
     err(response, code // 100, code)
-    job = data(client.get(f"/api/v1/speech/jobs/{response.json()['data']['job_id']}"))
+    url = f"/api/v1/speech/jobs/{response.json()['data']['job_id']}"
+    job = data(client.get(url))
     assert job["status"] == "failed" and job["error_code"] == code
+    assert client.get(url + "/audio").content == MP3
 
 
 def test_parse_text_before_meeting(client, config):
@@ -116,6 +106,7 @@ def test_parse_text_before_meeting(client, config):
         "filename": "记录.TXT", "raw_text": "会😀\n文", "char_count": 4}
     err(parse("记录.pptx", b"test"), 415, 41500)
     err(parse("记录.txt", b"\xff"), 422, 42200)
+    err(parse("记录.txt", b"PK\x03\x04abc"), 422, 42200)
     err(parse("记录.txt", b" \r\n"), 422, 42210)
     err(parse("记录.txt", b"12345"), 413, 41300)
     assert data(client.get(BASE)) == []
@@ -260,13 +251,10 @@ def test_limits_and_supported_formats(client, config):
     assert config.asr_model == "qwen-audio-3.1-asr-flash-filetrans"
     assert set(limits["audio_formats"]) == set("mp3 wav m4a ogg flac aac webm".split())
     err(upload(client, mid, name="test.mp4"), 415, 41500)
+    err(upload(client, mid, blob=b"this is a text document"), 422, 42200)
     err(upload(client, mid, duration_seconds=limits["max_audio_duration_seconds"] + 1), 413, 41300)
     config.max_audio_duration_seconds = 1
-    buf = BytesIO()
-    with wave.open(buf, "wb") as wav:
-        wav.setparams((1, 1, 10, 20, "NONE", ""))
-        wav.writeframes(bytes(20))
-    err(upload(client, mid, name="test.wav", blob=buf.getvalue()), 413, 41300)
+    err(upload(client, mid, name="test.wav", blob=wav_file(frames=20, rate=10)), 413, 41300)
     config.max_audio_upload_mb = 1
     err(upload(client, mid, blob=bytes(1024**2 + 1)), 413, 41300)
 
@@ -365,29 +353,10 @@ def test_sync_provider(config, tmp_path, monkeypatch, provider):
     assert asr_client.transcribe(config, path, "audio/wav")[0] == "同步文字"
 
 
-def test_poll_timeout_preserves_upload(client, config, monkeypatch):
-    mid = shell(client)
-    original = httpx.Client
-    def stalled(req):
-        if req.url.path.endswith("/uploads"):
-            return httpx.Response(200,json={"data":dict(upload_dir="tmp",upload_host="https://files.test",
-                policy="p",signature="s",oss_access_key_id="id",x_oss_forbid_overwrite="true",x_oss_object_acl="private")})
-        if req.url.host == "files.test":
-            return httpx.Response(204)
-        if req.url.path.endswith("/transcription"):
-            return httpx.Response(200,json={"output":{"task_id":"pending"}})
-        return httpx.Response(200,json={"output":{"task_status":"PENDING"}})
-    config.asr_mode, config.asr_api_key, config.asr_timeout_seconds = "cloud", SecretStr("fake"), .05
-    monkeypatch.setattr(asr_client.httpx, "Client", lambda: original(transport=httpx.MockTransport(stalled)))
-    response = upload(client,mid)
-    err(response,504,50401)
-    jid = response.json()["data"]["job_id"]
-    assert data(client.get(f"/api/v1/speech/jobs/{jid}"))["status"] == "failed"
-    assert client.get(f"/api/v1/speech/jobs/{jid}/audio").content == MP3
-
-
-@pytest.mark.parametrize("entry", ["json", "multipart", "upload", "meeting_audio", "job"])
-@pytest.mark.parametrize("version", ["document_id", "revision_no"])
+@pytest.mark.parametrize("entry,version", [
+    ("json", "revision_no"), ("multipart", "document_id"), ("upload", "revision_no"),
+    ("meeting_audio", "document_id"), ("job", "revision_no"),
+])
 def test_replace_rejects_stale_version_even_with_overwrite(client, entry, version):
     mid = create(client, "初稿")["id"]
     base = f"{BASE}/{mid}"
@@ -448,9 +417,10 @@ def test_concurrent_replacements_share_a_base_version(client):
     assert current["version"] == 2 and data(client.get(base + "/document")) == current
 
 
-@pytest.mark.parametrize("entry", ["document", "speech", "regenerate"])
-@pytest.mark.parametrize("has_saved,expired,status", [(True, True, "saved"), (False, True, "failed"),
-                                                       (True, False, "generating")])
+@pytest.mark.parametrize("entry,has_saved,expired,status", [
+    ("document", True, True, "saved"), ("speech", True, True, "saved"), ("regenerate", True, True, "saved"),
+    ("document", False, True, "failed"), ("speech", True, False, "generating"),
+])
 def test_minutes_lease_and_revision_agree_across_writes(client, entry, has_saved, expired, status):
     mid = create(client, "初稿")["id"]
     base = f"{BASE}/{mid}"

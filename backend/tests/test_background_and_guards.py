@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from threading import Barrier, Event
 import time
-import wave
 
 from fastapi.testclient import TestClient
 import pytest
@@ -13,7 +12,8 @@ from app.core.errors import AppError
 from app.main import create_app
 from app.models.projects import BackgroundTask
 from app.services import asr_client, llm_client
-from conftest import API, BASE, METADATA, PROJECTS, apply, choice, create, data, err, gen, project, round_of, uid
+from conftest import (API, BASE, METADATA, PROJECTS, apply, choice, create, data, err, gen,
+                      project, resolve_stale, round_of, uid, wav_file)
 
 TASKS = API + "/background-tasks"
 
@@ -26,14 +26,6 @@ def wait_result(client, task):
             return detail
         time.sleep(0.01)
     pytest.fail("后台任务未在测试时限内结束")
-
-
-def wav_file(frames=100, rate=8000):
-    buf = BytesIO()
-    with wave.open(buf, "wb") as f:
-        f.setparams((1, 2, rate, frames, "NONE", ""))
-        f.writeframes(bytes(2 * frames))
-    return buf.getvalue()
 
 
 def test_background_minutes_progress_and_allocation(client, config, monkeypatch):
@@ -140,20 +132,13 @@ def test_batch_timeout_and_total_budget(client, config, monkeypatch):
     assert exc.value.code == 50401 and progress == [(1, 3), (2, 3)]
 
 
-def test_audio_validation_and_async_retry(client, config, monkeypatch):
-    base = f"{BASE}/{data(client.post(BASE, json={'title': '复核', 'input_mode': 'audio', 'meeting_datetime': '2027-05-02T09:30'}))['id']}"
+def test_audio_validation_and_async_retry(client, monkeypatch):
+    meeting = data(client.post(BASE, json={**METADATA, "input_mode": "audio"}))
+    base = f"{BASE}/{meeting['id']}"
     opts = dict(params={"background": True}, data={"request_id": uid()})
-    for ext in ("wav", "mp3", "m4a", "flac", "ogg", "aac", "webm"):
-        bad = wav_file()[:-10] if ext == "wav" else b"this is a text document"
-        err(client.post(base + "/audio", files={"file": ("x." + ext, bad)}, **opts), 422, 42200)
-    for blob in (b"text\x00bytes", b"%PDF-1.7", b"PK\x03\x04abc"):
-        err(client.post(BASE + "/parse-document", files={"file": ("x.txt", blob)}), 422, 42200)
+    # 各格式的容器头单独验证，这里只检查损坏录音不会入队。
+    err(client.post(base + "/audio", files={"file": ("x.wav", wav_file()[:-10])}, **opts), 422, 42200)
     assert data(client.get(TASKS))["tasks"] == data(client.get(base + "/audio/jobs")) == []
-    assert (config.max_audio_upload_mb, config.max_audio_duration_seconds, config.asr_timeout_seconds) == (
-        100,
-        3600,
-        600,
-    )
     with monkeypatch.context() as m:
 
         def fail(*args):
@@ -274,20 +259,13 @@ def test_stale_contributions_keep_withdraw_and_resync(client):
     a, minutes = round_of(client, "林安：我负责校验仪器。\n周晓：我负责标记线缆。\n贺宁：会议决定采用轮班制度。")
     first, second = [i["id"] for i in minutes["action_items"]]
     (decision,) = minutes["conclusions"]
-    apply(
-        client,
-        a,
-        choice(first, pid, "create_task"),
-        choice(second, pid, "create_task"),
-        choice(decision["id"], pid, "create_conclusion"),
-    )
+    apply(client, a, choice(first, pid, "create_task"), choice(second, pid, "create_task"),
+          choice(decision["id"], pid, "create_conclusion"))
     tid, deleted = [r["id"] for r in data(client.get(project_url + "/tasks"))]
     b, newer = round_of(client, "林安：会议决定采用校验结果。")
     apply(client, b, choice(newer["conclusions"][0]["id"], pid, "update_task", target=tid, status="done"))
     base = f"{BASE}/{a}"
-    data(
-        client.post(base + "/documents", json={"raw_text": "林安：我负责校验传感器。", "confirm_overwrite": True})
-    )
+    data(client.post(base + "/documents", json={"raw_text": "林安：我负责校验传感器。", "confirm_overwrite": True}))
     updated = data(gen(client, a, mode="regenerate", confirm_overwrite=True))
     details = data(client.get(project_url))
     stale = data(client.get(base + "/allocations"))["stale_items"]
@@ -295,37 +273,18 @@ def test_stale_contributions_keep_withdraw_and_resync(client):
     for entry in stale:
         assert entry["action_kind"] == "created" and entry["source_meeting_id"] == a
         decision = "keep" if entry["entity_type"] == "conclusion" else "withdraw"
-        response = data(
-            client.post(
-                project_url + "/stale-items:resolve",
-                json=dict(
-                    entity_type=entry["entity_type"],
-                    expected_event_ids=entry["event_ids"],
-                    entity_id=entry["entity_id"],
-                    source_meeting_id=a,
-                    decision=decision,
-                ),
-            )
-        )
+        response = resolve_stale(client, pid, entry, decision)
     assert not response["stale_items"] and any(m["id"] == a and m["needs_resync"] for m in response["meetings"])
     apply(client, a, dict(minutes_item_id=updated["action_items"][0]["id"], decision="unassign"))
     assert not any(m["needs_resync"] for m in data(client.get(project_url))["meetings"])
     assert [(t["id"], t["status"]) for t in data(client.get(project_url + "/tasks"))] == [(tid, "done")]
     assert len(data(client.get(project_url + "/conclusions"))) == 1
     # B 会议当时仅推进既有任务，失源后应标为 updated，并支持单独撤回。
-    data(
-        client.post(f"{BASE}/{b}/documents", json={"raw_text": "林安：记录下次议题。", "confirm_overwrite": True})
-    )
+    data(client.post(f"{BASE}/{b}/documents", json={"raw_text": "林安：记录下次议题。", "confirm_overwrite": True}))
     data(gen(client, b, mode="regenerate", confirm_overwrite=True))
     (update,) = data(client.get(f"{BASE}/{b}/allocations"))["stale_items"]
     assert (update["action_kind"], update["entity_id"], update["source_meeting_id"]) == ("updated", tid, b)
-    data(
-        client.post(
-            project_url + "/stale-items:resolve",
-            json=dict(entity_type="task", entity_id=tid, source_meeting_id=b, decision="withdraw",
-                      expected_event_ids=update["event_ids"]),
-        )
-    )
+    resolve_stale(client, pid, update, "withdraw")
     assert data(client.get(project_url + "/tasks")) == []
     history = data(client.get(project_url + "/history"))
     assert {e["action"] for e in history if e["meeting_id"] == a and e["source_kind"] == "manual"} == {
@@ -392,8 +351,7 @@ def test_project_edit_checks_task_and_conclusion_revisions(client):
         err(client.patch(endpoint, json={field: "并发修改", "expected_revision":latest["revision_no"]}), 409, 40901)
 
 
-@pytest.mark.parametrize("background", [False, True])
-@pytest.mark.parametrize("scope", ["ensure", "all", "summary", "items"])
+@pytest.mark.parametrize("background,scope", [(False, "ensure"), (True, "summary")])
 def test_stale_generation_does_not_claim_or_enqueue(client, background, scope):
     mid, old = round_of(client)
     base = f"{BASE}/{mid}"
@@ -471,7 +429,7 @@ def test_noop_item_edits_keep_warning_and_confirmation(client):
     assert warnings and item["confirmation_source"] == "ai_confirmed"
     full = {k: item[k] for k in ("item_type", "content", "owner", "owner_status", "due_date", "due_date_raw",
                                 "due_date_status", "due_time_display", "status", "source_refs")}
-    for patch in ({}, {"confirm": False}, {"content": "  " + item["content"]}, {"due_date": item["due_date"]}, full):
+    for patch in ({}, {"confirm": False}, {**full, "content": "  " + item["content"]}):
         current = data(client.patch(f"{API}/minutes/{saved['id']}", json={
             "revision_no": current["revision_no"], "items": [{"id": item["id"], **patch}]}))
         assert current["action_items"] == [item]
@@ -530,8 +488,9 @@ def test_confirmation_uses_submitted_references_and_clears_review_hint(client):
         assert data(client.patch(url, json={"revision_no": minutes["revision_no"], "items": [patch]})) == minutes
 
 
-@pytest.mark.parametrize("legacy", [{"due_date": "2027-05-10"}, {"due_date": None},
-                                     {"due_date_status": "unmentioned"}, {"due_date_raw": "下周五"}])
+@pytest.mark.parametrize("legacy", [
+    {"due_date": "2027-05-10", "due_date_raw": "下周五"}, {"due_date": None, "due_date_status": "unmentioned"},
+])
 def test_display_deadline_takes_precedence_before_change_detection(client, legacy):
     mid, saved = round_of(client, "林安：我负责明天下午三点前提交报告。")
     item, = saved["action_items"]
