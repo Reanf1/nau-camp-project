@@ -208,6 +208,9 @@ def finish_suggestion(db, config, mid, rid, token, context, attempt):
                 meeting_id=mid, minutes_item_id=rec.minutes_item_id
             )
             fresh[rec.minutes_item_id] = rec.model_dump(exclude={"minutes_item_id"})
+            if row.status == "superseded":
+                # 转正后的新建议只随本次响应返回，不能覆盖仍需人工处置的旧贡献。
+                continue
             if row.status == "confirmed":
                 row.suggestion = None
             else:

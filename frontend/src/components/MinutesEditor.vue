@@ -71,8 +71,8 @@ function reset(key: Target) {
   emit('corrected', key)
   emit('resetLink', key)
 }
-function confirm(key: Target, keepPending = false) {
-  if (!confirmDraftEntry(draft.value, key, fresh, keepPending)) { emit('invalid', key); return }
+function confirm(key: Target, asPending = false) {
+  if (!confirmDraftEntry(draft.value, key, fresh, asPending)) { emit('invalid', key); return }
   reset(key)
 }
 function cancel(key: Target) {
@@ -142,7 +142,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
             <template v-if="undo.has(row.id)">
               <button v-if="!fresh.has(row.id)" class="quiet delete" @click="remove(row)">删除</button>
               <button class="quiet" @click="cancel(row.id)">取消</button>
-              <button v-if="!fresh.has(row.id) && row.confirmation_source === 'unconfirmed'" @click="confirm(row.id, true)">保留待确认</button>
+              <button v-if="!fresh.has(row.id)" @click="confirm(row.id, true)">{{ row.confirmation_source === 'unconfirmed' ? '保留待确认' : '退回待确认' }}</button>
             </template>
             <button v-else class="quiet" @click="locate(row.id)">编辑</button>
             <button v-if="undo.has(row.id) || row.confirmation_source !== 'manual_confirmed'" @click="confirm(row.id)">确认</button>
@@ -163,7 +163,7 @@ const nullableValue = (event: Event) => (event.target as HTMLInputElement).value
           <p class="read-content">{{ row.content }}</p>
           <ActionItemMeta v-if="row.item_type === 'action_item'" :item="row" />
         </template>
-        <div v-if="row.project_sync" class="sync-strip">
+        <div v-if="row.project_sync && row.confirmation_source !== 'unconfirmed'" class="sync-strip">
           <RouterLink :to="'/projects/' + row.project_sync.project_id">
             <template v-if="row.project_sync.entity_type === 'task'">项目同步 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.task_code }}）</template>
             <template v-else>项目最新状态 · 来自「{{ row.project_sync.project_name }}」（{{ row.project_sync.conclusion_code || row.project_sync.fact_code }}）：{{ row.project_sync.current_value }}</template>

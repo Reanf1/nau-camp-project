@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ProgressBar from './ProgressBar.vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchSyncEffect } from 'vue'
 import { ApiError, errorText, projectNameErrorText } from '../api/client'
 import { confirmAllocations, getAllocations, getConclusions, getTasks, listProjects, suggestAllocations } from '../api/stage2'
 import type { AllocationOut, AllocationsOut, NewProject, ProjectOut } from '../types/stage2'
@@ -33,6 +33,7 @@ const projects = ref<ProjectOut[]>([]), data = ref<AllocationsOut>(), choices = 
 const original = ref<Record<number, string>>({}), suggested = ref(new Set<number>())
 const items = ref<Record<number, ProjectItems>>({}), pending = new Map<number, Promise<ProjectItems>>()
 const error = ref(''), busy = ref(false), message = ref('')
+const confirmedMessage = '事项归属已确认。'
 const failedProject = ref<number>(), reloadNeeded = ref(false), attempted = ref(false), editingName = ref<number>()
 const conflict = ref(false)
 const form = ref<HTMLFieldSetElement>(), errorBanner = ref<HTMLElement>()
@@ -40,6 +41,10 @@ const requestId = requestNumber()
 const rows = computed(() => data.value?.allocations ?? [])
 const rowIds = computed(() => rows.value.map(row => row.minutes_item_id))
 const changed = computed(() => rowIds.value.filter(id => choices.value[id] && differs(id, choices.value[id])))
+const dirty = computed(() => changed.value.length > 0)
+watchSyncEffect(() => {
+  if (message.value === confirmedMessage && dirty.value) message.value = ''
+})
 // 默认的「暂不归属」只在用户点击确认时提交，不触发离开页面时的保存。
 const confirmable = computed(() => {
   const edits = new Set(changed.value)
@@ -133,7 +138,7 @@ async function load(suggest = false, taskId?: number) {
       const draft = choices.value[id]
       if (draft) retained.set(id, draft)
     }
-  } else if (changed.value.length && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
+  } else if (dirty.value && await ask({ title: '替换未提交的归属修改？', message: '当前填写的归属和条目内容会被替换。', accept: '继续' }) !== 'accept') return
   clearFeedback()
   busy.value = true
   suggesting.value = !!(suggest || taskId)
@@ -203,25 +208,32 @@ onMounted(() => {
 })
 // 用户快速离开再返回时，入队回执可能晚于本页首次读取，等表单空闲再接回任务。
 watch([() => props.taskId || tracker.pending(), busy], ([id, working]) => {
-  if (id && !working && !conflict.value && openedTask !== id && (props.taskId || !changed.value.length)) {
+  if (id && !working && !conflict.value && openedTask !== id && (props.taskId || !dirty.value)) {
     openedTask = id
     void load(false, id)
   }
 })
-watch(() => props.revision, revision => {
+// 纪要保存时，旧归属可能还在读取。等当前操作结束再核对，避免旧结果挡住刷新。
+let revisionPending = false
+watch([() => props.revision, busy], ([revision, working], [previous]) => {
+  if (revision !== previous) revisionPending = true
+  if (working || !revisionPending) return
+  revisionPending = false
   if (revision === data.value?.minutes_revision) return
-  if (!changed.value.length && !busy.value) void load()
-  else {
+  if (dirty.value) {
     conflict.value = true
     reloadNeeded.value = true
     error.value = '会议纪要已更新，请重新读取归属并核对当前修改。'
+  } else {
+    data.value = undefined
+    void load()
   }
 })
 async function refreshStale() {
   const previous = data.value
   if (!previous) return
   emit('confirmed')
-  if (!changed.value.length) {
+  if (!dirty.value) {
     await load()
     return
   }
@@ -357,7 +369,7 @@ async function confirm(leaving = false) {
     const body = buildAllocations(data.value, choices.value, ids, items.value)
     accept(await confirmAllocations(props.meetingId, { ...body, request_id: requestId(body) }))
     emit('confirmed')
-    message.value = '事项归属已确认。'
+    if (!confirmable.value.length) message.value = confirmedMessage
     scrollToTop()
     const refreshing = refreshConfirmedProjects(data.value)
     if (!leaving) await refreshing
@@ -372,7 +384,7 @@ async function confirm(leaving = false) {
     busy.value = false
   }
 }
-defineExpose({ dirty: computed(() => changed.value.length > 0), busy: computed(() => busy.value && !suggesting.value), save: () => confirm(true), revealError })
+defineExpose({ dirty, busy: computed(() => busy.value && !suggesting.value), save: () => confirm(true), revealError })
 </script>
 <template>
   <section class="paper editor-section">

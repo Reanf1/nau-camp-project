@@ -20,12 +20,17 @@ mkdir -p "$LOG_DIR" "$RUN_DIR"
 
 is_backend_cmd() {
   local cmd="$1" cwd="$2"
-  [[ "$cmd" =~ (^|[[:space:]/\\])pytest([[:space:]]|$) ]] && return 1
-  [[ "$cmd" =~ (^|[[:space:]/\\])uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]] && return 0
-  if [[ "$cmd" == *"$BACKEND_DIR/run.py"* || "$cmd" == *"backend/run.py"* ]]; then
+  # Only match actual python execution of uvicorn app.main:app or backend/run.py (reject -m pytest / -m py_compile / etc.)
+  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?[[:space:]]+-m[[:space:]]+uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]]; then
     return 0
   fi
-  if [[ "$cwd" == "$BACKEND_DIR" && "$cmd" =~ (^|[[:space:]])run\.py([[:space:]]|$) ]]; then
+  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]]; then
+    return 0
+  fi
+  if [[ "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?([[:space:]]+-[^m[:space:]][^[:space:]]*)*[[:space:]]+([^[:space:]]*/)?backend/run\.py([[:space:]]|$) ]]; then
+    return 0
+  fi
+  if [[ "$cwd" == "$BACKEND_DIR" && "$cmd" =~ (^|[[:space:]])([^[:space:]]*/)?python([0-9.]*)?([[:space:]]+-[^m[:space:]][^[:space:]]*)*[[:space:]]+(\./)?run\.py([[:space:]]|$) ]]; then
     return 0
   fi
   return 1
@@ -33,9 +38,10 @@ is_backend_cmd() {
 
 is_frontend_cmd() {
   local cmd="$1"
-  # Match real vite CLI dev server only; reject substrings like invite.js and non-dev commands like vite build / preview
-  if [[ "$cmd" =~ (^|[[:space:]/\\])vite(\.js|\.mjs|\.cjs|\.cmd)?([[:space:]]|$) ]]; then
-    [[ "$cmd" =~ (^|[[:space:]/\\])vite(\.js|\.mjs|\.cjs|\.cmd)?[[:space:]]+(build|preview|optimize)([[:space:]]|$) ]] && return 1
+  # Reject node --test or non-Vite test runners; match only real node_modules Vite CLI or npm dev server
+  [[ "$cmd" =~ (^|[[:space:]])--test([[:space:]=]|$) ]] && return 1
+  if [[ "$cmd" =~ node_modules/(\.bin/vite|vite/bin/vite\.js)([[:space:]]|$) ]]; then
+    [[ "$cmd" =~ node_modules/(\.bin/vite|vite/bin/vite\.js)[[:space:]]+(build|preview|optimize)([[:space:]]|$) ]] && return 1
     return 0
   fi
   return 1

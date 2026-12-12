@@ -122,13 +122,17 @@ export function firstEmpty(draft: MinutesDraft): Target | undefined {
 }
 
 // 首次确认接纳刚填写的卡片，保留用户所选栏目；再次确认才把待确认事项转正。
-export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<number>, keepPending = false) {
+export function confirmDraftEntry(draft: MinutesDraft, key: Target, fresh?: Set<number>, asPending = false) {
   if (key === 'summary') return Boolean(draft.summary.trim())
   const row = draft.rows.find(item => item.id === key)
   if (!row?.content.trim()) return false
   row.owner = row.owner?.trim() || null
   row.due_time_display = row.due_time_display?.trim() || null
-  if (fresh?.delete(row.id) || (keepPending && row.confirmation_source === 'unconfirmed')) return true
+  if (fresh?.delete(row.id)) return true
+  if (asPending) {
+    row.confirmation_source = 'unconfirmed'
+    return true
+  }
   if (row.item_type === 'question') row.item_type = 'conclusion'
   row.confirmation_source = 'manual_confirmed'
   row.confidence = 100
@@ -179,11 +183,11 @@ export function summarySource(active: ActiveSource | null, preview: Ref | null) 
 }
 
 function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
-  const confirm = original && original.confirmation_source !== 'manual_confirmed' && row.confirmation_source === 'manual_confirmed'
+  const confirmationChanged = original && original.confirmation_source !== row.confirmation_source
   const values = { ...row, owner: row.owner?.trim() || null, due_time_display: row.due_time_display?.trim() || null }
   const keys = fields.filter(key => !original ||
     !equal(key === 'source_refs' ? uniqueSentenceRefs(original.source_refs) : original[key], values[key]))
-  if (!keys.length && !confirm) return
+  if (!keys.length && !confirmationChanged) return
   const changes = Object.fromEntries(keys.map(key => [key, values[key]]))
   if (!original) {
     const item: ItemPatch = { item_type: row.item_type, content: row.content, ...changes }
@@ -191,7 +195,11 @@ function itemPatch(row: DraftItem, original?: Item): ItemPatch | undefined {
     if (row.item_type !== 'question' && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
     return item
   }
-  return confirm ? { id: row.id, ...changes, confirm: true } : { id: row.id, ...changes }
+  // 退回待确认也沿用原编号，保存后由服务端列出需要核对的项目条目。
+  const item: ItemPatch = { id: row.id, ...changes }
+  if (confirmationChanged && row.confirmation_source === 'unconfirmed') item.confirmation_source = 'unconfirmed'
+  if (confirmationChanged && row.confirmation_source === 'manual_confirmed') item.confirm = true
+  return item
 }
 
 export function buildSubmission(base: Minutes, draft: MinutesDraft) {

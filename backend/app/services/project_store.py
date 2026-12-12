@@ -82,7 +82,11 @@ def card_links(session, ids):
     if not ids:
         return {}
     links = {}
-    sources = select(ProjectEvent, Project.name).join(Project).where(
+    # 保留失源贡献不会恢复原归属，转正后须重新确认归属才显示关联。
+    sources = select(ProjectEvent, Project.name).join(Project).join(
+        MeetingItemAllocation, MeetingItemAllocation.minutes_item_id == ProjectEvent.source_minutes_item_id
+    ).where(
+        MeetingItemAllocation.status == "confirmed", MeetingItemAllocation.project_id == ProjectEvent.project_id,
         Project.deleted.is_(False), ProjectEvent.active.is_(True), ProjectEvent.patch.is_not(None),
         ProjectEvent.source_minutes_item_id.in_(ids)).order_by(ProjectEvent.id)
     for event, name in session.execute(sources):

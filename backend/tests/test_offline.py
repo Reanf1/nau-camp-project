@@ -55,6 +55,21 @@ def test_offline_owners_require_attendance(client):
     assert minutes["action_items"] and all(not t["owner"] for t in minutes["action_items"])
 
 
+@pytest.mark.parametrize("head,notice", [
+    ("参会人：林安、张宁（请假）、周晓", "我读一下张宁的邮件。"),
+    ("参会人：林安、张宁(缺席)、周晓", "下面是张宁的留言。"),
+    ("参会人：林安、张宁（未能出席）、周晓", "下面是张宁的留言。"),
+    ("参会人：林安、周晓", "张宁今天请假没来，下面我读他的邮件。"),
+    ("参会人：林安、周晓", "张宁没有参加本次会议，我读一下他的邮件。"),
+])
+def test_absent_mail_sender_cannot_claim_a_task(client, head, notice):
+    raw = f"{head}\n林安：{notice}\n张宁：我负责明天交付文档。\n周晓：我负责提交申请。"
+    mid, minutes = round_of(client, raw)
+    assert data(client.get(f"{BASE}/{mid}"))["participants"] == ["林安", "周晓"]
+    assert [item["owner"] for item in minutes["action_items"]] == ["周晓"]
+    assert not any(item["owner"] == "张宁" for item in minutes["pending_items"])
+
+
 def test_past_absence_keeps_current_speaker_and_owner(client):
     raw = "参会人：林安、张宁\n张宁：我负责整理材料。\n林安：张宁缺席了昨天的例会。"
     mid, minutes = round_of(client, raw)

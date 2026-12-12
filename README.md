@@ -148,7 +148,7 @@ REALTIME_VOICE_VOICE=longanqian_v3.1
 后端测试使用 `/tmp` 隔离数据库（含真实 MySQL 8.0 并发与迁移测试），前端单测使用模拟服务响应；并已完成**主控 + 独立 Codex + 独立 Gemini 多模型多行业真实云端与真实无头 Edge 浏览器三分辨率回归验收**（覆盖 T1 长会议归并、T2 多轮项目台账与删会回滚、T3 多源冲突研判、TTS 损坏缓存自愈与 `qwen-audio-3.1-realtime-flash` 40ms 早期插话打断）。
 
 ```bash
-# 从仓库根目录可直接顺序执行（各命令在独立子 shell 中运行：后端 493 项，前端 123 项）
+# 从仓库根目录可直接顺序执行（各命令在独立子 shell 中运行：后端 515 项，前端 126 项）
 (cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)
 (cd frontend && npm run build && node --test tests/*.test.mjs)
 ```
@@ -159,8 +159,8 @@ REALTIME_VOICE_VOICE=longanqian_v3.1
 
 ```text
 nau-camp-project/
-├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 493 项 pytest
-├── frontend/                 # Vue 3 + TypeScript 前端工作台与 123 项单测（0 原生 <select>）
+├── backend/                  # FastAPI 后端服务（api / services / models / schemas / core / db）与 515 项 pytest
+├── frontend/                 # Vue 3 + TypeScript 前端工作台与 126 项单测（0 原生 <select>）
 ├── db/                       # SQLite / MySQL 8.0 兼容建表与迁移脚本（001–006）
 ├── samples/                  # T1（01–03）、T2（04–08）与 T3（09–14）全套脱敏多格式样例与手工验收用例清单
 ├── docs/

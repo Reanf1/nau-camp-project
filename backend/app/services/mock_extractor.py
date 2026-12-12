@@ -6,7 +6,7 @@ from datetime import date
 from app.schemas.api import MetadataExtractOut
 from app.schemas.llm import Candidate, Claim, Extraction, Quote, SummarySections
 from .datetime_parser import CLOCK, DUE_PHRASE, VAGUE, clock_value
-from .transcript import (COLON_LABEL, PREFIX, deferred, is_header, metadata_participants, pending_question,
+from .transcript import (COLON_LABEL, PREFIX, deferred, is_header, is_person_label, metadata_participants, pending_question,
                          previous_turn, sentence_spans, shares_text, split_owners)
 
 # 离线模式依照发言中的指派、决定和待定措辞产生候选。
@@ -172,6 +172,9 @@ def mock_extract(segments, participants=None):
         for clause in ([body] if JOINT.search(body) else task_clauses(body, people)):
             clause = clause.strip()
             if not clause:
+                continue
+            # 被代读的具名自述不构成本场认领，匿名发言仍正常抽取。
+            if s.speaker not in people and is_person_label(s.speaker) and OFFER.search(clause):
                 continue
             owner, owner_state, raw, due_state = None, "unmentioned", None, "unmentioned"
             task = ACTION.search(clause) or JOINT.search(clause)

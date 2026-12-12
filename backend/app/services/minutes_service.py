@@ -42,13 +42,12 @@ def _view(session, row):
     doc_ids = {r["document_id"] for i in items for r in i.source_refs}
     uncertain = set(session.execute(select(MeetingSegment.document_id, MeetingSegment.segment_index).where(
         MeetingSegment.document_id.in_(doc_ids), MeetingSegment.uncertain.is_(True))).all()) if doc_ids else set()
-    links = project_store.card_links(session, {i.id for i in items})
+    links = project_store.card_links(session, {i.id for i in items if i.confirmation_source != "unconfirmed"})
     for item in items:
         group = "pending_items" if item.confirmation_source == "unconfirmed" else {
             "conclusion": "conclusions", "action_item": "action_items"}[item.item_type]
         view = ItemOut.model_validate(item)
-        if item.confirmation_source != "unconfirmed":
-            view.project_sync = links.get((item.id, item.item_type))
+        view.project_sync = links.get((item.id, item.item_type))
         view.source_refs = [Ref.model_validate(r) for r in display_refs(item.source_refs)]
         if any((r.document_id, r.segment_index) in uncertain for r in view.source_refs):
             previous = view.review_hint if view.review_hint != "建议优先检查" else None
@@ -225,83 +224,104 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
         raise
 
 
-def _update_item(item, edit, grounder, meeting_date, index):
-    fields = edit.model_fields_set
-    confirmation = "manual_confirmed" if edit.confirm else edit.confirmation_source
-    if "source_refs" in fields:
-        if edit.source_refs is None:
-            raise AppError(422, 42212, "出处须为数组")
-        refs = merge_refs(grounder.validate_manual(edit.source_refs, edit.content or item.content), grounder)
-    if item.id is not None:
-        # 先比较客户端回传值，避免同一截止日触发重新推算、覆盖原始相对时间。
-        values = edit.model_dump(exclude_unset=True, exclude={"id", "confirm", "confirmation_source", "source_refs"})
-        for key in ("content", "owner", "due_time_display"):
-            if isinstance(values.get(key), str):
-                values[key] = values[key].strip() or None
-        changed = {key for key, value in values.items() if value != getattr(item, key)}
-        if "source_refs" in fields and refs != merge_refs(item.source_refs, grounder):
-            changed.add("source_refs")
-        if not changed and confirmation in (None, item.confirmation_source):
-            return False
-        fields = changed
-    if "content" in fields or item.id is None:
-        if not (edit.content or "").strip():
-            raise AppError(422, 42210, "条目内容不能为空", {"target": "item", "item_id": item.id,
-                           "item_type": edit.item_type or item.item_type, "item_index": index})
-        item.content = edit.content.strip()
-    for key in ("item_type", "status", "owner_status", "due_date_status"):
-        if key in fields and getattr(edit, key) is None:
-            raise AppError(422, 42200, f"{key} 不能为空")
-    for key in fields & {"item_type", "status", "owner", "due_date", "due_date_raw"}:
-        setattr(item, key, getattr(edit, key))
-    for key, state in (("owner", "owner_status"), ("due_date", "due_date_status")):
-        value = getattr(item, key)
-        if state in fields:
-            setattr(item, state, getattr(edit, state))
-        elif key in fields:
-            missing = "tbd" if key == "due_date" and item.due_date_raw else "unmentioned"
-            setattr(item, state, "explicit" if value else missing)
-        elif key == "due_date" and "due_date_raw" in fields and not value:
-            item.due_date_status = "tbd" if item.due_date_raw else "unmentioned"
-        if getattr(item, state) != "explicit":
-            setattr(item, key, None)
-        elif not value:
-            setattr(item, state, "tbd")
-    if item.due_date_status == "unmentioned" and ("due_date" in fields or "due_date_status" in fields):
-        item.due_date_raw = None
-    if "owner" in fields:
-        item.owner = (item.owner or "").strip() or None
-        if not (edit.owner or "").strip():
-            item.owner_status = "unmentioned"
+LEGACY_DUE_FIELDS = {"due_date", "due_date_raw", "due_date_status"}
+
+
+def _item_changes(item, edit, grounder, index):
+    """先按请求选用日期字段，再比较规范化后的值，保留未改动的相对期限。"""
+    fields = edit.model_fields_set - {"id", "confirm", "confirmation_source"}
     if "due_time_display" in fields:
-        item.due_time_display = (edit.due_time_display or "").strip() or None
+        fields -= LEGACY_DUE_FIELDS
+    if (item.id is None or "content" in fields) and not (edit.content or "").strip():
+        raise AppError(422, 42210, "条目内容不能为空", {"target": "item", "item_id": item.id,
+                       "item_type": edit.item_type or item.item_type, "item_index": index})
+    changes = {}
+    for key in fields:
+        value, old = getattr(edit, key), getattr(item, key)
+        if key in ("item_type", "status", "owner_status", "due_date_status") and value is None:
+            raise AppError(422, 42200, f"{key} 不能为空")
+        if key in ("content", "owner", "due_time_display"):
+            value = (value or "").strip() or None
+        elif key == "source_refs":
+            if value is None:
+                raise AppError(422, 42212, "出处须为数组")
+            value = merge_refs(grounder.validate_manual(value, edit.content or item.content), grounder)
+            old = merge_refs(old or [], grounder)
+        if item.id is None or value != old:
+            changes[key] = value
+    return changes
+
+
+def _normalize_owner(item, changes):
+    if "owner" in changes:
+        if not item.owner:
+            item.owner_status = "unmentioned"
+        elif "owner_status" not in changes:
+            item.owner_status = "explicit"
+    if item.owner_status != "explicit":
+        item.owner = None
+    elif not item.owner:
+        item.owner_status = "tbd"
+
+
+def _normalize_deadline(item, changes, meeting_date):
+    display_changed = "due_time_display" in changes
+    if display_changed:
         item.due_date_raw = item.due_time_display
         item.due_date = resolve_date(item.due_time_display, meeting_date)
-        item.due_date_status = "explicit" if item.due_date else "tbd" if item.due_time_display else "unmentioned"
-    elif fields & {"due_date", "due_date_raw", "due_date_status"}:
+    elif LEGACY_DUE_FIELDS.isdisjoint(changes):
+        return
+    if "due_date_status" not in changes:
+        item.due_date_status = "explicit" if item.due_date else "tbd" if item.due_date_raw else "unmentioned"
+    if item.due_date_status != "explicit":
+        item.due_date = None
+    elif not item.due_date:
+        item.due_date_status = "tbd"
+    if item.due_date_status == "unmentioned":
+        item.due_date_raw = None
+    if not display_changed:
         display = item.due_date.isoformat() if item.due_date else item.due_date_raw
         item.due_time_display = display[:128] if display else None
-    if "source_refs" in fields:
-        item.source_refs = refs
-        if item.source_refs:
-            item.evidence_status = "verified"
-            if item.confidence >= 85 and item.confirmation_source != "unconfirmed":
-                item.review_hint = None
-        elif item.evidence_status != "needs_review":
-            item.evidence_status = "manual"
-    elif "content" in fields and item.evidence_status != "needs_review":
+
+
+def _apply_review(item, changes, confirmation):
+    if "source_refs" in changes and item.source_refs:
+        item.evidence_status = "verified"
+        if item.confidence >= 85 and item.confirmation_source != "unconfirmed":
+            item.review_hint = None
+    elif ("source_refs" in changes or "content" in changes) and item.evidence_status != "needs_review":
         item.evidence_status = "manual"
-    if confirmation == "manual_confirmed":
-        if item.item_type == "question":
-            item.item_type = "conclusion"
-        item.confirmation_source = "manual_confirmed"
-        item.confidence = 100
-        item.evidence_status = "verified" if item.source_refs else "manual"
-        item.review_hint = None
-    elif item.item_type == "question" or confirmation == "unconfirmed":
+    if item.item_type == "question" or confirmation == "unconfirmed":
         item.confirmation_source = "unconfirmed"
     elif item.confirmation_source != "unconfirmed":
         item.confirmation_source = "manual_confirmed"
+
+
+def _manual_confirmation(item, changes):
+    """编辑过正文不等于已完成核验，按本次最终出处计算完整确认状态。"""
+    kind = changes.get("item_type", item.item_type)
+    refs = changes.get("source_refs", item.source_refs)
+    return dict(item_type="conclusion" if kind == "question" else kind, confirmation_source="manual_confirmed",
+                confidence=100, evidence_status="verified" if refs else "manual", review_hint=None)
+
+
+def _update_item(item, edit, grounder, meeting_date, index, has_warning):
+    changes = _item_changes(item, edit, grounder, index)
+    if not changes and not edit.confirm and edit.confirmation_source in (None, item.confirmation_source):
+        return False
+    manual = edit.confirm or edit.confirmation_source == "manual_confirmed"
+    if manual:
+        target = _manual_confirmation(item, changes)
+        # 即使属性已齐全，明确确认仍可单独关闭这条事项的改期提醒。
+        if not changes and not has_warning and all(getattr(item, key) == value for key, value in target.items()):
+            return False
+        changes.update(target)
+    for key, value in changes.items():
+        setattr(item, key, value)
+    _normalize_owner(item, changes)
+    _normalize_deadline(item, changes, meeting_date)
+    if not manual:
+        _apply_review(item, changes, edit.confirmation_source)
     item.is_manually_edited = True
     return True
 
@@ -335,6 +355,8 @@ def edit(db, rid, body):
         if len(ids) != len(set(ids)) or any(i not in existing for i in ids):
             raise AppError(422, 42200, "条目编号重复、已删除或不属于本纪要")
         changed_ids = list(body.delete_item_ids)
+        demoted_ids = []
+        warned_ids = {warning.item_id for warning in current.date_change_warnings}
         ordinals = Counter()
         for item in existing.values():
             ordinals[item.item_type] = max(ordinals[item.item_type], item.ordinal)
@@ -345,10 +367,13 @@ def edit(db, rid, body):
             else:
                 item = existing[e.id]
             previous_type = item.item_type
-            if not _update_item(item, e, grounder, meeting.meeting_date, index):
+            was_confirmed = item.confirmation_source != "unconfirmed"
+            if not _update_item(item, e, grounder, meeting.meeting_date, index, e.id in warned_ids):
                 continue
             if e.id is not None:
                 changed_ids.append(e.id)
+                if was_confirmed and item.confirmation_source == "unconfirmed":
+                    demoted_ids.append(e.id)
             if not item.item_type:
                 raise AppError(422, 42200, "新增条目须指定类型")
             if e.id is None or previous_type != item.item_type:
@@ -382,8 +407,10 @@ def edit(db, rid, body):
             date_warnings.clear(session, row.id, changed_ids)
         for item_id in body.delete_item_ids:
             existing[item_id].deleted_at = utcnow()
-        if body.delete_item_ids:
-            project_store.supersede(session, mid, body.delete_item_ids)
+        # 正式事项退回待确认后，旧贡献留在台账，交由用户逐条决定保留或撤回。
+        superseded_ids = body.delete_item_ids + demoted_ids
+        if superseded_ids:
+            project_store.supersede(session, mid, superseded_ids)
             meeting.allocation_revision += 1
         if "summary" in body.model_fields_set:
             row.summary_needs_regenerate = False

@@ -9,9 +9,9 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **493 / 493 通过**（阶段一核心 4 个模块共 **232 项** + 跨阶段离线样例与启动契约 **57 项**，50 场会议列表仅 5 次 SELECT，Ruff `E9,F` 0 告警） |
+| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **515 / 515 通过**（阶段一核心 4 个模块共 **238 项** + 跨阶段离线样例与启动契约 **62 项**，50 场会议列表仅 5 次 SELECT，Ruff `E9,F` 0 告警） |
 | 前端类型检查与生产构建 | `(cd frontend && npm run type-check && npm run build)` | **0 错误，构建成功** |
-| 前端全量交互单测 | `(cd frontend && node --test tests/*.test.mjs)` | **123 / 123 通过**（全站 0 处原生 `<select>`，支持按名称过滤单跑零清理异常） |
+| 前端全量交互单测 | `(cd frontend && node --test tests/*.test.mjs)` | **126 / 126 通过**（全站 0 处原生 `<select>`，支持按名称过滤单跑零清理异常） |
 | 数据库双引擎平滑迁移 | 隔离空库与旧库连续迁移（SQLite + MySQL 8.0，`001`–`006`） | **全部通过，历史数据与外键完整保留** |
 
 ---

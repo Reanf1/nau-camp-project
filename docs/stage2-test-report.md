@@ -9,9 +9,9 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **493 / 493 通过**（阶段二 5 个核心模块共 **119 项** + 离线样例回归 **47 项**） |
+| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **515 / 515 通过**（阶段二 5 个核心模块共 **130 项** + 离线样例回归 **52 项**） |
 | 前端类型检查与生产构建 | `(cd frontend && npm run type-check && npm run build)` | **0 错误，构建成功** |
-| 前端全量交互单测 | `(cd frontend && node --test tests/*.test.mjs)` | **123 / 123 通过** |
+| 前端全量交互单测 | `(cd frontend && node --test tests/*.test.mjs)` | **126 / 126 通过** |
 | 自定义下拉规范检查 | `grep -rn '<select' frontend/src/ \| wc -l` | **0 处原生 `<select>`**（全站统一 `AppSelect.vue`） |
 | 数据库双引擎与并发验证 | SQLite & 真实 MySQL 8.0 执行 `001`–`006` 迁移 + MySQL 双连接并发同名建项与删项目/关联会议锁序测试 | **全部通过** |
 

@@ -23,6 +23,65 @@ def card(minutes, kind):
     return minutes["action_items" if kind == "task" else "conclusions"][0]["id"]
 
 
+@pytest.mark.parametrize("decision", ["keep", "withdraw"])
+@pytest.mark.parametrize("kind,change", [("task", {"confirmation_source": "unconfirmed"}),
+                                         ("conclusion", {"item_type": "question"})])
+def test_demoted_card_requires_review_before_reallocation(client, kind, change, decision):
+    pid = project(client)
+    mid, minutes = round_of(client)
+    project_url, base = f"{PROJECTS}/{pid}", f"{BASE}/{mid}"
+    url = f"{API}/minutes/{minutes['id']}"
+    group = "action_items" if kind == "task" else "conclusions"
+    iid = card(minutes, kind)
+    allocation = choice(iid, pid, "create_" + kind)
+    assigned = apply(client, mid, allocation)
+    assert data(client.get(base + "/minutes"))[group][0]["project_sync"]["project_id"] == pid
+    targets = project_url + "/" + kind + "s"
+    original, = data(client.get(targets))
+
+    pending = data(client.patch(url, json={"revision_no": minutes["revision_no"], "items": [{"id": iid, **change}]}))
+    item, = pending["pending_items"]
+    assert item["id"] == iid and item["confirmation_source"] == "unconfirmed" and item["project_sync"] is None
+    review = data(client.get(base + "/allocations"))
+    assert review["allocation_revision"] == assigned["allocation_revision"] + 1
+    assert all(r["minutes_item_id"] != iid for r in review["allocations"])
+    stale, = review["stale_items"]
+    assert (stale["entity_type"], stale["entity_id"]) == (kind, original["id"])
+    assert data(client.get(project_url))["stale_items"] == [stale]
+    assert data(client.get(targets)) == [original]
+    resolved = data(client.post(project_url + "/stale-items:resolve", json={
+        "entity_type": kind, "entity_id": original["id"], "source_meeting_id": mid, "decision": decision}))
+    assert not resolved["stale_items"]
+    assert data(client.get(targets)) == ([original] if decision == "keep" else [])
+
+    # 保留旧贡献也不代表转正的卡片已经重新归属。
+    restored = data(client.patch(url, json={"revision_no": pending["revision_no"], "items": [{"id": iid, "confirm": True}]}))
+    assert restored[group][0]["project_sync"] is None
+    current = data(client.get(base + "/allocations"))
+    assert next(r for r in current["allocations"] if r["minutes_item_id"] == iid)["status"] == "unassigned"
+    assert not apply(client, mid, allocation)["stale_items"]
+    assert data(client.get(base + "/minutes"))[group][0]["project_sync"]["project_id"] == pid
+    assert len(data(client.get(targets))) == 1
+
+
+def test_suggest_after_reconfirming_does_not_discard_unresolved_contribution(client):
+    pid = project(client)
+    mid, minutes = round_of(client, "陈晨：我负责整理名单。")
+    iid = card(minutes, "task")
+    apply(client, mid, choice(iid, pid, "create_task"))
+    for change in ({"confirmation_source": "unconfirmed"}, {"confirm": True}):
+        minutes = data(client.patch(f"{API}/minutes/{minutes['id']}", json={
+            "revision_no": minutes["revision_no"], "items": [{"id": iid, **change}]}))
+    url = f"{BASE}/{mid}/allocations"
+    stale, = data(client.get(url))["stale_items"]
+    suggested = data(client.post(url + ":suggest"))
+    assert suggested["stale_items"] == [stale] and suggested["allocations"][0]["suggestion"]
+    assert data(client.get(url))["stale_items"] == [stale]
+    data(client.post(f"{PROJECTS}/{pid}/stale-items:resolve", json={
+        "entity_type": "task", "entity_id": stale["entity_id"], "source_meeting_id": mid, "decision": "withdraw"}))
+    assert not data(client.get(f"{PROJECTS}/{pid}/tasks"))
+
+
 def test_delete_origin_meeting_preserves_target_names_and_progress(client):
     pid = project(client)
     base = f"{PROJECTS}/{pid}"

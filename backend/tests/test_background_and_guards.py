@@ -482,6 +482,73 @@ def test_noop_item_edits_keep_warning_and_confirmation(client):
     assert not confirmed["date_change_warnings"] and confirmed["action_items"][0]["is_manually_edited"]
 
 
+def test_explicit_confirmation_completes_manual_edit_then_clears_only_its_warning(client):
+    mid, first = round_of(client, "林安：我负责明天下午三点前提交报告。\n陈晗：我负责后天整理资料。")
+    base = f"{BASE}/{mid}"
+    task, other = first["action_items"]
+
+    def patch(minutes, **fields):
+        return data(client.patch(f"{API}/minutes/{first['id']}", json={
+            "revision_no": minutes["revision_no"], "items": [{"id": task["id"], **fields}]}))
+
+    edited = patch(first, content="提交复核报告")
+    card = edited["action_items"][0]
+    assert (card["confirmation_source"], card["confidence"], card["evidence_status"]) == (
+        "manual_confirmed", 94, "manual")
+    assert patch(edited, confirmation_source="manual_confirmed") == edited
+    confirmed = patch(edited, confirm=True)
+    card = confirmed["action_items"][0]
+    assert confirmed["revision_no"] == edited["revision_no"] + 1
+    assert card["confidence"] == 100 and card["evidence_status"] == "verified" and card["review_hint"] is None
+    assert patch(confirmed, confirm=True) == confirmed
+
+    data(client.patch(base, json={"meeting_date": "2026-12-07"}))
+    current = data(client.get(base + "/minutes"))
+    assert {w["item_id"] for w in current["date_change_warnings"]} == {task["id"], other["id"]}
+    for fields in ({}, {"confirm": False}, {"content": card["content"]}):
+        assert patch(current, **fields) == current
+    history = data(client.get(base + "/audit-logs"))
+    reviewed = patch(current, confirm=True)
+    assert reviewed["revision_no"] == current["revision_no"] + 1
+    assert [w["item_id"] for w in reviewed["date_change_warnings"]] == [other["id"]]
+    assert patch(reviewed, confirm=True) == reviewed
+    assert len(data(client.get(base + "/audit-logs"))) == len(history) + 1
+
+
+def test_confirmation_uses_submitted_references_and_clears_review_hint(client):
+    _, minutes = round_of(client, "林安：需要整理材料。")
+    item, = minutes["action_items"]
+    assert item["review_hint"] and item["source_refs"]
+    url = f"{API}/minutes/{minutes['id']}"
+    for refs, state in (([], "manual"), (item["source_refs"], "verified")):
+        patch = {"id": item["id"], "source_refs": refs, "confirm": True}
+        minutes = data(client.patch(url, json={"revision_no": minutes["revision_no"], "items": [patch]}))
+        confirmed, = minutes["action_items"]
+        assert confirmed["evidence_status"] == state and confirmed["review_hint"] is None
+        assert data(client.patch(url, json={"revision_no": minutes["revision_no"], "items": [patch]})) == minutes
+
+
+@pytest.mark.parametrize("legacy", [{"due_date": "2027-05-10"}, {"due_date": None},
+                                     {"due_date_status": "unmentioned"}, {"due_date_raw": "下周五"}])
+def test_display_deadline_takes_precedence_before_change_detection(client, legacy):
+    mid, saved = round_of(client, "林安：我负责明天下午三点前提交报告。")
+    item, = saved["action_items"]
+    assert item["due_time_display"] == "2026-12-01 15:00" and item["due_date_raw"] == "明天下午三点前"
+    url = f"{API}/minutes/{saved['id']}"
+    data(client.patch(f"{BASE}/{mid}", json={"meeting_date": "2026-12-07"}))
+    current = data(client.get(f"{BASE}/{mid}/minutes"))
+    assert current["date_change_warnings"]
+    patch = {"id": item["id"], "due_time_display": item["due_time_display"], **legacy}
+    body = {"revision_no": current["revision_no"], "items": [patch]}
+    assert data(client.patch(url, json=body)) == current
+    patch["due_time_display"] = "后天"
+    changed = data(client.patch(url, json=body))
+    updated, = changed["action_items"]
+    assert (updated["due_time_display"], updated["due_date_raw"], updated["due_date"], updated["due_date_status"]) == (
+        "后天", "后天", "2026-12-09", "explicit")
+    assert not changed["date_change_warnings"]
+
+
 def test_list_queries_are_batched(client, decision_topic):
     from sqlalchemy import event
 
