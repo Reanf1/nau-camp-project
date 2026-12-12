@@ -73,8 +73,13 @@ export function allocationDraft(row: AllocationOut): AllocationDraft {
   return { decision: projectId ? 'assign_existing' : 'unassign', projectId, newProject: undefined, action,
     targetId: targetId ?? undefined, fields, base: { ...fields }, proposed: {} }
 }
+// 选择、建议和提交时都在同一个项目内按条目类型查找，任务与结论可能同号。
+function findTarget(items: ProjectItems | undefined, action: WriteAction, id?: number | null) {
+  if (!items || !isUpdate(action) || id == null) return
+  return (action === 'update_task' ? items.tasks : items.conclusions)?.find(item => item.id === id)
+}
 export function chooseTarget(draft: AllocationDraft, row: AllocationOut, action: WriteAction, id?: number, items?: ProjectItems, suggested: ItemPayload = {}) {
-  const existing = itemKind(action) === 'task' ? items?.tasks.find(t => t.id === id) : items?.conclusions.find(c => c.id === id)
+  const existing = findTarget(items, action, id)
   const sameCreation = draft.projectId != null && row.applied_project_id === draft.projectId && row.target_action === action
   const base = isUpdate(action) ? existing : sameCreation && row.applied_payload ? row.applied_payload : initialValues(row)
   draft.action = action
@@ -101,7 +106,7 @@ export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec:
   const action = rec.target_action ?? defaultAction(row)
   if (!rec.project_id && action !== defaultAction(row)) return false
   const id = action === 'update_task' ? rec.target_task_id : action === 'update_conclusion' ? rec.target_conclusion_id : null
-  if (isUpdate(action) && (!id || !(action === 'update_task' ? items?.tasks : items?.conclusions)?.some(item => item.id === id))) return false
+  if (isUpdate(action) && !findTarget(items, action, id)) return false
   draft.projectId = rec.project_id ?? undefined
   draft.decision = 'assign_existing'
   draft.newProject = undefined
@@ -117,9 +122,7 @@ export function applySuggestion(row: AllocationOut, draft: AllocationDraft, rec:
   return true
 }
 export function targetItem(draft: AllocationDraft, items: Record<number, ProjectItems>) {
-  if (!isUpdate(draft.action) || !draft.projectId) return
-  const list = items?.[draft.projectId]
-  return (draft.action === 'update_task' ? list?.tasks : list?.conclusions)?.find(item => item.id === draft.targetId)
+  if (draft.projectId) return findTarget(items?.[draft.projectId], draft.action, draft.targetId)
 }
 
 // 核对台账后仅补齐未编辑的字段，保留手填值、建议及同组的新项目引用。
@@ -132,8 +135,9 @@ export function refreshTarget(draft: AllocationDraft, items: Record<number, Proj
       ? ['due_date', 'due_time_display', 'due_date_raw'].some(field => field in draft.proposed)
       : key in draft.proposed
     if (proposed) continue
-    if (draft.fields[key] === draft.base[key]) Object.assign(draft.fields, { [key]: latest[key] })
-    Object.assign(draft.base, { [key]: latest[key] })
+    const field = { [key]: latest[key] }
+    if (draft.fields[key] === draft.base[key]) Object.assign(draft.fields, field)
+    Object.assign(draft.base, field)
   }
 }
 

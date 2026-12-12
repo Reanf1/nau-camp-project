@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
+import { after, beforeEach, test } from 'node:test'
 import axios from 'axios'
 import { createSSRApp, h, markRaw, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
@@ -11,12 +11,14 @@ import { createServer } from 'vite'
 let vite, limitsKey, respond
 const originalAdapter = axios.defaults.adapter
 const limits = { t1_max_chars: 100, max_doc_upload_mb: 1, audio_formats: ['mp3'], max_audio_upload_mb: 1, max_audio_duration_seconds: 60 }
-before(async () => {
+// 仅在首个匹配的用例中启动，避免过滤掉整份文件后才完成异步初始化。
+beforeEach(async () => {
+  if (vite) return
   axios.defaults.adapter = async config => ({ config, status: 200, headers: {}, data: respond(config) })
   vite = await createServer({ envDir: false, ssr: { noExternal: ['element-plus'] }, server: { middlewareMode: true, watch: null, hmr: false, ws: false } })
   limitsKey = (await vite.ssrLoadModule('/src/utils/transcript.ts')).limitsKey
 })
-after(async () => { axios.defaults.adapter = originalAdapter; await vite.close() })
+after(async () => { axios.defaults.adapter = originalAdapter; await vite?.close() })
 
 async function render(name, prepare, props = {}, path = '/test/2') {
   const view = name.endsWith('View')
@@ -1106,6 +1108,115 @@ function versionConflict(config, code = 40901, data = { document_id: 9, revision
   })
 }
 
+test('两个编辑窗口分别保存会议主题和参会人，只核对各自修改的字段', async () => {
+  const writes = [], saved = [], dialogs = []
+  let server = textMeeting
+  respond = ({ method, url, data }) => {
+    assert.equal(method, 'patch'); assert.equal(url, '/v1/meetings/2')
+    const patch = JSON.parse(data)
+    writes.push(patch)
+    server = { ...server, title: patch.title ?? server.title, participants: patch.participants ?? server.participants }
+    return { code: 0, data: server }
+  }
+  for (let i = 0; i < 2; i++) {
+    await render('MeetingDialog', (name, s) => {
+      if (name === 'MeetingDialog') dialogs.push(s)
+    }, { meeting: textMeeting, onSaved: value => saved.push(value) })
+  }
+  dialogs[0].title = ' 交接会 '
+  dialogs[1].participants = '张工、陈工, 张工'
+  assert.equal(await dialogs[0].submit('close'), true)
+  assert.equal(await dialogs[1].submit('close'), true)
+  assert.deepEqual(writes, [
+    { title: '交接会', expected_title: '例会' },
+    { participants: ['张工', '陈工'], expected_participants: [] },
+  ])
+  assert.equal(saved[1].title, '交接会')
+  assert.deepEqual(saved[1].participants, ['张工', '陈工'])
+})
+
+test('两个窗口同改参会人时保留手填名单，在原弹窗对照最新会议后合并保存', async () => {
+  const original = { ...textMeeting, participants: ['张工'], projects: [] }
+  const writes = []
+  let server = original, first, dialog, page
+  respond = config => {
+    assert.equal(config.method, 'patch')
+    const patch = JSON.parse(config.data)
+    writes.push(patch)
+    if (JSON.stringify(patch.expected_participants) !== JSON.stringify(server.participants)) {
+      return versionConflict(config, 40901, { meeting: server })
+    }
+    server = { ...server, participants: patch.participants }
+    return { code: 0, data: server }
+  }
+  await render('MeetingDialog', (name, s) => {
+    if (name === 'MeetingDialog') first = s
+  }, { meeting: original })
+  const html = await render('MeetingWorkbenchView', async (name, s) => {
+    if (name === 'MeetingWorkbenchView') {
+      page = s; s.loading = false; s.meeting = original; s.editInfo = true
+    }
+    if (name !== 'MeetingDialog') return
+    dialog = s
+    first.participants = '张工、陈工'
+    s.participants = '张工， 李工'
+    assert.equal(await first.submit('close'), true)
+    assert.equal(await s.submit('close'), false)
+    assert.equal(s.participants, '张工， 李工')
+    assert.ok(s.dirty && page.editInfo)
+    assert.deepEqual(page.meeting.participants, ['张工', '陈工'])
+  })
+  assert.equal(html.match(/role="alert"/g)?.length, 1)
+  assert.match(html, /最新会议信息.*例会.*2026-12-03 09:00.*张工、陈工/s)
+  assert.equal(writes.length, 2)
+  dialog.participants = '张工、陈工、李工'
+  assert.equal(await dialog.submit('close'), true)
+  assert.equal(page.editInfo, false)
+  assert.deepEqual(writes, [
+    { participants: ['张工', '陈工'], expected_participants: ['张工'] },
+    { participants: ['张工', '李工'], expected_participants: ['张工'] },
+    { participants: ['张工', '陈工', '李工'], expected_participants: ['张工', '陈工'] },
+  ])
+})
+
+test('编辑会议冲突缺少最新内容时可重试，列表同步更新，日期和时分分别核对', async () => {
+  const meeting = { ...textMeeting, meeting_datetime: '2026-12-03T09:00', projects: [] }
+  const latest = { ...meeting, title: '新版主题', meeting_datetime: '2026-12-04T12:35', meeting_date: '2026-12-04', meeting_hour: '12:35' }
+  const writes = []
+  let reads = 0, list
+  respond = config => {
+    if (config.method === 'get') {
+      if (config.url.endsWith('/meetings')) return { code: 0, data: [latest] }
+      return ++reads === 1 ? { code: 50301 } : { code: 0, data: latest }
+    }
+    writes.push(JSON.parse(config.data))
+    if (writes.length === 1) return versionConflict(config, 40901, {})
+    return { code: 0, data: { ...latest, meeting_datetime: '2026-12-07T10:15', meeting_date: '2026-12-07', meeting_hour: '10:15' } }
+  }
+  await render('MeetingsView', async (name, s) => {
+    if (name === 'MeetingsView') {
+      list = s; s.loading = false; s.meetings = [meeting]; s.editing = meeting
+    }
+    if (name !== 'MeetingDialog') return
+    s.hour = '10:15'
+    assert.equal(await s.submit('close'), false)
+    assert.equal(s.hour, '10:15')
+    assert.match(s.failure, /重新读取/)
+    assert.equal(await s.submit('close'), false)
+    assert.equal(writes.length, 1)
+    await s.reviewMeeting()
+    assert.equal(list.meetings[0].title, '新版主题')
+    assert.equal(list.editing.meeting_hour, '12:35')
+    assert.deepEqual([s.title, s.date, s.hour], ['新版主题', '2026-12-04', '10:15'])
+    s.date = '2026-12-07'
+    assert.equal(await s.submit('close'), true)
+  })
+  assert.deepEqual(writes, [
+    { meeting_hour: '10:15', expected_meeting_hour: '09:00' },
+    { meeting_hour: '10:15', expected_meeting_hour: '12:35', meeting_date: '2026-12-07', expected_meeting_date: '2026-12-04' },
+  ])
+})
+
 test('原文替换冲突只在弹窗提示，读取失败和重试都保留原文与纪要草稿', async () => {
   const { answer } = await vite.ssrLoadModule('/src/utils/decisions.ts')
   let view, review, offline = true
@@ -1136,7 +1247,8 @@ test('原文替换冲突只在弹窗提示，读取失败和重试都保留原�
   assert.equal(html.match(/role="alert"/g)?.length, 1)
   assert.match(html, /手改原文.*读取最新原文和纪要/s)
   await review.read()
-  assert.ok(review.failed && view.docConflict)
+  assert.equal(review.readState, 'failed')
+  assert.ok(view.docConflict)
   assert.equal(view.latest.id, 5)
   offline = false
   await review.read()

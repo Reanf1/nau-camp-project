@@ -182,3 +182,11 @@ export interface MeetingFields {
   meeting_hour: string
   participants?: string[]
 }
+
+export interface MeetingEdit extends Partial<MeetingFields> {
+  meeting_datetime?: string | null
+  expected_title?: string | null
+  expected_meeting_date?: string | null
+  expected_meeting_hour?: string | null
+  expected_participants?: string[] | null
+}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
+import { after, beforeEach, test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import axios from 'axios'
 import { createRenderer, createSSRApp, h, ref, ssrContextKey } from 'vue'
@@ -60,7 +60,9 @@ const progress = (stage, extra = {}) => ({
 })
 let vite, key, handle, calls
 const adapter = axios.defaults.adapter
-before(async () => {
+// 没有匹配的用例时不启动 Vite，也不替换浏览器环境。
+beforeEach(async () => {
+  if (vite) return
   vite = await createServer({
     envDir: false,
     server: { middlewareMode: true, watch: null, hmr: false, ws: false }
@@ -93,6 +95,7 @@ before(async () => {
   })
 })
 after(async () => {
+  if (!vite) return
   axios.defaults.adapter = adapter
   delete globalThis.window
   delete globalThis.sessionStorage

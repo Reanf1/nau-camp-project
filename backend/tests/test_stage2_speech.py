@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from app.core.errors import AppError
 from app.db.base import utcnow
+from app.models import Minutes
 from app.models.projects import SpeechJob
 from app.services import asr_client
 from conftest import BASE, METADATA, create, data, err, gen
@@ -445,6 +446,55 @@ def test_concurrent_replacements_share_a_base_version(client):
     err(rejected, 409, 40901)
     assert rejected.json()["data"] == {"document_id": current["id"]}
     assert current["version"] == 2 and data(client.get(base + "/document")) == current
+
+
+@pytest.mark.parametrize("entry", ["document", "speech", "regenerate"])
+@pytest.mark.parametrize("has_saved,expired,status", [(True, True, "saved"), (False, True, "failed"),
+                                                       (True, False, "generating")])
+def test_minutes_lease_and_revision_agree_across_writes(client, entry, has_saved, expired, status):
+    mid = create(client, "初稿")["id"]
+    base = f"{BASE}/{mid}"
+    doc = data(client.get(base + "/document"))
+    saved = data(gen(client, mid)) if has_saved else None
+    if entry == "speech":
+        jid = data(upload(client, mid))["id"]
+        url, fields = f"/api/v1/speech/jobs/{jid}:confirm", {"final_text": "校对稿"}
+    elif entry == "document":
+        url, fields = base + "/documents", {"raw_text": "新稿"}
+    else:
+        url, fields = base + "/minutes:generate", {"mode": "regenerate"}
+    # 模拟生成进程中断，旧稿仍绑定原文，首次生成则只有目标文档。
+    with client.app.state.db.write() as session:
+        row = session.get(Minutes, saved["id"]) if saved else Minutes(meeting_id=mid)
+        session.add(row)
+        row.status, row.generation_attempt_id = "generating", "abandoned"
+        row.target_document_id, row.source_content_hash = doc["id"], doc["content_hash"]
+        row.base_revision_no = 1 if saved else 0
+        row.lease_expires_at = utcnow() + timedelta(minutes=-1 if expired else 5)
+    current = data(client.get(base + "/minutes"))
+    revision = current["revision_no"]
+    assert (current["status"], revision) == (status, 1 if saved else 0)
+    fields.update(confirm_overwrite=True, expected_document_id=doc["id"])
+    stale = client.post(url, json={**fields, "expected_revision_no": revision + 1})
+    err(stale, 409, 40901 if expired else 40902)
+    if expired:
+        assert stale.json()["data"] == {"revision_no": revision}
+    response = client.post(url, json={**fields, "expected_revision_no": revision})
+    if not expired:
+        err(response, 409, 40902)
+        assert data(client.get(base + "/minutes")) == current
+        assert data(client.get(base + "/document")) == doc
+        return
+    result = data(response)
+    if entry == "regenerate":
+        assert result["revision_no"] == revision + 1
+    else:
+        assert result["version"] == 2
+    with client.app.state.db.read() as session:
+        row = session.get(Minutes, current["id"])
+        assert row.status == ("saved" if entry == "regenerate" else status)
+        assert row.generation_attempt_id is row.lease_expires_at is row.target_document_id is None
+        assert row.base_revision_no is row.source_content_hash is None
 
 
 def test_replace_unsaved_revision_is_zero_and_null_skips_guard(client):

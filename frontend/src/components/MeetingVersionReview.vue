@@ -1,39 +1,37 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref, shallowRef, watch } from 'vue'
 import { getLatestDocument, getMinutesOrNull } from '../api/stage1'
 import type { Document, Minutes } from '../types/stage1'
 import ActionItemMeta from './ActionItemMeta.vue'
 
 const props = defineProps<{ meetingId: number; conflict: boolean }>()
 const emit = defineEmits<{ loaded: [document: Document, minutes: Minutes | null] }>()
-const reading = ref(false), failed = ref(false)
-const latest = ref<Document>(), copy = ref<Minutes | null>(null)
+const readState = ref<'idle' | 'reading' | 'failed'>('idle')
+const latest = shallowRef<Document>(), copy = shallowRef<Minutes | null>(null)
 const notice = ref<HTMLElement>()
 // 长录音的校对区可能已滚动，确保新出现的核对入口可见。
 watch(notice, element => element?.scrollIntoView({ block: 'nearest' }), { flush: 'post' })
 
 async function read() {
-  if (reading.value) return
-  reading.value = true
-  failed.value = false
+  if (readState.value === 'reading') return
+  readState.value = 'reading'
   try {
     // 两份内容都读到后再更新提交依据，读取失败时原表单保持不变。
     const [doc, minutes] = await Promise.all([getLatestDocument(props.meetingId), getMinutesOrNull(props.meetingId)])
     latest.value = doc
     copy.value = minutes
+    readState.value = 'idle'
     emit('loaded', doc, minutes)
   } catch {
-    failed.value = true
-  } finally {
-    reading.value = false
+    readState.value = 'failed'
   }
 }
 </script>
 
 <template>
   <p v-if="conflict" ref="notice" class="notice error" role="alert">
-    {{ failed ? '暂时无法读取最新内容，已保留你的输入。请重试。' : '原文或纪要已在其他地方更新。已保留你的输入，请读取最新内容后核对。' }}
-    <button type="button" :disabled="reading" @click="read">{{ reading ? '正在读取…' : '读取最新原文和纪要' }}</button>
+    {{ readState === 'failed' ? '暂时无法读取最新内容，已保留你的输入。请重试。' : '原文或纪要已在其他地方更新。已保留你的输入，请读取最新内容后核对。' }}
+    <button type="button" :disabled="readState === 'reading'" @click="read">{{ readState === 'reading' ? '正在读取…' : '读取最新原文和纪要' }}</button>
   </p>
   <section v-else-if="latest" ref="notice" class="notice amber">
     <p role="status">已读取最新内容，请与当前输入核对后再确认。</p>

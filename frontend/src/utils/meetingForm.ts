@@ -1,4 +1,4 @@
-import type { MeetingFields } from '../types/stage1'
+import type { Meeting, MeetingEdit, MeetingFields } from '../types/stage1'
 import { userErrorText } from './errorText.ts'
 
 export type MeetingField = keyof MeetingFields | 'transcript'
@@ -13,6 +13,21 @@ export function meetingParts(meeting?: { meeting_datetime?: string; meeting_date
 }
 export const meetingTime = (meeting: Parameters<typeof meetingParts>[0]) =>
   Object.values(meetingParts(meeting)).filter(Boolean).join(' ')
+
+export const participantNames = (names: string[]) => [...new Set(names.map(name => name.trim()).filter(Boolean))]
+
+// 修改值和原值成对提交，日期、时分独立比较，不锁定未改动的字段。
+export function meetingChanges(base: Meeting, fields: Required<MeetingFields>): MeetingEdit {
+  const before = { title: base.title.trim(), ...meetingParts(base), participants: participantNames(base.participants) }
+  const changes: MeetingEdit = {}
+  for (const key of Object.keys(before) as (keyof MeetingFields)[]) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(fields[key])) {
+      Object.assign(changes, { [key]: fields[key], ['expected_' + key]: before[key] })
+    }
+  }
+  return changes
+}
+
 const pad = (value: number) => String(value).padStart(2, '0')
 export const calendarDate = (date: Date) =>
   [String(date.getFullYear()).padStart(4, '0'), pad(date.getMonth() + 1), pad(date.getDate())].join('-')

@@ -51,7 +51,7 @@
 | `raw_text` | JSON 模式的原文字符串。空串、纯空白或清洗后为空返回 `42210` |
 | `file` | 上传模式的原文文件。字段名固定为 `file`，须为 UTF-8 或 UTF-8 BOM 的 `.txt` |
 
-使用 `multipart/form-data` 新建时，主题、日期和整点均作为必填文本字段随 `file` 提交。`participants` 表单字段使用数组的 JSON 字符串，例如 `["王悦","陈晨"]`。替换原文只需 `raw_text` 或 `file`，有旧稿时还需 `confirm_overwrite=true`。文件与 `raw_text` 同时提交返回 `42200`。
+使用 `multipart/form-data` 新建时，主题、日期和时间（阶段一基线为整点，现行服务支持 `HH:mm` 分钟精度）均作为必填文本字段随 `file` 提交。`participants` 表单字段使用数组的 JSON 字符串，例如 `["王悦","陈晨"]`。替换原文只需 `raw_text` 或 `file`，有旧稿时还需 `confirm_overwrite=true`。文件与 `raw_text` 同时提交返回 `42200`。
 
 会议 PATCH 示例为 `{"title":"分享会定稿","meeting_hour":"23:00","participants":["陈晨","李航"]}`。省略的字段保留原值，显式 `null` 返回 `42200`。有效生成租约期间返回 `40902`，已删除或不存在的会议返回 `40401`。修改主题、日期或时间后，已保存纪要中的系统格式摘要头两行同步更新（注：自阶段二现行规则起，若系统摘要抬头实际发生变化，服务端会同步递增 `revision_no` 并记录审计，自定义摘要未变时保留原版本，详见 [stage2-api.md](stage2-api.md)）。
 
@@ -168,7 +168,7 @@ type Audit = {
 - 新行动项 `status` 默认为 `open`。行动项的 `owner` 类型仍为 `string | null`。一人负责时返回单个人名，多人共同执行时逐人核对原文，以中文顿号分隔并按首次列出顺序去重，例如 `{"owner":"李航、赵宁","owner_status":"explicit"}`。一人准备材料、同时与另一人一起测试，可以属于同一项分工。核对以模型提交的负责人列表为准。遇到第二人称指派或简短承接，可补入前三段内有依据的发言作为出处。仅被联系、接收资料或出现在参会名单中的人不构成分工证据。
 - 若模型多报负责人，条目进入 `pending_items`，其 `evidence_status` 为 `needs_review`。有依据的执行人保留在 `owner` 中；所报人名均未核实则返回 `owner=null`、`owner_status="tbd"`。原文未提及时为 `unmentioned`。模型的负责人字段最多容纳 255 个字符。服务能力中的 `available` 表示配置满足相应模式的条件。
 
-只编辑、新增、删除或确认卡片时，`PATCH` 保留摘要正文和出处，设置 `summary_needs_regenerate=true`，提示用户可重新生成摘要。显式提交 `summary` 会清除此标记，包括同一次提交同时修改卡片的情况。单独提交 `summary_source_refs` 只更新出处。修改会议主题、日期或整点仍会同步系统摘要头两行。
+只编辑、新增、删除或确认卡片时，`PATCH` 保留摘要正文和出处，设置 `summary_needs_regenerate=true`，提示用户可重新生成摘要。显式提交 `summary` 会清除此标记，包括同一次提交同时修改卡片的情况。单独提交 `summary_source_refs` 只更新出处。修改会议主题、日期或时间仍会同步系统摘要头两行。
 
 下例是生成时保存的摘要，条数反映该次生成所用的卡片。
 

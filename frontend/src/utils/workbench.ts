@@ -1,9 +1,10 @@
 import type { Document, DocumentVersions, Minutes, RegenerateScope } from '../types/stage1'
 import { draftFrom, type MinutesDraft } from './minutesDraft.ts'
 
-// 替换原文和确认录音只核对已保存的纪要，生成中或失败时仍可能显示旧稿。
-export function documentVersions(doc: Document | undefined, minutes?: Minutes | null): DocumentVersions {
-  return { expected_document_id: doc?.id ?? null, expected_revision_no: minutes?.status === 'saved' ? minutes.revision_no : 0 }
+// 替换原文和确认录音只核对已保存的纪要，重新生成还要核对页面上保留的旧稿。
+export function documentVersions(doc: Document | undefined, minutes?: Minutes | null, mode: 'replace' | 'regenerate' = 'replace'): DocumentVersions {
+  const copy = mode === 'regenerate' || minutes?.status === 'saved' ? minutes : null
+  return { expected_document_id: doc?.id ?? null, expected_revision_no: copy?.revision_no ?? 0 }
 }
 
 export const regenerateOptions = {

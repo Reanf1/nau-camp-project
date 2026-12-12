@@ -9,9 +9,9 @@
 
 | 检查项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **470 / 470 通过**（阶段三 3 个核心模块共 **84 项**，50 个决策主题列表仅 3 次 SELECT） |
+| 后端全量测试 | `(cd backend && TMPDIR=/tmp .venv/bin/python -m pytest -q)` | **493 / 493 通过**（阶段三 3 个核心模块共 **85 项**，50 个决策主题列表仅 3 次 SELECT） |
 | 前端类型检查与生产构建 | `(cd frontend && npm run type-check && npm run build)` | **0 错误，构建成功** |
-| 前端全量交互与实时语音单测 | `(cd frontend && node --test tests/*.test.mjs)` | **120 / 120 通过**（含实时语音模式切换、顺序播放、40ms 打断、断线保草稿与按键录音提问） |
+| 前端全量交互与实时语音单测 | `(cd frontend && node --test tests/*.test.mjs)` | **123 / 123 通过**（含实时语音模式切换、顺序播放、40ms 打断、断线保草稿与按键录音提问） |
 | 自定义下拉规范检查 | `grep -rn '<select' frontend/src/ \| wc -l` | **0 处原生 `<select>`**（全站统一 `AppSelect.vue`） |
 | OpenAPI 与接口契约核对 | `test_startup.py` + TypeScript 严格契约检查 | **53 个路径与全部响应字段一致** |
 

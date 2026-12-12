@@ -3,7 +3,7 @@ import { ApiError, errorText } from '../api/client'
 import { replaceDocument } from '../api/stage1'
 import type AudioProofreadPanel from '../components/AudioProofreadPanel.vue'
 import type TranscriptInput from '../components/TranscriptInput.vue'
-import type { Document, Minutes } from '../types/stage1'
+import type { Document, DocumentVersions, Minutes } from '../types/stage1'
 import { ask, askDraft } from './decisions'
 import { limitsKey, newTranscript, validatedSource, type TranscriptForm } from './transcript'
 import { documentVersions } from './workbench'
@@ -24,7 +24,7 @@ export function useMeetingDocumentEditor(id: number, context: EditorContext) {
   const limits = inject(limitsKey)
   const docEditor = ref(false), docSource = ref(newTranscript()), docError = ref(''), requireConfirm = ref(false)
   const docConflict = ref(false)
-  let versions = documentVersions(latest.value, minutes.value)
+  let versions: DocumentVersions
   const docBusy = computed(() => !!operation.value || docSource.value.reading || !!docAudio.value?.busy)
   const docDirty = computed(() => {
     if (!docEditor.value) return false
@@ -76,12 +76,14 @@ export function useMeetingDocumentEditor(id: number, context: EditorContext) {
       await onSaved('speech_job_id' in source)
       return true
     } catch (cause) {
-      if (cause instanceof ApiError && cause.code === 40908) requireConfirm.value = true
-      if (docEditor.value && cause instanceof ApiError && cause.code === 40901) docConflict.value = true
-      else if (docEditor.value) {
+      const code = cause instanceof ApiError ? cause.code : undefined
+      if (!docEditor.value) feedback(cause)
+      else if (code === 40901) docConflict.value = true
+      else {
+        if (code === 40908) requireConfirm.value = true
         docError.value = errorText(cause)
-        if (!operation.value || (cause instanceof ApiError && cause.code === 42210)) void docInput.value?.focusInput()
-      } else feedback(cause)
+        if (!operation.value || code === 42210) void docInput.value?.focusInput()
+      }
       return false
     } finally {
       operation.value = ''

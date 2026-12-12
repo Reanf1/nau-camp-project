@@ -67,6 +67,10 @@ function closeDialog() {
   creating.value = false
   editing.value = undefined
 }
+function reviewed(meeting: Meeting) {
+  editing.value = meeting
+  meetings.value = meetings.value.map(row => row.id === meeting.id ? meeting : row)
+}
 async function saved(meeting: Meeting, next: 'close' | 'open' | 'generate', taskId?: number) {
   closeDialog()
   if (next === 'close') await refresh()
@@ -123,6 +127,6 @@ async function remove(meeting: Meeting) {
           <button class="quiet delete" :disabled="busy" @click="remove(meeting)">删除</button></div>
       </article>
     </div>
-    <MeetingDialog v-if="creating || editing" ref="dialog" :meeting="editing" @close="closeDialog" @saved="saved" />
+    <MeetingDialog v-if="creating || editing" ref="dialog" :meeting="editing" @close="closeDialog" @saved="saved" @reviewed="reviewed" />
   </section>
 </template>

@@ -18,7 +18,22 @@ from .transcript import NON_SPEAKER, Slice, prepare, prepare_proof
 LOCK_FIELDS = ("generation_attempt_id", "target_document_id", "source_content_hash", "base_revision_no")
 
 
+def _settled_status(row):
+    return "saved" if row.document_id is not None else "failed"
+
+
+def effective_minutes_state(row):
+    """读取不修改租约。生成中断后，有旧稿就沿用其版本，首次生成失败则没有保存版本。"""
+    if not row:
+        return None, 0
+    status = row.status
+    if status == "generating" and (not row.lease_expires_at or row.lease_expires_at <= utcnow()):
+        status = _settled_status(row)
+    return status, row.revision_no if status in ("saved", "generating") else 0
+
+
 def clear_lock(row):
+    row.status = _settled_status(row)
     for field in (*LOCK_FIELDS, "lease_expires_at"):
         setattr(row, field, None)
 
@@ -37,25 +52,31 @@ def minutes_row(session, mid):
     return session.scalar(select(Minutes).where(Minutes.meeting_id == mid))
 
 
-def checked_document(session, mid, expected_id):
-    """调用方已锁住会议行。首次录音校对时允许尚无生效原文。"""
+def active_doc(session, mid, *, required=True):
     doc = session.scalar(select(MeetingDocument).where(MeetingDocument.active_meeting_id == mid))
-    current_id = doc.id if doc else None
-    if expected_id is not None and expected_id != current_id:
-        raise AppError(409, 40901, "原文版本已更新", {"document_id": current_id})
-    return doc
-
-
-def active_doc(session, mid):
-    doc = checked_document(session, mid, None)
-    if not doc:
+    if required and not doc:
         raise AppError(404, 40401, "会议没有生效原文")
     return doc
 
 
 def require_unlocked(row):
-    if row and row.status == "generating" and row.lease_expires_at and row.lease_expires_at > utcnow():
+    status, revision = effective_minutes_state(row)
+    if status == "generating":
         raise AppError(409, 40902, "纪要正在生成，请稍后重试")
+    return revision
+
+
+def checked_versions(session, mid, body):
+    """锁定会议后核对原文和纪要。首次确认录音时可能尚无生效原文。"""
+    row = minutes_row(session, mid)
+    revision = require_unlocked(row)
+    doc = active_doc(session, mid, required=False)
+    current_id = doc.id if doc else None
+    if body.expected_document_id is not None and body.expected_document_id != current_id:
+        raise AppError(409, 40901, "原文版本已更新", {"document_id": current_id})
+    if body.expected_revision_no is not None and body.expected_revision_no != revision:
+        raise AppError(409, 40901, "纪要版本已更新", {"revision_no": revision})
+    return doc, row
 
 
 def audit(session, kind, bid, action, before, after):
@@ -202,13 +223,25 @@ def edit(db, mid, body):
         row = minutes_row(session, mid)
         require_unlocked(row)
         before = meeting_out(session, meeting).model_dump(mode="json")
-        for key, value in body.model_dump(exclude_unset=True, exclude={"meeting_datetime"}).items():
+        # 只比较客户端提供的原值，允许不同窗口分别修改互不相关的字段。
+        fields = {"title", "meeting_date", "meeting_hour", "participants"}
+        for key in fields:
+            expected = getattr(body, f"expected_{key}")
+            if expected is None:
+                continue
+            if key == "participants":
+                expected = distinct_names(expected)
+            elif key == "title":
+                expected = expected.strip()
+            if expected != getattr(meeting, key):
+                raise AppError(409, 40901, "会议信息已更新，请核对最新内容后再保存", {"meeting": before})
+        for key in fields & body.model_fields_set:
+            value = getattr(body, key)
             setattr(meeting, key, distinct_names(value) if key == "participants" else value)
         if row and row.document_id and before["meeting_date"] != meeting.meeting_date.isoformat():
             date_warnings.refresh(session, row.id, meeting.meeting_date)
         if row and row.status == "generating":
             # 租约已过期，旧模型结果使用了编辑前的元数据。
-            row.status = "saved" if row.document_id else "failed"
             clear_lock(row)
         session.flush()
         after = meeting_out(session, meeting)
@@ -257,20 +290,10 @@ def delete(db, mid):
         return meeting_out(session, m)
 
 
-def checked_replacement(session, mid, body):
-    """调用方已锁定会议。仅编辑摘要也会使旧窗口的覆盖确认失效。"""
-    old = checked_document(session, mid, body.expected_document_id)
-    minutes = minutes_row(session, mid)
-    revision = minutes.revision_no if minutes and minutes.status == "saved" else 0
-    if body.expected_revision_no is not None and body.expected_revision_no != revision:
-        raise AppError(409, 40901, "纪要版本已更新", {"revision_no": revision})
-    return old, minutes
-
-
 def replace_document(db, config, mid, body):
     with db.write() as session:
         m = meeting_row(session, mid, lock=True)
-        old, minutes = checked_replacement(session, mid, body)
+        old, minutes = checked_versions(session, mid, body)
         doc = save_document(session, m, old, minutes, body.raw_text, config.t1_max_chars, body)
         if body.speech_job_id is not None:
             claim_draft(session, body.speech_job_id, doc, body.speaker_map)
@@ -279,7 +302,6 @@ def replace_document(db, config, mid, body):
 
 def save_document(session, m, old, minutes, raw, limit, body):
     mid = m.id
-    require_unlocked(minutes)
     if minutes and minutes.document_id is not None and not body.confirm_overwrite:
         raise AppError(409, 40908, "已有保存的纪要，请确认修改原文")
     raw, prepared = prepare_document(raw, limit, body.speaker_map, body.uncertain_segments)
@@ -290,8 +312,6 @@ def save_document(session, m, old, minutes, raw, limit, body):
     if minutes:
         minutes.needs_regenerate = True
         if minutes.status == "generating":
-            # 能通过上面的互斥检查说明旧租约已过期；换原文使旧尝试立即失效。
-            minutes.status = "saved" if minutes.document_id else "failed"
             clear_lock(minutes)
     audit(session, "meeting", mid, "replace_document", {"document_id": old.id, "version": old.version} if old else None,
           {"document_id": doc.id, "version": doc.version})

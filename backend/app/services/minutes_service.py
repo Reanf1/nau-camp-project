@@ -11,7 +11,8 @@ from app.models import AuditLog, MeetingDocument, MeetingSegment, Minutes, Minut
 from app.schemas.api import ItemOut, MinutesOut, Ref
 from .background import new_task
 from . import date_warnings, llm_client, project_store
-from .meeting_service import LOCK_FIELDS, latest_job, active_doc, audit, checked_document, clear_lock, meeting_row, minutes_row, require_unlocked, snapshot
+from .meeting_service import (LOCK_FIELDS, active_doc, audit, checked_versions, clear_lock, effective_minutes_state,
+                              latest_job, meeting_row, minutes_row, require_unlocked, snapshot)
 from .transcript import metadata_participants
 from .datetime_parser import resolve_date
 from .grounder import Grounder, merge_refs, merge_summary_refs
@@ -57,8 +58,7 @@ def _view(session, row):
     fields = {key: getattr(row, key) for key in MinutesOut.model_fields if key not in groups and key != "date_change_warnings"}
     fields["date_change_warnings"] = date_warnings.list_for(session, row.id)
     fields["summary_source_refs"] = display_refs(row.summary_source_refs, row.summary)
-    if row.status == "generating" and row.lease_expires_at and row.lease_expires_at <= utcnow():
-        fields["status"] = "saved" if row.document_id else "failed"
+    fields["status"], fields["revision_no"] = effective_minutes_state(row)
     return MinutesOut(**fields, **groups)
 
 
@@ -110,12 +110,7 @@ def _summary_cards(session, rid):
 def generate(db, config, mid, body, queue=None):
     with db.write() as session:
         meeting = meeting_row(session, mid, lock=True)
-        row = minutes_row(session, mid)
-        doc = checked_document(session, mid, body.expected_document_id)
-        revision = row.revision_no if row else 0
-        if body.expected_revision_no is not None and body.expected_revision_no != revision:
-            raise AppError(409, 40901, "纪要版本已更新", {"revision_no": revision})
-        require_unlocked(row)
+        doc, row = checked_versions(session, mid, body)
         job = latest_job(session, mid)
         if (job and job.status != "confirmed") or not doc:
             raise AppError(409, 40905, "请先确认录音校对稿")
@@ -127,7 +122,6 @@ def generate(db, config, mid, body, queue=None):
             raise AppError(409, 40908, "重新生成将覆盖旧稿，请先确认")
         if row and not regenerate and row.document_id and (row.generation_attempt_id or "").startswith(("s-", "i-")):
             # 分项生成中断时，ensure 复用旧稿，避免把局部覆盖扩大到全部内容。
-            row.status = "saved"
             clear_lock(row)
         if row and row.status == "saved" and not regenerate:
             result = _view(session, row)
@@ -184,9 +178,9 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
         with db.write() as session:
             meeting = meeting_row(session, mid, lock=True)
             row, current = minutes_row(session, mid), active_doc(session, mid)
-            if (row.status != "generating" or _token(row) != token or row.revision_no != token[3]
-                    or (current.id, current.content_hash) != token[1:3]
-                    or not row.lease_expires_at or row.lease_expires_at <= utcnow()):
+            status, revision = effective_minutes_state(row)
+            if (status != "generating" or _token(row) != token or revision != token[3]
+                    or (current.id, current.content_hash) != token[1:3]):
                 raise AppError(409, 40901, "本次生成已过期，已保留当前版本")
             before = _view(session, row).model_dump(mode="json") if row.document_id else None
             if before:
@@ -210,7 +204,7 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
             if scope != "items":
                 row.summary, row.summary_source_refs = summary, refs
             row.summary_needs_regenerate = scope == "items"
-            row.status, row.last_generation_error = "saved", None
+            row.last_generation_error = None
             row.revision_no += 1
             row.model_name = meeting.model_name = "mock" if config.llm_mode == "mock" else config.llm_model
             row.prompt_version = llm_client.PROMPT_VERSION
@@ -226,7 +220,6 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
             meeting_row(session, mid, lock=True, include_deleted=True)
             row = minutes_row(session, mid)
             if _token(row) == token:
-                row.status = "saved" if row.document_id else "failed"
                 row.last_generation_error = exc.message if isinstance(exc, AppError) else "生成失败"
                 clear_lock(row)
         raise
@@ -234,20 +227,21 @@ def finish_generation(db, config, mid, token, rid, meeting_date, metadata, body,
 
 def _update_item(item, edit, grounder, meeting_date, index):
     fields = edit.model_fields_set
+    confirmation = "manual_confirmed" if edit.confirm else edit.confirmation_source
     if "source_refs" in fields:
         if edit.source_refs is None:
             raise AppError(422, 42212, "出处须为数组")
         refs = merge_refs(grounder.validate_manual(edit.source_refs, edit.content or item.content), grounder)
     if item.id is not None:
         # 先比较客户端回传值，避免同一截止日触发重新推算、覆盖原始相对时间。
-        values = edit.model_dump(exclude_unset=True, exclude={"id", "confirm", "confirmation_source"})
+        values = edit.model_dump(exclude_unset=True, exclude={"id", "confirm", "confirmation_source", "source_refs"})
         for key in ("content", "owner", "due_time_display"):
             if isinstance(values.get(key), str):
                 values[key] = values[key].strip() or None
-        if "source_refs" in fields:
-            values["source_refs"] = refs
         changed = {key for key, value in values.items() if value != getattr(item, key)}
-        if not changed and not edit.confirm and edit.confirmation_source in (None, item.confirmation_source):
+        if "source_refs" in fields and refs != merge_refs(item.source_refs, grounder):
+            changed.add("source_refs")
+        if not changed and confirmation in (None, item.confirmation_source):
             return False
         fields = changed
     if "content" in fields or item.id is None:
@@ -297,14 +291,14 @@ def _update_item(item, edit, grounder, meeting_date, index):
             item.evidence_status = "manual"
     elif "content" in fields and item.evidence_status != "needs_review":
         item.evidence_status = "manual"
-    if edit.confirm or edit.confirmation_source == "manual_confirmed":
+    if confirmation == "manual_confirmed":
         if item.item_type == "question":
             item.item_type = "conclusion"
         item.confirmation_source = "manual_confirmed"
         item.confidence = 100
         item.evidence_status = "verified" if item.source_refs else "manual"
         item.review_hint = None
-    elif item.item_type == "question" or edit.confirmation_source == "unconfirmed":
+    elif item.item_type == "question" or confirmation == "unconfirmed":
         item.confirmation_source = "unconfirmed"
     elif item.confirmation_source != "unconfirmed":
         item.confirmation_source = "manual_confirmed"
@@ -326,13 +320,15 @@ def edit(db, rid, body):
             raise AppError(404, 40401, "尚无已保存的纪要")
         if row.revision_no != body.revision_no:
             raise AppError(409, 40901, "纪要版本已更新", {"revision_no": row.revision_no})
-        before = _view(session, row).model_dump(mode="json")
+        current = _view(session, row)
+        before = current.model_dump(mode="json")
         doc = session.get(MeetingDocument, row.document_id)
         grounder = Grounder(doc.id, doc.normalized_text, snapshot(session, doc))
+        summary = row.summary
         if "summary" in body.model_fields_set:
             if not (body.summary or "").strip():
                 raise AppError(422, 42210, "摘要不能为空", {"target": "summary", "item_id": None, "item_type": None})
-            row.summary = body.summary.strip()
+            summary = body.summary.strip()
         existing = {i.id:i for i in session.scalars(select(MinutesItem).where(
             MinutesItem.minutes_id == rid, MinutesItem.deleted_at.is_(None)))}
         ids = [e.id for e in body.items if e.id is not None] + body.delete_item_ids
@@ -360,22 +356,7 @@ def edit(db, rid, body):
                 item.ordinal = ordinals[item.item_type]
             if e.id is None:
                 session.add(item)
-        if changed_ids:
-            date_warnings.clear(session, row.id, changed_ids)
-        for item_id in body.delete_item_ids:
-            existing[item_id].deleted_at = utcnow()
-        if body.delete_item_ids:
-            project_store.supersede(session, mid, body.delete_item_ids)
-            meeting.allocation_revision += 1
-        row.status = "saved"
-        clear_lock(row)
-        row.revision_no += 1
-        session.flush()
-        refs = row.summary_source_refs
-        if "summary" in body.model_fields_set:
-            row.summary_needs_regenerate = False
-        elif changed_ids or any(e.id is None for e in body.items):
-            row.summary_needs_regenerate = True
+        refs = before["summary_source_refs"]
         if "summary_source_refs" in body.model_fields_set:
             if body.summary_source_refs is None:
                 raise AppError(422, 42212, "摘要出处须为数组")
@@ -388,9 +369,30 @@ def edit(db, rid, body):
                     raise AppError(422, 42212, "摘要出处不属于该纪要的原文版本")
                 locator = grounder if did == doc.id else Grounder(did, source.normalized_text, snapshot(session, source))
                 group = [r for r in body.summary_source_refs if r.document_id == did]
-                refs.extend(merge_summary_refs(locator.validate_manual(group, row.summary), row.summary, locator))
-        if row.summary != before["summary"] or "summary_source_refs" in body.model_fields_set:
-            row.summary_source_refs = merge_summary_refs(refs, row.summary, grounder)
+                refs.extend(merge_summary_refs(locator.validate_manual(group, summary), summary, locator))
+        elif summary != row.summary:
+            refs = merge_summary_refs(refs, summary, grounder)
+
+        # 回传未修改的稿件不产生新版本，也不改变改期提醒、摘要标记和材料同步状态。
+        items_changed = bool(changed_ids) or any(e.id is None for e in body.items)
+        summary_changed = summary != row.summary or refs != before["summary_source_refs"]
+        if not items_changed and not summary_changed:
+            return current
+        if changed_ids:
+            date_warnings.clear(session, row.id, changed_ids)
+        for item_id in body.delete_item_ids:
+            existing[item_id].deleted_at = utcnow()
+        if body.delete_item_ids:
+            project_store.supersede(session, mid, body.delete_item_ids)
+            meeting.allocation_revision += 1
+        if "summary" in body.model_fields_set:
+            row.summary_needs_regenerate = False
+        elif items_changed:
+            row.summary_needs_regenerate = True
+        if summary_changed:
+            row.summary, row.summary_source_refs = summary, refs
+        clear_lock(row)
+        row.revision_no += 1
         session.flush()
         after = _view(session, row)
         audit(session, "minutes", rid, "edit", before, after.model_dump(mode="json"))

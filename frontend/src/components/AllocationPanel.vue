@@ -38,14 +38,14 @@ const conflict = ref(false)
 const form = ref<HTMLFieldSetElement>(), errorBanner = ref<HTMLElement>()
 const requestId = requestNumber()
 const rows = computed(() => data.value?.allocations ?? [])
-const changed = computed(() => rows.value.map(r => r.minutes_item_id)
-  .filter(id => choices.value[id] && JSON.stringify(choices.value[id]) !== original.value[id]))
+const rowIds = computed(() => rows.value.map(row => row.minutes_item_id))
+const changed = computed(() => rowIds.value.filter(id => choices.value[id] && differs(id, choices.value[id])))
 // 默认的「暂不归属」只在用户点击确认时提交，不触发离开页面时的保存。
 const confirmable = computed(() => {
   const edits = new Set(changed.value)
   return rows.value.filter(row => row.confirmed_at == null || edits.has(row.minutes_item_id)).map(row => row.minutes_item_id)
 })
-const ready = computed(() => rows.value.every(row => !!choices.value[row.minutes_item_id]))
+const ready = computed(() => rowIds.value.every(id => !!choices.value[id]))
 // 从仍有事项引用的草稿生成选项，最后一条事项离开时自然移除。
 const newProjects = computed(() => {
   const groups = new Map<string, NewProject>()
@@ -62,6 +62,9 @@ const projectIssue = computed(() => conflict.value ? undefined : allocationProje
   rows.value, choices.value, projects.value, newProjects.value.values(), attempted.value, editingName.value,
 ))
 
+function differs(id: number, draft: AllocationDraft) {
+  return JSON.stringify(draft) !== original.value[id]
+}
 function accept(value: AllocationsOut, retained = new Map<number, AllocationDraft>()) {
   data.value = value
   choices.value = Object.fromEntries(value.allocations.map(row => [row.minutes_item_id, allocationDraft(row)]))
@@ -72,7 +75,7 @@ function accept(value: AllocationsOut, retained = new Map<number, AllocationDraf
     refreshTarget(draft, items.value)
     choices.value[id] = draft
   }
-  suggested.value = new Set([...suggested.value].filter(id => retained.has(id)))
+  suggested.value = new Set([...suggested.value].filter(id => retained.has(id) && choices.value[id]))
   conflict.value = false
   attempted.value = false
   editingName.value = undefined
@@ -156,16 +159,17 @@ async function load(suggest = false, taskId?: number) {
     const [list, value] = await Promise.all([listProjects(), getAllocations(props.meetingId)])
     const recommendations = new Map(response?.allocations.map(r => [r.minutes_item_id, r.suggestion]))
     if (!alive) return
+    const available = new Set(list.map(project => project.id))
     const ids = value.allocations.map(row => row.applied_project_id)
-    for (const draft of retained.values()) {
-      if (draft.projectId && list.some(p => p.id === draft.projectId)) ids.push(draft.projectId)
-    }
-    for (const rec of recommendations.values()) {
-      if (rec?.project_id && list.some(project => project.id === rec.project_id)) ids.push(rec.project_id)
-    }
+    const draftIds = [
+      ...Array.from(retained.values(), draft => draft.projectId),
+      ...Array.from(recommendations.values(), rec => rec?.project_id),
+    ]
+    for (const id of draftIds) if (id != null && available.has(id)) ids.push(id)
     const entries = await loadProjectItems(ids)
     if (!alive) return
-    const removed = rows.value.filter(row => retained.has(row.minutes_item_id) && !value.allocations.some(r => r.minutes_item_id === row.minutes_item_id))
+    const currentIds = new Set(value.allocations.map(row => row.minutes_item_id))
+    const removed = rows.value.filter(row => retained.has(row.minutes_item_id) && !currentIds.has(row.minutes_item_id))
     if (removed.some(row => changed.value.includes(row.minutes_item_id))) {
       if (await ask({ title: '部分事项已移除', message: '最新纪要中已没有部分正在编辑的事项。是否放弃这些事项的修改，保留其余草稿？',
         accept: '放弃已移除事项的修改', cancel: '保留全部草稿' }) !== 'accept') {
@@ -226,10 +230,13 @@ async function refreshStale() {
   try {
     const fresh = await getAllocations(props.meetingId)
     previous.stale_items = fresh.stale_items
-    if (fresh.minutes_revision === previous.minutes_revision && fresh.allocation_revision === previous.allocation_revision + 1 &&
-        changed.value.every(id => fresh.allocations.some(row => row.minutes_item_id === id && JSON.stringify(allocationDraft(row)) === original.value[id]))) {
-      previous.allocation_revision = fresh.allocation_revision
+    if (fresh.minutes_revision !== previous.minutes_revision || fresh.allocation_revision !== previous.allocation_revision + 1) return
+    const current = new Map(fresh.allocations.map(row => [row.minutes_item_id, row]))
+    for (const id of changed.value) {
+      const row = current.get(id)
+      if (!row || differs(id, allocationDraft(row))) return
     }
+    previous.allocation_revision = fresh.allocation_revision
   } catch (cause) {
     error.value = errorText(cause)
     reloadNeeded.value = true
@@ -241,23 +248,23 @@ function isConflict(cause: unknown) {
   return cause instanceof ApiError && [40901, 40903].includes(cause.code)
 }
 function releaseProject(row: AllocationOut) {
-  const draft = choices.value[row.minutes_item_id]
+  const id = row.minutes_item_id, draft = choices.value[id]
   if (!draft) return
+  suggested.value.delete(id)
   const group = draft.newProject
   draft.newProject = undefined
-  if (!group || draft.decision !== 'assign_new') return
+  if (!group || draft.decision !== 'assign_new') return draft
   // 主行离开时按页面顺序接棒，保留接棒行已经编辑的任务或结论。
-  const index = rows.value.findIndex(r => r.minutes_item_id === row.minutes_item_id)
-  const sameGroup = (r: AllocationOut) => choices.value[r.minutes_item_id]?.newProject?.draft_key === group.draft_key
-  const next = rows.value.slice(index + 1).find(sameGroup) ?? rows.value.find(sameGroup)
-  const successor = next && choices.value[next.minutes_item_id]
+  const index = rowIds.value.indexOf(id)
+  const sameGroup = (key: number) => choices.value[key]?.newProject?.draft_key === group.draft_key
+  const next = rowIds.value.slice(index + 1).find(sameGroup) ?? rowIds.value.find(sameGroup)
+  const successor = next && choices.value[next]
   if (successor) successor.decision = 'assign_new'
+  return draft
 }
 function changeDecision(row: AllocationOut, decision: AllocationDraft['decision']) {
-  suggested.value.delete(row.minutes_item_id)
-  const draft = choices.value[row.minutes_item_id]
+  const draft = releaseProject(row)
   if (!draft) return
-  releaseProject(row)
   draft.decision = decision
   draft.projectId = undefined
   if (decision === 'assign_new') draft.newProject = { draft_key: newRequestId(), name: '' }
@@ -266,10 +273,8 @@ function changeDecision(row: AllocationOut, decision: AllocationDraft['decision'
 async function selectProject(row: AllocationOut, target?: number | string) {
   const projectId = typeof target === 'number' ? target : undefined
   const newProject = typeof target === 'string' ? newProjects.value.get(target) : undefined
-  suggested.value.delete(row.minutes_item_id)
-  const draft = choices.value[row.minutes_item_id]
+  const draft = releaseProject(row)
   if (!draft) return
-  releaseProject(row)
   if (projectId && projectId === row.applied_project_id) Object.assign(draft, allocationDraft(row))
   else {
     Object.assign(draft, { decision: 'assign_existing', projectId, newProject })

@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from threading import Event
+from threading import Barrier, Event
 import time
 import wave
 
@@ -408,6 +408,56 @@ def test_stale_generation_does_not_claim_or_enqueue(client, background, scope):
     assert data(client.get(base + "/minutes")) == saved
 
 
+@pytest.mark.parametrize("second", [{"participants": ["林安", "周晓", "吴彦"]}, {"participants": ["林安"]},
+                                    {"title": "新标题"}])
+def test_concurrent_meeting_edits_check_only_supplied_originals(client, second):
+    meeting = create(client, "例会", participants=["林安", "周晓"])
+    url = f"{BASE}/{meeting['id']}"
+    ready = Barrier(2)
+
+    def edit(change):
+        original = {"expected_" + key: meeting[key] for key in change}
+        ready.wait(timeout=5)
+        return client.patch(url, json={**change, **original})
+
+    first = {"participants": [*meeting["participants"], "李敏"]}
+    with ThreadPoolExecutor(2) as pool:
+        responses = sorted(pool.map(edit, [first, second]), key=lambda r: r.status_code)
+    saved = data(responses[0])
+    current = data(client.get(url))
+    if "title" in second:
+        data(responses[1])
+        assert current["title"] == second["title"] and current["participants"] == first["participants"]
+    else:
+        err(responses[1], 409, 40901)
+        assert responses[1].json()["message"] == "会议信息已更新，请核对最新内容后再保存"
+        assert responses[1].json()["data"] == {"meeting": saved} and current == saved
+        assert len(data(client.get(url + "/audit-logs"))) == 1
+
+
+def test_meeting_edit_normalizes_and_checks_all_originals_atomically(client):
+    mid, minutes = round_of(client)
+    url = f"{BASE}/{mid}"
+    before = data(client.get(url))
+    people = before["participants"]
+    saved = data(client.patch(url, json={
+        "meeting_datetime": "2026-12-02T09:30", "title": "改期",
+        "expected_title": f"  {before['title']} ", "expected_participants": [" ", *people, people[0]],
+        "expected_meeting_date": before["meeting_date"], "expected_meeting_hour": before["meeting_hour"],
+    }))
+    current = data(client.get(url + "/minutes"))
+    assert current["revision_no"] == minutes["revision_no"] + 1
+    history = data(client.get(url + "/audit-logs"))
+    for field in ("title", "meeting_date", "meeting_hour", "participants"):
+        stale = [] if field == "participants" else before[field]
+        res = client.patch(url, json={"expected_" + field: stale, "title": "不应生效", "participants": []})
+        err(res, 409, 40901)
+        assert res.json()["data"] == {"meeting": saved}
+    assert data(client.get(url)) == saved and data(client.get(url + "/minutes")) == current
+    assert data(client.get(url + "/audit-logs")) == history
+    assert data(client.patch(url, json={"participants": [], "expected_participants": None}))["participants"] == []
+
+
 def test_noop_item_edits_keep_warning_and_confirmation(client):
     mid, saved = round_of(client, "林安：我负责明天下午三点前提交报告。")
     base = f"{BASE}/{mid}"
@@ -415,6 +465,7 @@ def test_noop_item_edits_keep_warning_and_confirmation(client):
     current = data(client.get(base + "/minutes"))
     item, = saved["action_items"]
     warnings = current["date_change_warnings"]
+    revision = current["revision_no"]
     assert warnings and item["confirmation_source"] == "ai_confirmed"
     full = {k: item[k] for k in ("item_type", "content", "owner", "owner_status", "due_date", "due_date_raw",
                                 "due_date_status", "due_time_display", "status", "source_refs")}
@@ -422,6 +473,7 @@ def test_noop_item_edits_keep_warning_and_confirmation(client):
         current = data(client.patch(f"{API}/minutes/{saved['id']}", json={
             "revision_no": current["revision_no"], "items": [{"id": item["id"], **patch}]}))
         assert current["action_items"] == [item]
+        assert current["revision_no"] == revision
         assert current["date_change_warnings"] == warnings
         assert not current["summary_needs_regenerate"]
     confirmed = data(client.patch(f"{API}/minutes/{saved['id']}", json={

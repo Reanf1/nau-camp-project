@@ -55,6 +55,14 @@ def test_offline_owners_require_attendance(client):
     assert minutes["action_items"] and all(not t["owner"] for t in minutes["action_items"])
 
 
+def test_past_absence_keeps_current_speaker_and_owner(client):
+    raw = "参会人：林安、张宁\n张宁：我负责整理材料。\n林安：张宁缺席了昨天的例会。"
+    mid, minutes = round_of(client, raw)
+    assert data(client.get(f"{BASE}/{mid}"))["participants"] == ["林安", "张宁"]
+    task, = minutes["action_items"]
+    assert (task["owner"], task["owner_status"]) == ("张宁", "explicit")
+
+
 @pytest.mark.parametrize("label,expected", [("《星海观测》", "星海观测"), ("“年度盘点”", "年度盘点"),
                                            ("财务审计", "财务审计"), ("仓储系统改造", "仓储系统改造")])
 def test_offline_new_project_reuses_sourced_name(client, label, expected):

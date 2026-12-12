@@ -19,7 +19,8 @@ from .materials import topic
 from .audio_file import check_audio
 from .background import detail as task_detail, new_task
 from . import asr_client
-from .meeting_service import latest_job, meeting_row, minutes_row, require_unlocked, checked_replacement, save_document, confirm_job
+from .meeting_service import (checked_versions, confirm_job, latest_job, meeting_row, minutes_row,
+                              require_unlocked, save_document)
 
 
 MIMES = dict(mp3="audio/mpeg", wav="audio/wav", m4a="audio/mp4", ogg="audio/ogg",
@@ -213,7 +214,7 @@ def confirm(db, config, mid, jid, body):
         job = row(session, jid, lock=True)
         if job.meeting_id != mid:
             raise AppError(404, 40401, "此会议没有该录音")
-        old, minutes = checked_replacement(session, mid, body)
+        old, minutes = checked_versions(session, mid, body)
         did = old.id if old else None
         if latest_job(session, mid).id != jid:
             raise AppError(409, 40903, "会议已有更新的录音")

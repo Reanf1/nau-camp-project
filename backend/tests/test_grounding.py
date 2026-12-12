@@ -331,6 +331,12 @@ def test_summary_merges_disjoint_unicode_ranges_only_with_bound_document(client)
     saved = data(client.patch(f"/api/v1/minutes/{minutes['id']}", json={
         "revision_no":minutes["revision_no"], "summary":summary, "summary_source_refs":refs}))
     assert saved["summary_source_refs"] == [expected, separate]
+    assert saved["revision_no"] == minutes["revision_no"]
+    # 修改事项时不能把用于展示的合并区间写回旧摘要。
+    data(client.patch(f"/api/v1/minutes/{minutes['id']}", json={
+        "revision_no": saved["revision_no"], "items": [{"item_type": "question", "content": "何时复核？"}]}))
+    with client.app.state.db.read() as session:
+        assert session.get(Minutes, minutes["id"]).summary_source_refs == refs
 
 
 @pytest.mark.parametrize("quote,task,when,valid", [
@@ -383,6 +389,8 @@ def test_item_ranges_merge_after_verification_and_for_saved_edits(client, kind):
     data(client.post(f"{BASE}/{mid}/documents", json={"raw_text":"新稿正文和原来的坐标不同。", "confirm_overwrite":True}))
     read = data(client.get(f"{BASE}/{mid}/minutes"))
     assert next(i for i in read[group] if i["id"] == added["id"])["source_refs"] == [merged]
+    assert data(client.patch(url, json={"revision_no": read["revision_no"],
+                                        "items": [{"id": added["id"], "source_refs": [merged]}]})) == read
 
 
 def test_merged_display_range_cannot_supply_uncited_action_evidence():

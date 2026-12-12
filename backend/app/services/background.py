@@ -106,7 +106,6 @@ class TaskQueue:
                 .with_for_update()
             )
             if row:
-                row.status = "saved" if row.document_id else "failed"
                 row.last_generation_error = message
                 clear_lock(row)
         elif task.task_type == "allocation_suggest":

@@ -18,6 +18,29 @@ PROXY_TARGET="http://127.0.0.1:${BACKEND_PORT}"
 
 mkdir -p "$LOG_DIR" "$RUN_DIR"
 
+is_backend_cmd() {
+  local cmd="$1" cwd="$2"
+  [[ "$cmd" =~ (^|[[:space:]/\\])pytest([[:space:]]|$) ]] && return 1
+  [[ "$cmd" =~ (^|[[:space:]/\\])uvicorn([[:space:]]|$) && "$cmd" == *"app.main:app"* ]] && return 0
+  if [[ "$cmd" == *"$BACKEND_DIR/run.py"* || "$cmd" == *"backend/run.py"* ]]; then
+    return 0
+  fi
+  if [[ "$cwd" == "$BACKEND_DIR" && "$cmd" =~ (^|[[:space:]])run\.py([[:space:]]|$) ]]; then
+    return 0
+  fi
+  return 1
+}
+
+is_frontend_cmd() {
+  local cmd="$1"
+  # Match real vite CLI dev server only; reject substrings like invite.js and non-dev commands like vite build / preview
+  if [[ "$cmd" =~ (^|[[:space:]/\\])vite(\.js|\.mjs|\.cjs|\.cmd)?([[:space:]]|$) ]]; then
+    [[ "$cmd" =~ (^|[[:space:]/\\])vite(\.js|\.mjs|\.cjs|\.cmd)?[[:space:]]+(build|preview|optimize)([[:space:]]|$) ]] && return 1
+    return 0
+  fi
+  return 1
+}
+
 is_project_process() {
   local pid="$1"
   local role="${2:-any}"
@@ -35,13 +58,13 @@ is_project_process() {
   [[ "$in_project" -eq 1 ]] || return 1
   case "$role" in
     backend)
-      [[ "$cmd" == *"uvicorn"*"app.main:app"* || "$cmd" == *"run.py"* ]] && return 0
+      is_backend_cmd "$cmd" "$cwd" && return 0
       ;;
     frontend)
-      [[ "$cmd" == *"vite"* ]] && return 0
+      is_frontend_cmd "$cmd" && return 0
       ;;
     *)
-      [[ "$cmd" == *"uvicorn"*"app.main:app"* || "$cmd" == *"run.py"* || "$cmd" == *"vite"* ]] && return 0
+      ( is_backend_cmd "$cmd" "$cwd" || is_frontend_cmd "$cmd" ) && return 0
       ;;
   esac
   return 1

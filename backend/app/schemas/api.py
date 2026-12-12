@@ -159,6 +159,10 @@ class MeetingCreate(ProofFields):
 class MeetingEdit(Input):
     meeting_datetime: str | None = None
     _split_time = model_validator(mode="before")(split_meeting_datetime)
+    expected_title: str | None = None
+    expected_meeting_date: date | None = None
+    expected_meeting_hour: str | None = None
+    expected_participants: list[str] | None = None
     title: Title | SkipJsonSchema[None] = None
     meeting_date: MeetingDate | SkipJsonSchema[None] = None
     meeting_hour: Hour | SkipJsonSchema[None] = None

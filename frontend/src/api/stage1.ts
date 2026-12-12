@@ -1,7 +1,8 @@
 import { ApiError, download, get, request } from './client'
 import { exportFilename } from '../utils/exportFilename'
 import type {
-  Audit, Capabilities, Document, DocumentCreate, DocumentVersions, ExportFormat, Generate, Meeting, MeetingFields, MeetingTimeInput, MetadataExtractOut, Minutes, MinutesEdit, Transcript,
+  Audit, Capabilities, Document, DocumentCreate, DocumentVersions, ExportFormat, Generate, Meeting, MeetingEdit, MeetingFields,
+  MeetingTimeInput, MetadataExtractOut, Minutes, MinutesEdit, Transcript,
 } from '../types/stage1'
 
 import type { BackgroundTaskOut } from '../types/stage2'
@@ -35,7 +36,7 @@ export const extractMeetingMetadata = (source: Transcript) =>
   request<MetadataExtractOut>({ method: 'POST', url: meetings + '/extract-metadata', data: transcriptBody(source), timeout: 120_000 })
 export const createMeeting = (source: DocumentSource, fields: Pick<MeetingFields, 'title' | 'participants'> & MeetingTimeInput & { project_id?: number }) =>
   request<Meeting>({ method: 'POST', url: meetings, data: transcriptBody(source, fields) })
-export const updateMeeting = (id: number, data: Partial<MeetingFields & { meeting_datetime: string }>) =>
+export const updateMeeting = (id: number, data: MeetingEdit) =>
   request<Meeting>({ method: 'PATCH', url: meetingUrl(id), data })
 export const deleteMeeting = (id: number) => request<Meeting>({ method: 'DELETE', url: meetingUrl(id) })
 export const getLatestDocument = (id: number) => get<Document>(meetingUrl(id) + '/document')

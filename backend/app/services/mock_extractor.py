@@ -156,10 +156,7 @@ def mock_extract(segments, participants=None):
     for index, s in enumerate(sentences):
         if index + 1 in replies:
             continue
-        prefix = PREFIX.match(s.text)
-        body = s.text[prefix.end():] if prefix else s.text
-        if not body.strip():
-            body = s.text
+        body = PREFIX.sub("", s.text, count=1).strip() or s.text
         # 前一轮已指派并给出期限时，受领人复述同一期限仅表示收到。
         if items and re.match(r"^(?:好|行|可以|没问题|收到)[，,]", body):
             last = items[-1]
@@ -177,12 +174,11 @@ def mock_extract(segments, participants=None):
             if not clause:
                 continue
             owner, owner_state, raw, due_state = None, "unmentioned", None, "unmentioned"
-            task = (ACTION.search(clause) or JOINT.search(clause)) and not NO_ACTION.search(clause)
+            task = ACTION.search(clause) or JOINT.search(clause)
             if DISCUSSION.search(clause) and not ASSIGNED.search(clause) and not OFFER.search(clause):
                 task = False
             direct = bool(re.search(r"(?<![给发帮])你", clause)) and not clause.endswith(("？", "?"))
-            if direct and not NO_ACTION.search(clause):
-                task = True
+            task = (direct or task) and not NO_ACTION.search(clause)
             evidence = [Quote(quote=clause, segment_index=s.segment_index)]
             paired = index in replies
             if paired:
@@ -190,7 +186,9 @@ def mock_extract(segments, participants=None):
                 offer_text = OFFER.sub("", PREFIX.sub("", offer.text), count=1).strip(" 。")
                 clause = offer_text or clause
                 evidence.insert(0, Quote(quote=offer.text, segment_index=offer.segment_index))
-                owner, owner_state, task = offer.speaker, "explicit", True
+                owner, owner_state = offer.speaker, "explicit"
+            decision = DECISION.search(clause)
+            pending = PENDING.search(clause)
             if deferred(clause) or OPEN_QUESTION.search(clause) or any(w in clause for w in ("提议", "建议", "我可以")):
                 kind = "question"
                 # 保留明确推迟决定的对象，省去之前的对话铺垫。
@@ -199,10 +197,10 @@ def mock_extract(segments, participants=None):
                     clause = delayed[1] + "待定"
                 clause = re.sub(r"^(?:谁来|由谁)负责[，,]\s*(?:我们)?等", "负责人待", clause)
             elif NATURAL_DECISION.search(clause) and not (
-                paired or direct or "负责" in clause or OFFER.search(clause) or ASSIGNED.search(clause) or PENDING.search(clause)
+                paired or direct or "负责" in clause or OFFER.search(clause) or ASSIGNED.search(clause) or pending
             ):
                 kind = "conclusion"
-            elif paired or (task and not (DECISION.search(clause) and not re.search(VERB, clause))):
+            elif paired or (task and (not decision or re.search(VERB, clause))):
                 kind = "action_item"
                 if not owner:
                     owner, owner_state = extract_owner(clause, s.speaker, people)
@@ -210,9 +208,7 @@ def mock_extract(segments, participants=None):
                         previous = previous_turn(turns, s.segment_index)
                         if previous and previous.speaker in people and previous.speaker != s.speaker:
                             owner, owner_state = previous.speaker, "explicit"
-                due = _deadline(body if paired else clause)
-                if not due and paired:
-                    due = _deadline(clause)
+                due = (paired and _deadline(body)) or _deadline(clause)
                 # 相邻的需求陈述随后明确分工时，保留带负责人和交付要求的版本。
                 if owner and items:
                     prior = items[-1]
@@ -224,9 +220,9 @@ def mock_extract(segments, participants=None):
                     raw = due[0]
                     due_state = "tbd" if VAGUE.search(raw) else "explicit"
             # 先保留“确认一下”等明确任务，再排除“待确认”对肯定词“确认”的误命中。
-            elif PENDING.search(clause):
+            elif pending:
                 kind = "question"
-            elif DECISION.search(clause) and not re.search(r"不(?:急着|作|做|予)?(?:拍板|决定|确认)|敲定一下", clause):
+            elif decision and not re.search(r"不(?:急着|作|做|予)?(?:拍板|决定|确认)|敲定一下", clause):
                 kind = "conclusion"
             else:
                 continue

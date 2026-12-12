@@ -36,14 +36,22 @@ ROSTER = re.compile(r"^(?:参会|出席|与会)(?:人员?(?:名单)?|名单)\s*[
 ROSTER_SEPARATOR = re.compile(rf"[、,，；;/]|(?<={HAN}{{2}})\s*和\s*(?={HAN}{{2}})|(?<={HAN})\s+(?={HAN})")
 
 
-ABSENCE = r"(?:请假|缺席|未到场|没(?:有)?来|未参会|未出席|未(?:能)?参加(?:本次)?会议)"
+ABSENCE = r"(?:请假|缺席|未到场|没(?:有)?来|未参会|未(?:能)?出席|未(?:能)?参加(?:本次)?会议)"
 ABSENT_LIST = re.compile(rf"{ABSENCE}(?:人员?)?(?:名单)?\s*[:：]\s*([^。！？；;\n]*)")
+ATTENDANCE_TIME = re.compile(r"昨天|昨日|上次|上周|上回|前次|之前|今天|本次|这次")
+CLAUSE = re.compile(r"[，,。；;！？!?\n]+")
 
 
 def is_person_label(name):
     return bool(name and len(name) <= 128 and not HEADER.fullmatch(name) and not re.search(rf"会议|议程|背景|地点|{ABSENCE}", name)
                 and not ANONYMOUS_SPEAKER.fullmatch(name)
                 and not re.fullmatch(r"主持人?|发言人|旁白|记录|总结|出席人[员]?|与会人[员]?|参会名单|[A-Z]", name, re.I))
+
+
+def _current_clause(part):
+    # “昨日通知本次缺席”和“缺席了昨日例会”按最后一个时间指向区分。
+    times = ATTENDANCE_TIME.findall(part)
+    return not times or times[-1] in ("今天", "本次", "这次")
 
 
 def metadata_participants(text, segments, candidates=(), *, supplied=()):
@@ -65,13 +73,18 @@ def metadata_participants(text, segments, candidates=(), *, supplied=()):
     if not speakers and not roster:
         signed.extend(n for n in candidates if n and re.search(
             rf"{re.escape(n)}\s*(?:参加|参会|出席|到场)", text))
-    absent = {part.strip() for m in ABSENT_LIST.finditer(text) for part in ROSTER_SEPARATOR.split(m[1])}
+    names = [n for n in dict.fromkeys([*roster, *signed, *supplied]) if is_person_label(n)]
+    if not re.search(ABSENCE, text):
+        return names
+    # 去掉往次会议的分句，保留分隔符，避免把相邻人名拼在一起。
+    current = "".join(part for part in re.split(f"({CLAUSE.pattern})", text) if _current_clause(part))
+    present = set(roster).intersection(signed)
+    absent = {part.strip() for m in ABSENT_LIST.finditer(current) for part in ROSTER_SEPARATOR.split(m[1])}
     # “甲、乙均缺席”等并列主语共用出席状态，不能把句首转述人的署名算入其中。
-    for match in re.finditer(rf"([^：:，,。；;！？\n]{{1,128}}?)(?:均|都){ABSENCE}", text):
+    for match in re.finditer(rf"([^：:，,。；;！？\n]{{1,128}}?)(?:均|都){ABSENCE}", current):
         absent.update(part.strip() for part in ROSTER_SEPARATOR.split(match[1]))
-    names = dict.fromkeys([*roster, *signed, *supplied])
-    return [n for n in names if is_person_label(n) and n not in absent and not re.search(
-        rf"{re.escape(n)}\s*[（(]?(?:今天|本次会议|本次|这次)?(?:因[^，,。；;：:\n]{{1,8}}|已|临时|有事|未能)?{ABSENCE}", text)]
+    return [n for n in names if n in present or (n not in absent and not re.search(
+        rf"{re.escape(n)}\s*[（(]?(?:今天|本次会议|本次|这次)?(?:因[^，,。；;：:\n]{{1,8}}|已|临时|有事|未能)?{ABSENCE}", current))]
 
 
 def previous_turn(segments, index):
@@ -164,7 +177,6 @@ FIELD_PENDING = re.compile(r"(负责人|责任人|人选|时间|日期|期限)[�
 # 否定作用于原文里的谓词，无需枚举具体行业的动作；连接词和固定副词单独排除。
 NEGATIVE = re.compile(rf"不同意|没有同意|未通过|未批准|禁止|不得|取消|否决|不要|不用|不能|不是|还没有|没有|不(?!仅|但|过|妨|同|论|管|时|久|断|错)(?={HAN})|未(?!来|免)(?={HAN})|\b(?:not|never)\b", re.I)
 STABLE = ("没有调整", "未调整", "不再调整", "不变", "照旧")
-CLAUSE = re.compile(r"[，,。；;！？!?\n]+")
 
 
 def deferred(text):

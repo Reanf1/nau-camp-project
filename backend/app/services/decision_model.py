@@ -60,36 +60,35 @@ def _mock_constraint(line, timeline):
     text = line.replace("*", "").strip(" -。；")
     if re.match(r"^(?:若|如果|假如|假设|可考虑|建议)", text):
         return
-    period = _PERIOD.search(text)
     if timeline and not re.search(r"必须|严禁|禁止|不得|不可|硬性|最长|最短|上限|下限|至少|至多", text):
         return
+
+    def bounds(label, value, capped=False):
+        if capped or _UPPER.search(label):
+            return 0, value
+        if _LOWER.search(label):
+            return value, float("inf")
+        if not timeline:
+            return value, value
+
+    period = _PERIOD.search(text)
     if period and re.search(r"工期|周期|排期|交付|上线|完成|需要|至少|最长|最短|必须|要求", text):
-        prefix = text[:period.start()]
         days = chinese_number(period[1])
         if days is None:
             return
         if period[2] in ("周", "星期"):
             days *= 7
         key = "工期（工作日）" if period[2] == "工作日" else "工期"
-        if period[3] or _UPPER.search(prefix):
-            return key, 0, days, period[0]
-        if _LOWER.search(prefix):
-            return key, days, float("inf"), period[0]
-        if not timeline:
-            return key, days, days, period[0]
+        if limits := bounds(text[:period.start()], days, period[3]):
+            return key, *limits, period[0]
     field = re.fullmatch(r"([^：:=，,|\d]{1,32}?)(?:[：:=]|为|是)?\s*(\d+(?:\.\d+)?)\s*([\w%℃]+)?", text)
     if field:
         label, value, unit = field.groups()
-        amount = float(value)
-        key = _LOWER.sub("", _UPPER.sub("", label)).strip()
-        if unit:
-            key += f"（{unit}）"
-        if _UPPER.search(label):
-            return key, 0, amount, value + (unit or "")
-        if _LOWER.search(label):
-            return key, amount, float("inf"), value + (unit or "")
-        if not timeline:
-            return key, amount, amount, value + (unit or "")
+        if limits := bounds(label, float(value)):
+            key = _LOWER.sub("", _UPPER.sub("", label)).strip()
+            if unit:
+                key += f"（{unit}）"
+            return key, *limits, value + (unit or "")
     rule = re.search(r"(必须|严禁|禁止|不得|不可|不允许|允许)([^，,。；;|]{2,40})", text)
     if rule:
         required = int(rule[1] in ("必须", "允许"))
@@ -140,15 +139,14 @@ def mock(question, docs):
             candidates.append((score + weight, line, ref))
             # 只在缺口判断时排除零待确认的短语，同句其他缺口和原文引用均保留。
             gap_text = re.sub(r"(?:(?<!\d)[0０零]\s*项|无|没有)\s*待确认", " ", line)
-            if any(w in gap_text for w in ("待确认", "未提供", "尚缺", "缺少", "未确定", "待补充")):
-                if line not in gaps:
-                    gaps.append(line)
-            if constraint:
+            if any(w in gap_text for w in ("待确认", "未提供", "尚缺", "缺少", "未确定", "待补充")) and line not in gaps:
+                gaps.append(line)
+            if constraint and constraint[0] not in reported:
                 key, low, high, label = constraint
                 # 不用同一份材料佐证冲突双方，同一议题只展示一次。
                 prior = fields.setdefault(key, {})
                 for mid, (lo, hi, value, other) in prior.items():
-                    if mid != d["material_id"] and key not in reported and (low > hi or high < lo):
+                    if mid != d["material_id"] and (low > hi or high < lo):
                         conflicts.append(dict(
                             topic=key, summary=f"{key}要求不一致，分别为{value}和{label}。",
                             side_a=other["quote"], side_a_refs=[other], side_b=line, side_b_refs=[ref],
@@ -164,9 +162,9 @@ def mock(question, docs):
         facts, conflicts, gaps = [], [], ["所给资料没有回答问题所需的信息。"]
     if conflicts:
         gaps.append("仍需确认冲突事项的适用范围和最终口径。")
-    status = "insufficient_evidence" if conflicts or gaps or len(facts) < 2 else "sufficient"
-    if status == "insufficient_evidence" and not gaps:
+    if len(facts) < 2 and not gaps:
         gaps.append("仍缺少可交叉核对的材料。")
+    status = "insufficient_evidence" if gaps else "sufficient"
     summary = "当前材料不足以确定最终方案。" if gaps else "现有材料记录了以下情况。"
     result = dict(
         core_facts=facts,

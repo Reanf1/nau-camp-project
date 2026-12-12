@@ -199,6 +199,29 @@ def test_excel_cached_percent_and_missing_formula_cache(client, decision_topic):
     assert "| 4 | 5 | 80% | =A2+B2 | 0.0% |" in text
 
 
+def test_noop_minutes_patch_keeps_snapshot_and_other_editor_current(client, decision_topic):
+    mid, initial = round_of(client)
+    url = f"{API}/minutes/{initial['id']}"
+    history = f"{API}/meetings/{mid}/audit-logs"
+    task_id = initial["action_items"][0]["id"]
+    saved = data(client.patch(url, json={"revision_no": initial["revision_no"],
+                                         "items": [{"id": task_id, "confirm": True}]}))
+    assert saved["summary_needs_regenerate"] and saved["summary_source_refs"]
+    materials = decision_topic + "/materials"
+    material = data(client.post(materials, json={"source_format": "minutes", "source_minutes_id": saved["id"]}))
+    audit = data(client.get(history))
+    revision = saved["revision_no"]
+    for patch in ({}, {"summary": "  " + saved["summary"]}, {"summary_source_refs": saved["summary_source_refs"]},
+                  {"summary": saved["summary"], "items": [{"id": task_id, "confirm": True}]}):
+        assert data(client.patch(url, json={"revision_no": revision, **patch})) == saved
+    assert data(client.get(history)) == audit
+    assert not next(m for m in data(client.get(materials)) if m["id"] == material["id"])["source_minutes_outdated"]
+    # 另一窗口仍可单独修改摘要出处，实际变更后才需要同步。
+    changed = data(client.patch(url, json={"revision_no": revision, "summary_source_refs": []}))
+    assert changed["revision_no"] == revision + 1 and not changed["summary_source_refs"]
+    assert next(m for m in data(client.get(materials)) if m["id"] == material["id"])["source_minutes_outdated"]
+
+
 def test_minutes_confirmation_labels_and_metadata_only_sync(client, decision_topic):
     mid, minutes = round_of(client)
     types = [

@@ -33,9 +33,11 @@
 
 建会必填 `title` 和会议时间。既可传 `meeting_date` 与 `meeting_hour`（HH:mm），也可只传 `meeting_datetime`。同时提供时以组合字段为准，编辑会议规则相同。`input_mode` 默认 `text`，JSON 用 `raw_text`，表单用 `file`。元数据预填和原文替换的表单同样用 `file`。支持 UTF-8（可带 BOM）的 .txt 和 .docx，Word 按正文顺序读取非空段落与表格行，单元格间用空格分隔。表单的 `participants` 为 JSON 字符串数组。原文超出文件上限、解压上限或清洗后字符上限均返回 41300。
 
+编辑会议信息时，可随修改字段提交打开编辑页时的原值 `expected_title`、`expected_meeting_date`、`expected_meeting_hour`、`expected_participants`。服务端锁定会议后只校验已传且非 null 的原值。标题去除首尾空白，名单逐项去除首尾空白、去掉空项并按首次出现顺序去重后比较。空数组表示原名单为空。任一原值不符时整次编辑不生效，返回 409/40901「会议信息已更新，请核对最新内容后再保存」，`data.meeting` 为当前完整的 `MeetingOut`。只修改标题和只修改名单的两个窗口分别提交各自字段的原值，可独立保存。
+
 文档预解析不写入会议或原文版本。后缀错误返回 415/41500，文件、解压大小或原文码点数超限返回 413/41300，空白文档返回 422/42210。TXT 含空字节或 PDF、ZIP 文件头以及 DOCX 缺少有效 Word 正文结构时返回 422/42200。编辑解析结果后使用 JSON 提交最终的 `raw_text`。
 
-提取元数据和生成纪要回填空白参会名单时，对话稿只采用明确的参会名单和行首真实姓名，排除行内转述和已知请假或缺席人员。用户已填写的名单保持不变。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
+提取元数据和生成纪要回填空白参会名单时，对话稿只采用明确的参会名单和行首真实姓名，排除行内转述和本场请假或缺席人员。往次会议的缺席记录不影响本场，同时在抬头名单和本场行首署名中出现的人员予以保留。用户已填写的名单保持不变。只有匿名发言标签且没有名单时返回空数组。纯叙述稿可根据明确出席本次会议的语句提取姓名。
 
 建会前转写的录音存放于 `storage/audio/drafts/{job_id}.{ext}`，任务的 `meeting_id` 为 null。可直接查询任务、按 Range 回听和按任务编号重试转写。建会时在 JSON 中提交 `raw_text` 与 `speech_job_id`，可同时提供 `speaker_map` 和从零开始的 `uncertain_segments`。一次事务内将待校对的草稿绑定至新会议、保存第一版原文及存疑段落，并将任务标记为 confirmed、设置 confirmed_document_id。重复认领或任务未就绪返回 409/40903，可查询会议列表或任务状态核对结果。
 
@@ -46,10 +48,10 @@
 替换原文（JSON、multipart 和上传入口）、确认已绑定会议的录音及生成纪要均可传 `expected_document_id` 和 `expected_revision_no`。两个字段可分别省略或传 null，跳过对应校验。服务端锁定会议后核对版本，即使明确同意覆盖也会校验。
 
 - 生效原文 ID 不一致时返回 409/40901 和 `data.document_id`（没有生效原文时为 null）。
-- 纪要版本不一致时返回 409/40901 和 `data.revision_no`。替换原文和确认录音时，取 `status == "saved"` 的纪要版本，尚无已保存纪要时记为 0。即使原文未变，其他窗口保存摘要后也须按最新版本重新确认。
+- 纪要版本不一致时返回 409/40901 和 `data.revision_no`。读取纪要、替换原文、确认录音和生成纪要采用相同的保存版本。生成租约过期时，有旧稿则显示 `saved` 并沿用原修订号，无旧稿则显示 `failed`、版本记为 0。租约仍有效时显示 `generating`，相关写入返回 409/40902。即使原文未变，其他窗口保存摘要后也须按最新版本重新确认。
 - 同步、后台生成、复用及 `scope` 为 `all`、`summary`、`items` 的重生成均在占用生成租约和创建任务前校验，冲突时不入队。
 
-编辑纪要可省略未修改字段。显式传 null 时，`summary`、`content` 返回 422/42210，`summary_source_refs`、`source_refs` 返回 422/42212，`item_type`、`owner_status`、`due_date_status`、`status` 返回 422/42200。
+编辑纪要可省略未修改字段。校验版本和出处后，若摘要、出处、条目及确认状态均无实际变化，直接返回当前纪要，保留原版本和摘要更新提示，不新增审计记录，也不会使已导入的材料提示同步。显式传 null 时，`summary`、`content` 返回 422/42210，`summary_source_refs`、`source_refs` 返回 422/42212，`item_type`、`owner_status`、`due_date_status`、`status` 返回 422/42200。
 
 纪要保存、分项重生成及 T1 出处的其余字段规则见[阶段一契约](stage1-api.md)。
 
@@ -143,7 +145,9 @@
 
 每行的 status 和 allocation_status 均表示归属状态，item_status 是 T1 原卡片状态。owner、owner_status、due_date、due_date_raw、due_date_status、due_time_display 和 content 同样来自本场会议。主动请求 suggest 时，suggestion 给出本轮推荐。GET 对已确认行返回 suggestion=null。suggest 响应的顶层 project_id、draft_key、target_action、target_*_id、proposed_payload 显示推荐值，GET 对已确认行显示当前选择。applied_project_id、applied_task_id、applied_conclusion_id 和 applied_payload 始终描述已确认目标及其当前字段。建议尚未确认时这些字段可为 null。
 
-确认仅提交这次编辑的行，带上列表返回的两个版本。assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。新建、重命名及归属确认均在同一写事务中校验项目名，按去除首尾空白后的 Unicode casefold 比较。与有效项目重名或同批不同草稿键重名时整批返回 409/40905。项目删除后释放名称和草稿键，使用新请求编号与最新版本，可沿用原键及名称重新建项。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
+确认时可只提交本次编辑或需确认的行，带上列表返回的两个版本。用户主动点击「确认归属」时，页面会将本页改动行及尚未确认过的默认「暂不归属」行一并提交，以记录人工确认时间。已确认且未改动的行不重复提交。
+
+assign_existing 传 project_id，assign_new 传 draft_key；首次使用的 draft_key 还要在 new_projects 中给出项目名称。同组每条事项均传 assign_new 和同一 draft_key，new_projects 只声明该键一次。服务端在一个事务内创建一个项目并写入该组全部事项，同一会议再次使用该键仍定位到同一项目。新建、重命名及归属确认均在同一写事务中校验项目名，按去除首尾空白后的 Unicode casefold 比较。与有效项目重名或同批不同草稿键重名时整批返回 409/40905。项目删除后释放名称和草稿键，使用新请求编号与最新版本，可沿用原键及名称重新建项。要归入已有项目，请传 assign_existing 和对应 project_id。unassign 只传事项 ID 和 decision。每条事项只保留一份有效贡献。重复编辑同一新建条目沿用原 ID 和编号；取消、换项目或换目标时，先撤回原贡献并重建原条目，再写入新目标。项目与会议的既有关联仍可在项目详情管理。每次新的归属确认成功后，allocation_revision 加一，同事务更新 meeting.updated_at。会议详情与列表返回同一 UTC 修改时间。重放已成功请求或整批失败时均保留原时间。网络重试复用相同请求编号与内容，变更参数或版本须使用新编号。
 
 ```json
 {
@@ -226,6 +230,10 @@ type MeetingCreate = { title: string; participants?: string[]; project_id?: numb
        speaker_map?: Record<string, string>; uncertain_segments?: number[] } | { input_mode: "audio"; raw_text?: null })
 
 interface MeetingEdit {
+  expected_title?: string | null
+  expected_meeting_date?: string | null
+  expected_meeting_hour?: string | null
+  expected_participants?: Array<string> | null
   meeting_datetime?: string | null
   title?: string
   meeting_date?: string
