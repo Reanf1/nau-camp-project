@@ -31,4 +31,4 @@
 
 会议卡片保留该场会议记录的状态、负责人和期限。项目的后续进展通过只读关联展示。来源条目仍在但字段已改，先查归属行的 `needs_resync`。来源已移除或类型已变，查 `stale_items`。选择保留或撤回时，服务端会在事务内核对整组事件编号，不能只比较第一条。
 
-[T1 调用示例](../../docs/stage1-api.md) · [T1 与 T2 字段契约](../../docs/stage2-api.md) · [T3 接口](../../docs/stage3-api.md) · [数据库](../../db/README.md) · [测试索引](../tests/README.md)
+[T1 调用示例](../../docs/开发流程/stage1/stage1-api.md) · [T1 与 T2 字段契约](../../docs/开发流程/stage2/stage2-api.md) · [T3 接口](../../docs/开发流程/stage3/stage3-api.md) · [数据库](../../db/README.md) · [测试索引](../tests/README.md)

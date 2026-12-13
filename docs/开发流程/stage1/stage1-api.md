@@ -1,6 +1,8 @@
-# T1 接口指南 · 从原文到可导出的纪要
+# T1 接口说明 · 从会议原文到纪要导出
 
-本文按调用顺序解释字段和操作。完整请求、响应类型与路径维护在[会议和项目契约](stage2-api.md)，实时接口定义见运行中的 `/openapi.json`。文中相对路径统一加 `/api/v1`，健康检查单独使用 `/health`。
+本文以一场筹备会为例，说明如何创建会议、生成纪要、核对原话并导出修改后的内容。对应的操作结果见 [T1 测试记录](stage1-test-report.md)。T1 与 T2 共用的请求和响应类型集中列在[会议与项目接口说明](../stage2/stage2-api.md)。
+
+调用文中的业务接口时，请在路径前加上 `/api/v1`。健康检查使用 `/health`。服务启动后，可以通过 `/openapi.json` 获取当前接口定义。
 
 JSON 成功响应为 HTTP 200，业务结果在 `data`。出错时读取 `code`、`message`、`data` 和 `trace_id`。例子中的会议、文档、纪要、条目编号应替换为实际响应值，四种编号不能混用。
 
@@ -25,13 +27,13 @@ JSON 成功响应为 HTTP 200，业务结果在 `data`。出错时读取 `code`�
 | `title` | 去掉首尾空白后 1–255 个字符。 |
 | `meeting_date` 与 `meeting_hour` | 当地日期 `YYYY-MM-DD` 和 `HH:mm`。也可只传 `meeting_datetime`。审计时间等记录字段使用 UTC。 |
 | `participants` | 可省略，清空用 `[]`。逐项去空白、去空项并按首次出现去重。表单模式用 JSON 字符串数组。空名单在生成成功后可回填，已填写的名单予以保留。 |
-| `raw_text` 或 `file` | 编辑过的原文用 JSON，直接上传用 multipart。两者不同时传。纯空白返回 `42210`。录音先转写、人工校对，再提交 `speech_job_id` 与最终原文，详见[录音流程](stage2-api.md)。 |
+| `raw_text` 或 `file` | 编辑过的原文用 JSON，直接上传用 multipart。两者不同时传。纯空白返回 `42210`。录音先转写、人工校对，再提交 `speech_job_id` 与最终原文，详见[录音流程](../stage2/stage2-api.md)。 |
 
 通过 `GET /meetings/{meeting_id}` 读会议信息，`PATCH` 同一路径可分别修改主题、时间和名单。建议同传修改前的 `expected_*` 原值，另一窗口先改同字段时返回最新会议信息。系统生成的摘要抬头随会议主题和时间更新，保存稿确实变化才递增版本。
 
 ## 2. 生成与重生成
 
-第一次向 `POST /meetings/{meeting_id}/minutes:generate` 发送 `{}`，默认 `mode=ensure`。已有保存稿时复用，即使标了需要重新生成也不会自行覆盖。需要后台处理时加 `?background=true` 并查询[后台任务](stage2-api.md)。用 `GET /meetings/{meeting_id}/minutes` 打开当前保存稿。
+第一次向 `POST /meetings/{meeting_id}/minutes:generate` 发送 `{}`，默认 `mode=ensure`。如果已经有保存稿，系统会返回该稿。即便页面提示需要重新生成，系统也不会自动覆盖它。需要后台处理时加 `?background=true` 并查询[后台任务](../stage2/stage2-api.md)。用 `GET /meetings/{meeting_id}/minutes` 打开当前保存稿。
 
 已保存后可按需重生成。示例仅更新摘要，`expected_document_id` 和 `expected_revision_no` 取用户看到的原文编号和纪要版本。
 
@@ -77,7 +79,7 @@ function readQuote(text: string, ref: { char_start: number, char_end: number }):
 }
 ```
 
-## 4. 保存草稿和明确确认
+## 4. 保存修改并确认事项
 
 `PATCH /minutes/{minutes_id}` 必传当前 `revision_no`，其余只传要改的部分。下面将 41 的正文改短并确认，43 只确认，不调整原有期限。使用返回的新修订号继续编辑。
 
@@ -110,6 +112,6 @@ function readQuote(text: string, ref: { char_start: number, char_end: number }):
 | `40901` / `40902` / `40908` | 保留草稿并重新核对版本、等待正在执行的任务、检查是否已有保存稿及是否已同意覆盖。 |
 | `41300` / `41500` | 按实际限制缩短正文或减小文件，改用支持的格式。 |
 | `42200` / `42210` / `42212` | 检查字段、补齐空白内容或重选出处。条目校验错误可用 `data.item_index` 定位本次提交数组中从零开始的位置。 |
-| `42901` / `50201` / `50301` / `50401` | 分别核对限流、模型输出、服务配置和超时。保留原稿，按[请求编号](../logs/README.md)排查。 |
+| `42901` / `50201` / `50301` / `50401` | 分别核对限流、模型输出、服务配置和超时。保留原稿，按[请求编号](../../../logs/README.md)排查。 |
 
 删除用 `DELETE /meetings/{meeting_id}`。确认前告知用户，此操作同时撤回该会对项目的贡献。仅想取消一个项目任务时，在项目内改状态即可。

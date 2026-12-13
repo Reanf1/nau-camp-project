@@ -9,7 +9,9 @@
 | Windows | 在命令提示符运行 `scripts\setup.bat`。加参数 `build` 可同时验证前端构建。 |
 | macOS / Linux | 按[首次安装步骤](../README.md)创建 `backend/.venv`、安装 Python 依赖、复制空密钥模板并执行 `npm ci`。还需 Bash、curl 和 lsof。 |
 
-Windows 安装脚本先找 `py -3`，再找 `python`，要求 Python 3.11+。它会在缺失时创建项目虚拟环境，安装后端依赖，默认源失败时换镜像重试。只在本机配置不存在时复制模板。检查 Node 版本后在前端目录执行 `npm install`。推荐 Node 24。
+Windows 安装脚本优先使用 `py -3`，找不到启动器时才使用 `python`。首次安装前，请确认选中的 Python 版本至少为 3.11。如果已安装 3.13，但 `py -3 --version` 仍显示 3.10，可以先在同一个 CMD 窗口运行 `set PY_PYTHON3=3.13`。
+
+脚本会复用已有的虚拟环境和本机配置。首次安装时，它会创建虚拟环境，安装后端依赖，再从模板生成 `backend/.env`。如果默认软件源不可用，脚本会换用镜像重试。脚本检查 Node.js 版本后，会在前端目录执行 `npm install`。
 
 ## 启动或重启
 

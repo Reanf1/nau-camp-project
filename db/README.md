@@ -31,7 +31,7 @@
 
 ## 复核与备份
 
-归属行的 `needs_resync` 由来源事项和已确认内容比较得出。失去来源的条目按项目、会议和目标分组，`event_ids` 取该组当前有效事件。两者均复用现有表。前端核对流程见[归属契约](../docs/stage2-api.md)，回归场景见[台账测试](../backend/tests/test_project_ledger.py)。
+归属行的 `needs_resync` 由来源事项和已确认内容比较得出。失去来源的条目按项目、会议和目标分组，`event_ids` 取该组当前有效事件。两者均复用现有表。前端核对流程见[归属契约](../docs/开发流程/stage2/stage2-api.md)，回归场景见[台账测试](../backend/tests/test_project_ledger.py)。
 
 SQLite 备份前先停服务，复制数据库、仍存在的同名 WAL 等附属文件和整个存储目录。恢复到单独目录后核对原文、录音与项目历史。不要把备份或带数据的演示目录提交到仓库。
 
